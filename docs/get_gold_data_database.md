@@ -46,7 +46,7 @@ LEFT JOIN live_position_management_states s
     ON s.live_position_id = p.id
 
 WHERE p.deployment_id =
-    '1eea2258-85be-443d-a502-dff0e54f628a'
+    '141f8fd1-694d-4439-b406-4b7a96ef1ba0'
 
 ORDER BY p.created_at DESC
 LIMIT 20;
@@ -61,7 +61,7 @@ CREATE TABLE live_orders_cleanup_backup_20261011 AS
 SELECT *
 FROM live_orders
 WHERE deployment_id IN (
-    '1eea2258-85be-443d-a502-dff0e54f628a',
+    '141f8fd1-694d-4439-b406-4b7a96ef1ba0',
     '76fba393-e9f0-44e3-aa14-c40f4ecd63d7'
 )
 AND action = 'FULL_EXIT'
@@ -70,7 +70,7 @@ AND status = 'PLACED';
 -- Clear only the five confirmed-stale local blockers
 DELETE FROM live_orders
 WHERE deployment_id IN (
-    '1eea2258-85be-443d-a502-dff0e54f628a',
+    '141f8fd1-694d-4439-b406-4b7a96ef1ba0',
     '76fba393-e9f0-44e3-aa14-c40f4ecd63d7'
 )
 AND action = 'FULL_EXIT'
@@ -79,7 +79,7 @@ AND (
     SELECT COUNT(*)
     FROM strategy_deployments
     WHERE id IN (
-        '1eea2258-85be-443d-a502-dff0e54f628a',
+        '141f8fd1-694d-4439-b406-4b7a96ef1ba0',
         '76fba393-e9f0-44e3-aa14-c40f4ecd63d7'
     )
     AND status = 'STOPPED'
@@ -89,7 +89,7 @@ AND NOT EXISTS (
     SELECT 1
     FROM live_positions
     WHERE deployment_id IN (
-        '1eea2258-85be-443d-a502-dff0e54f628a',
+        '141f8fd1-694d-4439-b406-4b7a96ef1ba0',
         '76fba393-e9f0-44e3-aa14-c40f4ecd63d7'
     )
     AND status = 'OPEN'
@@ -99,6 +99,87 @@ RETURNING id, deployment_id, action, status;
 -- Verify exactly 5 rows returned.
 -- Execute COMMIT only if those are the five broker-verified records.
 -- Otherwise execute ROLLBACK.
+COMMIT;
+
+
+# if delete deployment query is failed then update stuck order status
+
+BEGIN;
+
+-- 1. Check deployment and local position status
+DO $$
+DECLARE
+    v_count INTEGER;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM public.strategy_deployments
+        WHERE id = '141f8fd1-694d-4439-b406-4b7a96ef1ba0'
+          AND UPPER(status) IN ('STOPPED', 'DRAFT', 'ERROR')
+          AND UPPER(mode) = 'DEMO'
+    ) THEN
+        RAISE EXCEPTION 'Deployment must be DEMO and stopped';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM public.live_positions
+        WHERE deployment_id = '141f8fd1-694d-4439-b406-4b7a96ef1ba0'
+          AND status = 'OPEN'
+    ) THEN
+        RAISE EXCEPTION 'Open positions found. Cleanup blocked.';
+    END IF;
+
+    SELECT COUNT(*) INTO v_count
+    FROM public.live_orders
+    WHERE deployment_id = '141f8fd1-694d-4439-b406-4b7a96ef1ba0'
+      AND status = 'PLACED';
+
+    IF v_count <> 2 THEN
+        RAISE EXCEPTION 'Expected 2 PLACED orders, found %', v_count;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM public.live_orders
+        WHERE deployment_id = '141f8fd1-694d-4439-b406-4b7a96ef1ba0'
+          AND status IN ('PENDING', 'SUBMITTED', 'ACCEPTED', 'PENDING_DEMO')
+    ) THEN
+        RAISE EXCEPTION 'Other unresolved orders found';
+    END IF;
+END $$;
+
+-- 2. Create reusable backup table
+CREATE TABLE IF NOT EXISTS
+    public.live_orders_cleanup_backup_20261122
+    (LIKE public.live_orders INCLUDING ALL);
+
+-- 3. Back up the two records
+INSERT INTO public.live_orders_cleanup_backup_20261122
+SELECT o.*
+FROM public.live_orders AS o
+WHERE o.deployment_id = '141f8fd1-694d-4439-b406-4b7a96ef1ba0'
+  AND o.status = 'PLACED'
+ON CONFLICT (id) DO NOTHING;
+
+-- 4. Verify backup
+DO $$
+BEGIN
+    IF (
+        SELECT COUNT(*)
+        FROM public.live_orders_cleanup_backup_20261122
+        WHERE deployment_id = '141f8fd1-694d-4439-b406-4b7a96ef1ba0'
+          AND status = 'PLACED'
+    ) <> 2 THEN
+        RAISE EXCEPTION 'Backup verification failed';
+    END IF;
+END $$;
+
+-- 5. Remove only the two local blockers
+DELETE FROM public.live_orders
+WHERE deployment_id = '141f8fd1-694d-4439-b406-4b7a96ef1ba0'
+  AND status = 'PLACED'
+RETURNING id, action, status, broker_order_id;
+
 COMMIT;
 
 -----------------------------------

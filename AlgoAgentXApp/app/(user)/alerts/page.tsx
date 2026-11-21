@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { BellRing, Check, CheckCircle2, ChevronsUpDown, CircleAlert, Edit3, Loader2, Pause, Play, RefreshCw, Send, Trash2, WifiOff } from "lucide-react";
+import { Check, CheckCircle2, ChevronsUpDown, CircleAlert, Edit3, Loader2, Pause, Play, RefreshCw, Send, Trash2, WifiOff } from "lucide-react";
 import { PageShell } from "@/components/ui/PageShell";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { GlassCard } from "@/components/ui/GlassCard";
@@ -412,6 +412,7 @@ export default function AlertsPage() {
       showToast(error?.message || "WhatsApp test failed", "error");
     } finally { setBusy(false); }
   };
+
 
   if (loading) return <PageShell><div className="flex min-h-[50vh] items-center justify-center gap-2 text-muted-foreground"><Loader2 className="h-5 w-5 animate-spin" />Loading alert engine…</div></PageShell>;
 

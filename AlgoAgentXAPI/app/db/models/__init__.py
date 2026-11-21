@@ -68,6 +68,7 @@ from .live_trading import (
     PlatformTradingSettings,
 )
 
+from .live_trade_notifications import LiveTradeNotificationSetting, LiveTradeNotificationState, LiveTradeNotificationEvent
 from .alerts import PriceAlert, AlertEvent, NotificationDelivery, UserNotificationChannel, AlertFeedHealth
 
 __all__ = [
@@ -144,6 +145,9 @@ __all__ = [
     "LiveBrokerOrderIntent",
     "AdminLiveAction",
     "PlatformTradingSettings",
+    "LiveTradeNotificationSetting",
+    "LiveTradeNotificationState",
+    "LiveTradeNotificationEvent",
     "PriceAlert",
     "AlertEvent",
     "NotificationDelivery",

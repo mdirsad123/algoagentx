@@ -3,7 +3,7 @@
 import { FormEvent, ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft, Copy, Lock, ShieldCheck } from "lucide-react";
+import { ArrowLeft, BellRing, Copy, Loader2, Lock, ShieldCheck } from "lucide-react";
 import { FieldHelpTooltip } from "@/components/common/FieldHelpTooltip";
 import { LiveCompatibilityCard } from "@/components/live/LiveCompatibilityCard";
 import { RuntimeSettingsForm } from "@/components/runtime/RuntimeSettingsForm";
@@ -15,6 +15,7 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { PageShell } from "@/components/ui/PageShell";
 import { useToast } from "@/components/shared/toast";
 import { liveTradingApi } from "@/lib/api/live-trading";
+import { alertsApi } from "@/lib/api/alerts";
 import type { BrokerAccount, BrokerSymbol, FundedLiveStatus, FundedRiskPlanPayload, LiveCompatibilityResult, LiveDeploymentSummary, LiveOrderPreview, MarketInstrument } from "@/types/live-trading";
 
 
@@ -224,6 +225,82 @@ function SelectBox(props: React.SelectHTMLAttributes<HTMLSelectElement>) {
 
 function InputBox(props: React.InputHTMLAttributes<HTMLInputElement>) {
   return <input {...props} className={`w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none disabled:cursor-not-allowed disabled:opacity-50 ${props.className || ""}`} />;
+}
+
+/** Live-order Telegram alerts are a per-deployment preference, deliberately
+ * saved separately from risk/order configuration. Toggling does not submit
+ * the parent strategy settings form or touch the execution engine. */
+function LiveTradeTelegramControl({ deploymentId, mode }: { deploymentId: string; mode: FormState["mode"] }) {
+  const { showToast } = useToast();
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [configured, setConfigured] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (mode !== "DEMO" && mode !== "LIVE") {
+      setEnabled(null);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+    let active = true;
+    setLoading(true);
+    setError(null);
+    setEnabled(null);
+    alertsApi.liveTradeSettings().then((result) => {
+      if (!active) return;
+      const deployment = result.deployments.find((item) => item.deployment_id === deploymentId);
+      setConfigured(Boolean(result.telegram_configured));
+      if (!deployment) {
+        setError("This deployment was not returned by the live-trade notification API. Verify the API build and DEMO/LIVE mode.");
+      } else {
+        setEnabled(Boolean(deployment.telegram_enabled));
+      }
+    }).catch((err: any) => {
+      if (active) setError(err?.message || "Cannot load Telegram alert settings. Verify the API and database migration.");
+    }).finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [deploymentId, mode]);
+
+  const toggle = async () => {
+    if (enabled === null || saving) return;
+    const next = !enabled;
+    setSaving(true);
+    setError(null);
+    try {
+      await alertsApi.setLiveTradeTelegram(deploymentId, next);
+      setEnabled(next);
+      showToast(next ? "Live trade Telegram alerts enabled for future orders" : "Live trade Telegram alerts disabled", "success");
+    } catch (err: any) {
+      const message = err?.message || "Failed to update Telegram notifications";
+      setError(message);
+      showToast(message, "error");
+    } finally { setSaving(false); }
+  };
+
+  if (mode !== "DEMO" && mode !== "LIVE") return null;
+  return (
+    <section aria-label="Live trade Telegram notifications" className="rounded-2xl border border-violet-300/25 bg-violet-500/10 p-5">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h3 className="flex items-center gap-2 font-black text-white"><BellRing className="h-4 w-4" />Live Trade Telegram Alerts</h3>
+          <p className="mt-1 text-xs text-purple-100/80">Notify this {mode} deployment's new trade executions, including primary and connected account outcomes, balance and equity when available.</p>
+          <p className="mt-1 text-xs text-purple-200/80">Saved immediately and separately from trading settings. Does not change entry, risk, or execution.</p>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-3">
+          <span className={`text-xs font-bold ${enabled ? "text-emerald-300" : "text-purple-100"}`}>{loading ? "Loading..." : enabled === null ? "Unavailable" : enabled ? "Alerts ON" : "Alerts OFF"}</span>
+          <Button type="button" variant="outline" disabled={loading || saving || enabled === null || (!enabled && !configured)} onClick={() => void toggle()} className="gap-2 border-violet-300/30 bg-violet-400/10 text-white hover:bg-violet-400/20">
+            {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <BellRing className="h-4 w-4" />}
+            {saving ? "Saving..." : enabled ? "Disable Telegram Alerts" : "Enable Telegram Alerts"}
+          </Button>
+        </div>
+      </div>
+      {!loading && !configured && <p className="mt-3 text-xs text-amber-200">Telegram is not configured. First save your bot/chat in <Link className="underline" href="/alerts">Alerts → Telegram Setup</Link> and send a test message.</p>}
+      {error && <p role="alert" className="mt-3 text-xs text-rose-200">{error}</p>}
+    </section>
+  );
 }
 
 export default function LiveDeploymentSettingsPage() {
@@ -776,6 +853,8 @@ export default function LiveDeploymentSettingsPage() {
                 <p className="text-xs text-purple-200/80">Risk sizing, open-position limits, duplicate protection and order execution are evaluated per target account. One target failure does not cancel successful sibling accounts.</p>
               </div>}
             </div>
+
+            <LiveTradeTelegramControl deploymentId={deploymentId} mode={form.mode} />
 
             <div className="flex flex-wrap gap-4 rounded-xl border border-white/10 bg-white/5 p-4"><label className="flex items-center gap-2 text-sm text-purple-100"><input type="checkbox" checked={form.allow_short} onChange={(e) => setForm({ ...form, allow_short: e.target.checked })} />Allow short</label><label className="flex items-center gap-2 text-sm text-purple-100"><input type="checkbox" checked={form.auto_trade_enabled} onChange={(e) => setForm({ ...form, auto_trade_enabled: e.target.checked })} />Auto trade enabled</label><label className="flex items-center gap-2 text-sm text-purple-100"><input type="checkbox" checked={form.auto_runner_enabled} onChange={(e) => setForm({ ...form, auto_runner_enabled: e.target.checked })} />Auto runner enabled</label>{isUpstox && <label className="flex items-center gap-2 text-sm text-yellow-100"><input type="checkbox" checked={form.upstox_order_confirmed} onChange={(e) => setForm({ ...form, upstox_order_confirmed: e.target.checked })} />I understand Upstox orders may place real trades</label>}</div>
             <Button disabled={saving || isPaperDeprecated} className="border-0 bg-gradient-to-r from-lime-400 to-emerald-500 text-slate-950 hover:from-lime-300 hover:to-emerald-400">{isPaperDeprecated ? "Create Broker Deployment Instead" : saving ? "Saving..." : "Save Settings"}</Button>

@@ -14,7 +14,7 @@ from . import live_runner
 from . import live_trading_preview
 from . import profile_settings
 from . import admin_strategy_gate
-from . import broker_accounts, live_deployments, live_signals, live_orders, live_positions, live_logs, webhooks, admin_live, admin_live_settings, admin_live_trading_actions, admin_broker_providers, broker_instruments, mt5_agent, alerts
+from . import broker_accounts, live_deployments, live_signals, live_orders, live_positions, live_logs, webhooks, admin_live, admin_live_settings, admin_live_trading_actions, admin_broker_providers, broker_instruments, mt5_agent, alerts, live_trade_notifications
 
 api_router = APIRouter()
 
@@ -43,6 +43,7 @@ api_router.include_router(settings.router, prefix="/settings", tags=["settings"]
 api_router.include_router(settings.admin_router, prefix="/admin/settings", tags=["admin-settings"])
 api_router.include_router(ai_screener.router, prefix="/ai-screener", tags=["ai-screener"])
 api_router.include_router(notifications.router, prefix="/notifications", tags=["notifications"])
+api_router.include_router(live_trade_notifications.router, prefix="/alerts/live-trade-notifications", tags=["live-trade-notifications"])
 api_router.include_router(alerts.router, prefix="/alerts", tags=["alerts"])
 api_router.include_router(strategy_requests.router, prefix="/strategy-requests", tags=["strategy-requests"])
 api_router.include_router(admin_strategy_requests.router, prefix="/admin/strategy-requests", tags=["admin-strategy-requests"])

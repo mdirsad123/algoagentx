@@ -17,6 +17,7 @@ from ...db.models import BrokerAccount, PriceAlert
 from ..brokers.factory import get_broker_adapter
 from sqlalchemy import select
 from .delivery import process_due_deliveries
+from .live_trade_notifications import run_live_trade_notification_cycle
 from .evaluator import evaluate_quote
 from .quote_bus import QUOTE_CHANNEL, publish_quote, upsert_feed_health
 
@@ -46,6 +47,18 @@ async def _delivery_loop() -> None:
         except Exception as exc:
             logger.exception("Alert delivery loop error: %s", exc)
         await asyncio.sleep(1)
+
+
+async def _live_trade_notification_loop() -> None:
+    """Independent polling/outbox: never called by order execution."""
+    while True:
+        try:
+            await run_live_trade_notification_cycle()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Live trade notification worker cycle failed: %s", type(exc).__name__, exc_info=True)
+        await asyncio.sleep(5)
 
 
 async def _quote_loop() -> None:
@@ -185,7 +198,7 @@ async def run_alert_worker() -> None:
     await redis_manager.initialize()
     if not redis_manager.is_available:
         logger.error("Redis unavailable at startup; worker will keep reconnecting")
-    await asyncio.gather(_heartbeat_loop(), _delivery_loop(), _quote_loop(), _cloud_broker_quote_loop())
+    await asyncio.gather(_heartbeat_loop(), _delivery_loop(), _live_trade_notification_loop(), _quote_loop(), _cloud_broker_quote_loop())
 
 
 def main() -> None:

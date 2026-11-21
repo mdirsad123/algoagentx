@@ -2,7 +2,28 @@ import { apiDelete, apiGet, apiPatch, apiPost } from "../axios";
 import apiClient from "../axios";
 import type { AlertEvent, AlertHealth, AlertPayload, PriceAlert, TelegramChannel, WhatsAppChannel } from "@/types/alerts";
 
+export type LiveTradeAlertDeployment = {
+  deployment_id: string;
+  name: string;
+  instrument: string;
+  mode: string;
+  status: string;
+  telegram_enabled: boolean;
+  enabled_at: string | null;
+};
+
+export type LiveTradeAlertSettings = {
+  telegram_configured: boolean;
+  deployments: LiveTradeAlertDeployment[];
+};
+
 export const alertsApi = {
+  liveTradeSettings: () => apiGet<LiveTradeAlertSettings>("/api/v1/alerts/live-trade-notifications"),
+  setLiveTradeTelegram: async (deploymentId: string, enabled: boolean) => {
+    const response = await apiClient.put(`/api/v1/alerts/live-trade-notifications/${deploymentId}`, { telegram_enabled: enabled });
+    return response.data;
+  },
+
   list: (status?: string) => apiGet<PriceAlert[]>("/api/v1/alerts", { params: status ? { status } : undefined }),
   get: (id: string) => apiGet<PriceAlert>(`/api/v1/alerts/${id}`),
   create: (payload: AlertPayload) => apiPost<PriceAlert>("/api/v1/alerts", payload),
