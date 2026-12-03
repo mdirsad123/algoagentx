@@ -179,3 +179,6 @@ migration.log
 
 # Interactive, machine-local debugging only; keep regression tests tracked.
 /AlgoAgentXAPI/tests/local_debug/
+
+# MT5 Agent local config holds the agent token; config.json.example stays tracked.
+AlgoAgentXMT5Agent/config.json

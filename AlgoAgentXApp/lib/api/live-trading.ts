@@ -440,8 +440,17 @@ export const liveTradingApi = {
     return unwrap(response.data);
   },
 
-  async runAutoRunnerNow(id: string): Promise<Record<string, unknown>> {
-    const response = await axiosInstance.post<Envelope<Record<string, unknown>>>(`/api/v1/live/deployments/${id}/auto-runner/run-now`);
+  // Run Once is an asynchronous backend job: the POST returns immediately with
+  // a job id and the strategy/broker execution happens in a worker.
+  async queueAutoRunnerRunOnce(id: string): Promise<{ job_id: string | null; status: string; deduplicated?: boolean }> {
+    const response = await axiosInstance.post<Envelope<{ job_id: string | null; status: string; deduplicated?: boolean }>>(
+      `/api/v1/live/deployments/${id}/auto-runner/run-now`, undefined, { timeout: 15000 });
+    return unwrap(response.data);
+  },
+
+  async getAutoRunnerRunOnceJob(id: string, jobId: string): Promise<{ job_id: string; status: string; result?: Record<string, unknown>; error?: string }> {
+    const response = await axiosInstance.get<Envelope<{ job_id: string; status: string; result?: Record<string, unknown>; error?: string }>>(
+      `/api/v1/live/deployments/${id}/auto-runner/run-now/jobs/${jobId}`, { timeout: 10000 });
     return unwrap(response.data);
   },
 

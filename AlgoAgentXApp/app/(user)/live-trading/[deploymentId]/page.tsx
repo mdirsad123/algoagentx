@@ -368,6 +368,10 @@ export default function LiveDeploymentDetailPage() {
   const [showOrders, setShowOrders] = useState(false);
   const [showCopyOrderHistory, setShowCopyOrderHistory] = useState(false);
   const [showAdvancedDiagnostics, setShowAdvancedDiagnostics] = useState(false);
+  const [runOnceJobId, setRunOnceJobId] = useState<string | null>(null);
+  // Latency/pipeline diagnostics are internal tools: fetched only while the
+  // Advanced Diagnostics panel is open, never on the routine user poll.
+  const diagnosticsOpen = useRef(false);
   // Runtime resources are polled independently. One slow endpoint (for example
   // latency/health during broker recovery) must never freeze candle/summary UI.
   // The generation changes after a mutation so older responses cannot overwrite
@@ -401,11 +405,19 @@ export default function LiveDeploymentDetailPage() {
   const isPaperDeprecated = mode === "PAPER";
   const brokerProviderLabel = ((broker?.broker_name || broker?.broker_code || candleSnapshot?.source || "MT5") as string).toUpperCase();
   const candleSource = (candleSnapshot?.source || brokerProviderLabel || "MT5").toUpperCase();
-  const pnlSourceLabel = metrics?.broker_pnl_source === "MT5_AGENT_POSITIONS_AND_DEALS"
+  const pnlSourceLabel = metrics?.broker_pnl_source === "TRADELOCKER_ACCOUNT_STATE"
+    ? "PnL source: TradeLocker account state (broker trading day, net of fees)"
+    : metrics?.broker_pnl_source === "MT5_AGENT_POSITIONS_AND_DEALS"
     ? "PnL source: MT5 broker positions + today deal history"
     : metrics?.broker_pnl_source && metrics.broker_pnl_source !== "LOCAL_DEPLOYMENT_RECORDS"
       ? `PnL source: ${metrics.broker_pnl_source}`
       : "PnL source: local deployment records (not broker account PnL)";
+  const dayBoundary = String(metrics?.pnl_day_boundary || "");
+  const dayBoundaryLabel = dayBoundary.includes("UTC_FALLBACK") || dayBoundary.includes("FALLBACK_UTC")
+    ? " • Today = UTC day (broker timezone unknown)"
+    : dayBoundary.includes(":ACCOUNT_SETTING") || dayBoundary.includes(":PLATFORM_DEFAULT")
+    ? ` • Today = ${dayBoundary.split(":")[0]} day`
+    : "";
   const isUpstoxBroker = brokerProviderLabel === "UPSTOX";
   const connectedMt5Broker = useMemo(
     () => brokerAccounts.find((item) => item.status === "CONNECTED" && (item.mode === "DEMO" || item.mode === "LIVE")),
@@ -460,19 +472,21 @@ export default function LiveDeploymentDetailPage() {
         setCandleSnapshot,
         "Failed to load market candles",
       ),
-      runResource(
-        "latency",
-        () => liveTradingApi.getDeploymentLatency(deploymentId, 50),
-        setLatency,
-        "Failed to load live latency",
-      ),
-      runResource(
-        "pipelineHealth",
-        () => getDeploymentPipelineHealthDirect(deploymentId),
-        (value) => { setPipelineHealth(value); setPipelineHealthError(""); },
-        "Failed to load pipeline health",
-        setPipelineHealthError,
-      ),
+      ...(diagnosticsOpen.current ? [
+        runResource(
+          "latency",
+          () => liveTradingApi.getDeploymentLatency(deploymentId, 50),
+          setLatency,
+          "Failed to load live latency",
+        ),
+        runResource(
+          "pipelineHealth",
+          () => getDeploymentPipelineHealthDirect(deploymentId),
+          (value: LivePipelineHealth) => { setPipelineHealth(value); setPipelineHealthError(""); },
+          "Failed to load pipeline health",
+          setPipelineHealthError,
+        ),
+      ] : []),
     ]);
   };
 
@@ -607,27 +621,37 @@ export default function LiveDeploymentDetailPage() {
   // Persistent market/reconcile workers own broker connectivity. The user can
   // still use the explicit Refresh/Sync broker actions when needed.
 
+  // Apply a deployment patch to both views at once (optimistic or confirmed).
+  const applyDeploymentPatch = (patch: Partial<StrategyDeployment>) => {
+    setDeployment((previous) => previous ? { ...previous, ...patch } as StrategyDeployment : previous);
+    setSummary((previous) => previous ? { ...previous, deployment: { ...previous.deployment, ...patch } } : previous);
+  };
+
   const action = async (type: "start" | "pause" | "stop") => {
     if (!deploymentId) return;
+    const previousStatus = summary?.deployment?.status || deployment?.status;
+    const optimisticStatus = type === "start" ? "RUNNING" : type === "pause" ? "PAUSED" : "STOPPED";
+    // Invalidate in-flight polls so an older response cannot overwrite this change.
+    runtimeGeneration.current += 1;
+    applyDeploymentPatch({ status: optimisticStatus } as Partial<StrategyDeployment>);
     try {
       setBusy(true);
       let updated: StrategyDeployment;
       if (type === "start") updated = await liveTradingApi.startDeployment(deploymentId);
       else if (type === "pause") updated = await liveTradingApi.pauseDeployment(deploymentId);
       else updated = await liveTradingApi.stopDeployment(deploymentId);
-
       runtimeGeneration.current += 1;
-      // Update the visible state immediately from the successful action response;
-      // the background refresh then fills broker/runtime details without leaving DRAFT stale.
-      setDeployment(updated);
-      setSummary((previous) => previous ? { ...previous, deployment: { ...previous.deployment, ...updated } } : previous);
+      applyDeploymentPatch(updated);
       showToast(`Deployment ${type} action completed`, "success");
-      await loadSummary(true);
     } catch (error: any) {
+      // Backend validation is authoritative: revert the optimistic state.
+      applyDeploymentPatch({ status: previousStatus } as Partial<StrategyDeployment>);
       showToast(error.message || `Failed to ${type}`, "error");
     } finally {
       setBusy(false);
     }
+    // Background refresh; the button never waits for dashboard requests.
+    void loadRuntime(true);
   };
 
   const toggleAutoTrade = async (enabled: boolean) => {
@@ -642,11 +666,13 @@ export default function LiveDeploymentDetailPage() {
         }
       }
       runtimeGeneration.current += 1;
+      // Auto Trade becomes ON only from the server's confirmed response, after
+      // its authoritative compatibility/risk validation has passed.
       const updated = await liveTradingApi.updateDeployment(deploymentId, { auto_trade_enabled: enabled });
-      setDeployment(updated);
-      setSummary((previous) => previous ? { ...previous, deployment: { ...previous.deployment, ...updated } } : previous);
+      runtimeGeneration.current += 1;
+      applyDeploymentPatch(updated);
       showToast(enabled ? "Auto Trade enabled" : "Auto Trade disabled", "success");
-      await loadRuntime(true);
+      void loadRuntime(true);
     } catch (error: any) {
       showToast(error.message || "Failed to update Auto Trade", "error");
     } finally {
@@ -691,31 +717,63 @@ export default function LiveDeploymentDetailPage() {
   };
 
 
-  const autoRunnerAction = async (action: "enable" | "disable" | "run-now") => {
+  const pollRunOnceJob = async (jobId: string) => {
     if (!deploymentId) return;
     try {
-      setRunnerBusy(true);
-      runtimeGeneration.current += 1;
-      if (action === "enable" || action === "disable") {
-        const updated = action === "enable"
-          ? await liveTradingApi.enableAutoRunner(deploymentId)
-          : await liveTradingApi.disableAutoRunner(deploymentId);
-        // Apply the mutation response immediately. This removes the visible
-        // ON-toast/OFF-toggle race caused by an older 5-second poll finishing late.
-        setDeployment(updated);
-        setSummary((previous) => previous ? { ...previous, deployment: { ...previous.deployment, ...updated } } : previous);
+      for (let attempt = 0; attempt < 300; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const job = await liveTradingApi.getAutoRunnerRunOnceJob(deploymentId, jobId);
+        if (job.status === "SUCCESS") {
+          const result = job.result || {};
+          setRunnerResult(String(result.message || result.reason || "Run Once completed"));
+          showToast("Run Once completed", "success");
+          void loadRuntime(true);
+          return;
+        }
+        if (job.status === "FAILURE" || job.status === "REVOKED") throw new Error(job.error || "Run Once job failed");
       }
-      if (action === "run-now") {
-        const result = await liveTradingApi.runAutoRunnerNow(deploymentId);
-        setRunnerResult(String(result.message || result.reason || "Auto runner checked"));
-      }
-      showToast(action === "enable" ? "Auto runner enabled" : action === "disable" ? "Auto runner disabled" : "Auto runner tick completed", "success");
-      await loadRuntime(true);
+      showToast("Run Once is still running in the background; check runner logs", "warning");
     } catch (error: any) {
+      showToast(error.message || "Run Once failed", "error");
+    } finally {
+      setRunOnceJobId((current) => (current === jobId ? null : current));
+    }
+  };
+
+  const autoRunnerAction = async (action: "enable" | "disable" | "run-now") => {
+    if (!deploymentId) return;
+    if (action === "run-now") {
+      try {
+        // The HTTP request only queues the job and returns immediately.
+        const queued = await liveTradingApi.queueAutoRunnerRunOnce(deploymentId);
+        if (!queued.job_id) throw new Error("Run Once queued but no job ID was returned");
+        setRunOnceJobId(queued.job_id);
+        setRunnerResult(queued.deduplicated ? "Run Once already running" : "Run Once queued");
+        showToast(queued.deduplicated ? "Run Once already running" : "Run Once queued", "success");
+        void pollRunOnceJob(queued.job_id);
+      } catch (error: any) {
+        showToast(error.message || "Run Once failed to queue", "error");
+      }
+      return;
+    }
+    const previous = Boolean(summary?.deployment?.auto_runner_enabled);
+    runtimeGeneration.current += 1;
+    applyDeploymentPatch({ auto_runner_enabled: action === "enable" } as Partial<StrategyDeployment>);
+    try {
+      setRunnerBusy(true);
+      const updated = action === "enable"
+        ? await liveTradingApi.enableAutoRunner(deploymentId)
+        : await liveTradingApi.disableAutoRunner(deploymentId);
+      runtimeGeneration.current += 1;
+      applyDeploymentPatch(updated);
+      showToast(action === "enable" ? "Auto runner enabled" : "Auto runner disabled", "success");
+    } catch (error: any) {
+      applyDeploymentPatch({ auto_runner_enabled: previous } as Partial<StrategyDeployment>);
       showToast(error.message || "Auto runner action failed", "error");
     } finally {
       setRunnerBusy(false);
     }
+    void loadRuntime(true);
   };
 
 
@@ -792,11 +850,11 @@ export default function LiveDeploymentDetailPage() {
             <ControlToggle label="Auto Runner" active={Boolean(summary.deployment?.auto_runner_enabled)} disabled={runnerBusy || !isRunning || !summary.deployment?.auto_trade_enabled} onClick={() => autoRunnerAction(summary.deployment?.auto_runner_enabled ? "disable" : "enable")} tone="lime" />
             <button
               type="button"
-              disabled={runnerBusy || !isRunning || !summary.deployment?.auto_trade_enabled}
+              disabled={Boolean(runOnceJobId) || !isRunning || !summary.deployment?.auto_trade_enabled}
               onClick={() => autoRunnerAction("run-now")}
               className="inline-flex h-9 items-center gap-2 rounded-full border border-cyan-400/40 bg-cyan-400/10 px-3 text-xs font-semibold text-cyan-100 transition hover:bg-cyan-400/20 disabled:cursor-not-allowed disabled:opacity-40"
             >
-              <RefreshCw className="h-3.5 w-3.5" />Run Once
+              <RefreshCw className={`h-3.5 w-3.5${runOnceJobId ? " animate-spin" : ""}`} />{runOnceJobId ? "Running…" : "Run Once"}
             </button>
           </div>
         </div>
@@ -820,10 +878,9 @@ export default function LiveDeploymentDetailPage() {
         {runnerResult && <p className="mt-3 rounded-xl border border-white/10 bg-white/5 p-3 text-sm text-purple-100">Latest runner log: {runnerResult}</p>}
       </GlassCard>
 
-      <LivePipelineCard latency={latency} health={pipelineHealth} healthError={pipelineHealthError} provider={broker?.broker_code || candleSnapshot?.source || "UNKNOWN"} />
-
       <div className="mb-6 grid grid-cols-1 gap-4 md:grid-cols-3 xl:grid-cols-7">
-        <MetricCard label={metrics?.equity_source === "BROKER_BALANCE_PROXY" ? "Broker balance (equity unavailable)" : "Equity"}
+        <MetricCard label={metrics?.equity_source === "BROKER_BALANCE_PROXY" ? "Broker balance (equity unavailable)"
+          : metrics?.equity_source === "BROKER_EQUITY" && metrics?.equity_snapshot_stale ? "Equity (stale broker snapshot)" : "Equity"}
           value={metrics?.equity_source === "BROKER_EQUITY_UNAVAILABLE" ? "Unavailable" :
             formatOptionalMoney(metrics?.equity, currency)} />
         <MetricCard label="Realized PnL" value={formatMoney(metrics?.realized_pnl, currency)} />
@@ -834,7 +891,7 @@ export default function LiveDeploymentDetailPage() {
         <MetricCard label="Signals Today" value={String(metrics?.signals_today ?? 0)} />
       </div>
       <div className="mb-6 rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-sm text-purple-100">
-        {pnlSourceLabel}{metrics?.broker_deal_count !== undefined && metrics?.broker_deal_count !== null ? ` • Deals today: ${metrics.broker_deal_count}` : ""}
+        {pnlSourceLabel}{dayBoundaryLabel}{metrics?.broker_deal_count !== undefined && metrics?.broker_deal_count !== null ? ` • Deals today: ${metrics.broker_deal_count}` : ""}
       </div>
 
       <GlassCard className="mb-6 p-6" hoverEffect={false}>
@@ -891,7 +948,12 @@ export default function LiveDeploymentDetailPage() {
             <h2 className="text-xl font-bold text-white">Advanced Diagnostics</h2>
             <p className="mt-1 text-sm text-purple-200">Market data snapshot, signal/order history, dry test details, and technical logs are hidden by default.</p>
           </div>
-          <Button onClick={() => setShowAdvancedDiagnostics((value) => !value)} variant="outline" className="border-white/10 bg-white/5 text-white hover:bg-white/10">
+          <Button onClick={() => {
+            const next = !showAdvancedDiagnostics;
+            diagnosticsOpen.current = next;
+            setShowAdvancedDiagnostics(next);
+            if (next) void loadRuntime(true);
+          }} variant="outline" className="border-white/10 bg-white/5 text-white hover:bg-white/10">
             {showAdvancedDiagnostics ? "Hide Advanced Diagnostics" : "Show Advanced Diagnostics"}
           </Button>
         </div>
@@ -899,6 +961,7 @@ export default function LiveDeploymentDetailPage() {
 
       {showAdvancedDiagnostics && (
         <>
+          <LivePipelineCard latency={latency} health={pipelineHealth} healthError={pipelineHealthError} provider={broker?.broker_code || candleSnapshot?.source || "UNKNOWN"} />
           <OrderCalculationAuditPanel
             preview={((recentOrders || [])[0]?.raw_response as any)?.audit_preview || ((recentOrders || [])[0]?.raw_response as any)?.sizing}
             latestOrder={(recentOrders || [])[0]}

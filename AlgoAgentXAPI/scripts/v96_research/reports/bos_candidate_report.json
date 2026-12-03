@@ -1,0 +1,36 @@
+{
+  "frame": [
+    "2022-11-09 13:10:00",
+    "2026-11-09 06:05:00"
+  ],
+  "warmup": 80000,
+  "streamed": 210000,
+  "all_hold_baseline": {
+    "batch_candidates": 7688,
+    "incremental_candidates_mismatches": 0,
+    "restores_exercised": 8,
+    "allowlist_events_in_range": 133,
+    "accepted": 133,
+    "allowlist_missing": [],
+    "allowlist_missing_count": 0,
+    "accepted_wrong_levels": [],
+    "accepted_not_in_allowlist": [],
+    "batch_seconds": 14.9,
+    "per_bar_us_median": 44.9,
+    "mismatch_detail": []
+  },
+  "v932_v942_baseline": {
+    "batch_candidates": 7643,
+    "incremental_candidates_mismatches": 0,
+    "restores_exercised": 8,
+    "allowlist_events_in_range": 133,
+    "accepted": 133,
+    "allowlist_missing": [],
+    "allowlist_missing_count": 0,
+    "accepted_wrong_levels": [],
+    "accepted_not_in_allowlist": [],
+    "batch_seconds": 13.2,
+    "per_bar_us_median": 44.5,
+    "mismatch_detail": []
+  }
+}

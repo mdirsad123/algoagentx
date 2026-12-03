@@ -34,6 +34,12 @@ from ...db.models import (
 from ...services.backtest_service import BacktestService
 from ...services.dynamic_strategy_loader import validate_dynamic_strategy_source, DynamicStrategyLoadError, DynamicStrategySecurityError
 from ...services.live.universal_incremental import inspect_incremental_source
+from ...services.live.pinned_native_runtimes import EXTENDED_REPORT_SCHEMAS, static_contract as _pinned_native_contract
+
+
+def _native_contract(source: str) -> dict:
+    """Protocol contract; exact-source pinned native runtimes supply the lifecycle."""
+    return _pinned_native_contract(source) or inspect_incremental_source(source)
 from ...services.strategy_source_files import export_strategy_source
 import logging
 
@@ -332,7 +338,7 @@ def _build_default_runtime_config(params: dict[str, Any] | None = None, strategy
             "confirmation_rules", "risk_rules", "invalidation_rules", "trade_management_rules", "notes",
             "performance_metrics", "source_code_sha256", "live_incremental_contract",
             "live_incremental_enabled", "live_incremental_parity_verified",
-            "live_incremental_approved_source_sha256", "source_file_relative_path",
+            "live_incremental_approved_source_sha256", "live_incremental_extended_parity_report", "source_file_relative_path",
         }:
             continue
         if isinstance(value, (str, int, float, bool)):
@@ -756,6 +762,7 @@ def _apply_payload_to_parameters(params: dict[str, Any], payload: StrategyCreate
         params["live_incremental_parity_verified"] = False
         params["live_incremental_extended_parity_verified"] = False
         params.pop("live_incremental_approved_source_sha256", None)
+        params.pop("live_incremental_extended_parity_report", None)
 
     return params
 
@@ -978,6 +985,77 @@ async def _resolve_validation_window(db: AsyncSession, instrument_id: int, timef
     return resolved_start, resolved_end
 
 
+def _native_incremental_explicitly_required(params: dict) -> bool:
+    """Only an explicit True on the strategy record demands native incremental at Verify Code."""
+    return params.get("native_incremental_required") is True or params.get("live_incremental_required") is True
+
+
+def _generate_only_full_history_eligible(compatibility: Optional[dict]) -> bool:
+    """True when the static contract found a valid entrypoint whose generate() has no errors.
+
+    Missing/stub/async lifecycle methods (initialize, on_closed_bar, snapshot,
+    restore) are tolerated here; any problem with generate() itself is not.
+    """
+    if not isinstance(compatibility, dict) or not compatibility.get("entrypoint"):
+        return False
+    return not any(re.search(r"\bgenerate\b", str(err)) for err in compatibility.get("errors") or [])
+
+
+async def _verify_full_history_only(strategy, strategy_id: str, params: dict, compatibility: dict,
+                                    syntax_message: str, db: AsyncSession):
+    updated = dict(params)
+    updated["live_incremental_contract"] = {
+        **compatibility,
+        "verification_mode": "static_only",
+        "execution_mode": "FULL_HISTORY_ONLY",
+        "native_status": "NOT_READY",
+        "activation_status": "native_incremental_not_implemented",
+    }
+    # Native incremental is never approved by a generate()-only verification.
+    updated["live_incremental_enabled"] = False
+    updated["live_incremental_parity_verified"] = False
+    updated["live_incremental_extended_parity_verified"] = False
+    updated.pop("live_incremental_approved_source_sha256", None)
+    updated.pop("live_incremental_extended_parity_report", None)
+    validation_message = (
+        f"{syntax_message} Verify Code PASSED as FULL_HISTORY_ONLY (static only; no market candles "
+        "or backtest executed). Native incremental: NOT READY ("
+        + " ".join(compatibility.get("errors") or []).strip()
+        + ") Native live execution remains disabled."
+    )
+    updated = _set_workflow_state(updated, validation={
+        "ok": True,
+        "message": validation_message,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "source_hash": _strategy_hash_from_params(updated),
+        "sample_result": None,
+        "verification_mode": "static_only",
+        "execution_mode": "FULL_HISTORY_ONLY",
+        "native_incremental_status": "NOT_READY",
+    })
+    strategy.parameters = updated
+    strategy.verified_at = datetime.now(timezone.utc)
+    if str(getattr(strategy, "lifecycle_status", "") or "").upper() in {
+        "", "DRAFT", "UNDER_DEVELOPMENT", "VERIFIED",
+    }:
+        strategy.lifecycle_status = "VERIFIED"
+    await db.commit()
+    return success_response({
+        "strategy_id": strategy_id,
+        "strategy_name": strategy.name,
+        "syntax_ok": True,
+        "validation_ok": True,
+        "execution_mode": "FULL_HISTORY_ONLY",
+        "incremental_compatible": False,
+        "native_incremental_status": "NOT_READY",
+        "incremental_contract": updated["live_incremental_contract"],
+        "verification_mode": "static_only",
+        "native_live_approved": False,
+        "message": validation_message,
+        "sample_result": None,
+    }, validation_message)
+
+
 @router.post("/strategies/{strategy_id}/validate")
 async def validate_strategy_code(
     strategy_id: str,
@@ -991,15 +1069,35 @@ async def validate_strategy_code(
 
     syntax_ok = True
     syntax_message = "No custom source code attached. Static registry strategy will be used if available."
-    compatibility = inspect_incremental_source(source_code) if source_code.strip() else None
+    compatibility = _native_contract(source_code) if source_code.strip() else None
     if source_code.strip():
         try:
             safety = validate_dynamic_strategy_source(source_code)
-            classes = ", ".join(safety.get("classes") or [])
-            syntax_message = f"Dynamic source check passed. Strategy class found: {classes or 'Strategy'}."
+            scanned_classes = list(safety.get("classes") or [])
+            # Full class list stays in logs; the user-facing message stays short.
+            source_log.info("VERIFY_CODE_CLASSES strategy=%s count=%d classes=%s",
+                            strategy_id, len(scanned_classes), scanned_classes)
+            entrypoint = (compatibility or {}).get("entrypoint")
+            syntax_message = (
+                f"Dynamic source security check passed. Strategy class: {entrypoint} "
+                f"({len(scanned_classes)} class definitions scanned)."
+                if entrypoint else
+                f"Dynamic source security check passed. {len(scanned_classes)} class definitions scanned."
+            )
         except (DynamicStrategyLoadError, DynamicStrategySecurityError, Exception) as exc:
             syntax_ok = False
             syntax_message = f"Dynamic source check failed: {exc}"
+
+    # Python syntax/security (above) is the Verify Code gate. Native incremental
+    # compatibility is reported separately: a safe generate()-only strategy
+    # passes as FULL_HISTORY_ONLY unless native incremental is explicitly
+    # required. This never approves native execution or sets incremental flags.
+    if (
+        source_code.strip() and syntax_ok and not compatibility["compatible"]
+        and _generate_only_full_history_eligible(compatibility)
+        and not _native_incremental_explicitly_required(params)
+    ):
+        return await _verify_full_history_only(strategy, strategy_id, params, compatibility, syntax_message, db)
 
     # Admin Verify Code is an explicit acceptance gate for *new* native strategies.
     # Existing live deployments are not modified by this check.
@@ -1013,6 +1111,7 @@ async def validate_strategy_code(
         updated["live_incremental_parity_verified"] = False
         updated["live_incremental_extended_parity_verified"] = False
         updated.pop("live_incremental_approved_source_sha256", None)
+        updated.pop("live_incremental_extended_parity_report", None)
         updated = _set_workflow_state(updated, validation={
             "ok": False, "message": validation_message,
             "checked_at": datetime.now(timezone.utc).isoformat(),
@@ -1043,10 +1142,25 @@ async def validate_strategy_code(
             "right_edge_samples": 0,
             "activation_status": "extended_parity_required",
         }
-        updated["live_incremental_enabled"] = False
-        updated["live_incremental_parity_verified"] = False
-        updated["live_incremental_extended_parity_verified"] = False
-        updated.pop("live_incremental_approved_source_sha256", None)
+        source_sha = hashlib.sha256(str(updated.get("source_code") or "").strip().encode("utf-8")).hexdigest()
+        prior_report = updated.get("live_incremental_extended_parity_report")
+        preserve_extended_approval = bool(
+            isinstance(prior_report, dict)
+            and prior_report.get("schema") in EXTENDED_REPORT_SCHEMAS
+            and prior_report.get("passed") is True
+            and prior_report.get("approval_eligible") is True
+            and str(prior_report.get("source_sha256") or "").lower() == source_sha
+            and str(updated.get("live_incremental_approved_source_sha256") or "").lower() == source_sha
+            and updated.get("live_incremental_enabled") is True
+            and updated.get("live_incremental_parity_verified") is True
+            and updated.get("live_incremental_extended_parity_verified") is True
+        )
+        if not preserve_extended_approval:
+            updated["live_incremental_enabled"] = False
+            updated["live_incremental_parity_verified"] = False
+            updated["live_incremental_extended_parity_verified"] = False
+            updated.pop("live_incremental_approved_source_sha256", None)
+            updated.pop("live_incremental_extended_parity_report", None)
         validation_message = (
             "Source syntax/security and native incremental STRUCTURE passed "
             "(static only; no market candles or backtest executed). "
@@ -1206,6 +1320,12 @@ async def _execute_sandbox_backtest(
         runtime_config=payload.runtime_config,
         progress_callback=progress_callback,
         activity_label="ADMIN_SANDBOX",
+        # V9.6's native runtime has a fixed 80,000 closed-M5-bar warmup.
+        # Other strategies retain the existing selected-window-only sandbox behavior.
+        warmup_candles=BacktestService.resolve_required_warmup_candles(
+            str((strategy.parameters or {}).get("source_code") or ""),
+            str(payload.timeframe),
+        ),
     )
 
     result = service_response.result
@@ -1596,7 +1716,8 @@ async def update_strategy(
     else:
         strategy.visibility = requested_visibility
         if strategy.visibility == PUBLIC_VISIBILITY:
-            _ensure_publish_gate(params)
+            # Saving with PUBLIC visibility is the same public Publish workflow.
+            _ensure_publish_gate(params, allow_full_history_only=True)
             _ensure_strategy_runtime_resolvable(strategy)
             strategy.published_by = as_uuid_or_str(admin_user["user_id"])
         elif payload.visibility is not None:
@@ -2057,15 +2178,63 @@ def _ensure_strategy_runtime_resolvable(strategy: Strategy) -> None:
         )
 
 
-def _ensure_publish_gate(params: dict[str, Any]) -> None:
+def _full_history_only_publish_block_reason(params: dict[str, Any], source: str, contract: dict) -> Optional[str]:
+    """None when a non-native source may be published as FULL_HISTORY_ONLY; else why not.
+
+    Every condition is re-derived from the current source/params; the
+    persisted execution-mode marker is trusted only alongside a successful
+    Verify Code record for the current source/config hash.
+    """
+    try:
+        validate_dynamic_strategy_source(source)
+    except Exception as exc:
+        return f"source failed syntax/security validation: {exc}"
+    if not _generate_only_full_history_eligible(contract):
+        return "generate() is not valid for FULL_HISTORY_ONLY execution. " + " ".join(contract.get("errors") or [])
+    if _native_incremental_explicitly_required(params):
+        return "native incremental is explicitly required but not implemented. " + " ".join(contract.get("errors") or [])
+    validation = _get_workflow_state(params).get("validation") or {}
+    stored_contract = params.get("live_incremental_contract") or {}
+    if not (
+        validation.get("ok") is True
+        and validation.get("source_hash") == _strategy_hash_from_params(params)
+        and validation.get("execution_mode") == "FULL_HISTORY_ONLY"
+        and validation.get("native_incremental_status") == "NOT_READY"
+        and isinstance(stored_contract, dict)
+        and stored_contract.get("execution_mode") == "FULL_HISTORY_ONLY"
+        and stored_contract.get("native_status") == "NOT_READY"
+    ):
+        return "run Verify Code successfully for the latest source/config (FULL_HISTORY_ONLY verification missing or outdated)."
+    # A FULL_HISTORY_ONLY record must never carry native approval state.
+    if (
+        params.get("live_incremental_enabled") is True
+        or params.get("live_incremental_parity_verified") is True
+        or params.get("live_incremental_extended_parity_verified") is True
+        or params.get("live_incremental_approved_source_sha256")
+    ):
+        return "native incremental approval flags are set on a FULL_HISTORY_ONLY source; re-run Verify Code."
+    return None
+
+
+def _ensure_publish_gate(params: dict[str, Any], *, allow_full_history_only: bool = False) -> None:
+    """Verify + Sandbox evidence for the current source/config.
+
+    Native-compatible sources keep the original requirements. With
+    allow_full_history_only (public Publish workflow only), a safe
+    generate()-only source verified as FULL_HISTORY_ONLY may also pass;
+    this never approves or enables native incremental execution.
+    """
     source = str(params.get("source_code") or "").strip()
     if source:
-        contract = inspect_incremental_source(source)
+        contract = _native_contract(source)
         if not contract["compatible"]:
-            raise HTTPException(status_code=400, detail=(
-                "Publish blocked: source is not native incremental compatible. "
-                + " ".join(contract["errors"])
-            ))
+            reason = (
+                _full_history_only_publish_block_reason(params, source, contract)
+                if allow_full_history_only else
+                "source is not native incremental compatible. " + " ".join(contract["errors"])
+            )
+            if reason is not None:
+                raise HTTPException(status_code=400, detail="Publish blocked: " + reason)
     workflow = _get_workflow_state(params)
     current_hash = _strategy_hash_from_params(params)
     validation = workflow.get("validation") or {}
@@ -2180,7 +2349,7 @@ async def publish_strategy(
 ):
     strategy = await _get_strategy_or_404(db, strategy_id)
     params = dict(strategy.parameters or {})
-    _ensure_publish_gate(params)
+    _ensure_publish_gate(params, allow_full_history_only=True)
     _ensure_strategy_runtime_resolvable(strategy)
     await _ensure_default_runtime_preset(db, strategy, admin_user)
     strategy.visibility = PUBLIC_VISIBILITY

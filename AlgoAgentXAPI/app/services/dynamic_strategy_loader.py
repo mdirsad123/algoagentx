@@ -31,6 +31,12 @@ BANNED_IMPORTS = {
 }
 
 ALLOWED_IMPORT_ROOTS = {"pandas", "numpy", "math", "datetime", "statistics", "__future__", "dataclasses", "typing"}
+# One project-owned implementation module is explicitly exposed to DB source.
+# Do NOT add the whole `strategies` root: that would let pasted code import any
+# project strategy or bypass the restricted dynamic-source boundary.
+TRUSTED_STRATEGY_IMPORTS = {
+    "strategies.v96_native_runtime": {"V96NativeIncrementalStrategy"},
+}
 
 BANNED_CALL_NAMES = {
     "open", "eval", "exec", "compile", "input", "help", "dir", "globals", "locals", "vars",
@@ -98,7 +104,13 @@ def _safe_import(name: str, globals: Any = None, locals: Any = None, fromlist: t
     if level == 1 and str(name) == "base_strategy":
         return _SAFE_BASE_STRATEGY_MODULE
 
-    root = str(name).split(".", 1)[0]
+    exact_name = str(name)
+    if level == 0 and exact_name in TRUSTED_STRATEGY_IMPORTS:
+        requested = set(fromlist or ())
+        if not requested or not requested.issubset(TRUSTED_STRATEGY_IMPORTS[exact_name]):
+            raise ImportError(f"Import from trusted module '{name}' is restricted")
+        return builtins.__import__(name, globals, locals, fromlist, level)
+    root = exact_name.split(".", 1)[0]
     if root not in ALLOWED_IMPORT_ROOTS:
         raise ImportError(f"Import '{name}' is not allowed in strategy code")
     return builtins.__import__(name, globals, locals, fromlist, level)
@@ -122,6 +134,12 @@ class _StrategySafetyVisitor(ast.NodeVisitor):
             self.generic_visit(node)
             return
 
+        if node.level == 0 and module in TRUSTED_STRATEGY_IMPORTS:
+            imported = {alias.name for alias in node.names}
+            if not imported or not imported.issubset(TRUSTED_STRATEGY_IMPORTS[module]):
+                raise DynamicStrategySecurityError(f"Imports from trusted module '{module}' are restricted")
+            self.generic_visit(node)
+            return
         root = module.split(".", 1)[0]
         if root in BANNED_IMPORTS or root not in ALLOWED_IMPORT_ROOTS:
             raise DynamicStrategySecurityError(f"Import from '{module}' is not allowed")
@@ -255,7 +273,7 @@ _META_PARAM_KEYS = {
     "live_incremental_enabled", "live_incremental_parity_verified",
     "live_incremental_extended_parity_verified",
     "live_incremental_approved_source_sha256", "live_incremental_adapter_id",
-    "live_incremental_contract", "source_file_relative_path",
+    "live_incremental_contract", "live_incremental_extended_parity_report", "source_file_relative_path",
 }
 
 
@@ -315,8 +333,20 @@ def _load_dynamic_strategy_class_cached(source_code: str) -> type:
             sys.modules[module_name] = previous_module
 
     klass = _find_strategy_class(namespace)
+    # Exact-source pinned native runtime (e.g. NAS100 V4.24): the DB class and
+    # its generate() stay unchanged; the runtime adds the native lifecycle and
+    # is bridged through the same universal contract below.
+    from .live.pinned_native_runtimes import pinned_runtime_for_source
+    pinned = pinned_runtime_for_source(source_code)
+    if pinned is not None:
+        return pinned.build(klass, source_code)
     contract = inspect_incremental_source(source_code)
     if contract["compatible"]:
+        # A strategy may expose the lifecycle shape for research/replay while
+        # explicitly refusing native runner registration until independent
+        # release gates pass. Do not turn such a class into a native bridge.
+        if getattr(klass, "NATIVE_INCREMENTAL_RELEASE_ELIGIBLE", True) is False:
+            return klass
         return make_incremental_strategy_class(klass)
     return klass
 

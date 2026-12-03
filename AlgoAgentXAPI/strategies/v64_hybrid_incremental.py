@@ -2821,6 +2821,9 @@ class XAUUSD5MSupplyDemandRejectionV35CandidateA:
         df['_rr_atr'] = self._atr(df)
         df = self._attach_15m_context(df, self._detected_source_timeframe_minutes)
         zones=st['zones']
+        active_zones=st.get('active_zones')
+        if active_zones is None:
+            active_zones = [z for z in zones if not z.broken and not z.consumed and z.lifecycle != 'EXPIRED' and (i - z.available_index) <= self.max_zone_age]
         active_short=st['active_short']
         active_long=st['active_long']
         resistance_sequence=st['resistance_sequence']
@@ -2846,15 +2849,15 @@ class XAUUSD5MSupplyDemandRejectionV35CandidateA:
         if self._is_swing_high(df, pivot):
             resistance_sequence += 1
             candidate = self._candidate_zone(df, pivot, i, resistance_sequence, "RESISTANCE")
-            if candidate is not None:
-                self._merge_or_add(zones, candidate)
+            if candidate is not None and self._merge_or_add(zones, candidate):
+                active_zones.append(candidate)
         if self._is_swing_low(df, pivot):
             support_sequence += 1
             candidate = self._candidate_zone(df, pivot, i, support_sequence, "SUPPORT")
-            if candidate is not None:
-                self._merge_or_add(zones, candidate)
+            if candidate is not None and self._merge_or_add(zones, candidate):
+                active_zones.append(candidate)
 
-        for zone in zones:
+        for zone in active_zones:
             if zone.broken or zone.consumed:
                 continue
             age = i - zone.available_index
@@ -2926,7 +2929,7 @@ class XAUUSD5MSupplyDemandRejectionV35CandidateA:
 
         if self._open_trade is None and not confirmed:
             if active_short is None and self.enable_short:
-                zone, interaction = self._find_candidate_zone(zones, df, i, "RESISTANCE")
+                zone, interaction = self._find_candidate_zone(active_zones, df, i, "RESISTANCE")
                 if zone is not None:
                     self._counts["zone_interactions"] += 1
                     zone.last_interaction_index = i
@@ -2951,7 +2954,7 @@ class XAUUSD5MSupplyDemandRejectionV35CandidateA:
                         self._counts["rejection_setups"] += 1
 
             if active_long is None and self.enable_long:
-                zone, interaction = self._find_candidate_zone(zones, df, i, "SUPPORT")
+                zone, interaction = self._find_candidate_zone(active_zones, df, i, "SUPPORT")
                 if zone is not None:
                     self._counts["zone_interactions"] += 1
                     zone.last_interaction_index = i
@@ -2999,7 +3002,8 @@ class XAUUSD5MSupplyDemandRejectionV35CandidateA:
                     active_long.sweep_extreme = active_long.rejection_low
                 self._counts["rejection_setups"] += 1
 
-        st.update(df=df, zones=zones, active_short=active_short,
+        active_zones = [z for z in active_zones if not z.broken and not z.consumed and z.lifecycle != 'EXPIRED' and (i - z.available_index) <= self.max_zone_age]
+        st.update(df=df, zones=zones, active_zones=active_zones, active_short=active_short,
                   active_long=active_long, resistance_sequence=resistance_sequence,
                   support_sequence=support_sequence, setup_sequence=setup_sequence)
         self._live_v35_state = st
@@ -3040,7 +3044,8 @@ class XAUUSD5MSupplyDemandRejectionV35CandidateA:
         df["_rr_atr"] = self._atr(df)
         df = self._attach_15m_context(df, source_minutes)
 
-        zones = []
+        zones = []  # Complete archive retained for exact legacy merge behavior.
+        active_zones = []  # Bounded hot set for per-candle scans.
         active_short = None
         active_long = None
         resistance_sequence = 0
@@ -3067,15 +3072,17 @@ class XAUUSD5MSupplyDemandRejectionV35CandidateA:
             if self._is_swing_high(df, pivot):
                 resistance_sequence += 1
                 candidate = self._candidate_zone(df, pivot, i, resistance_sequence, "RESISTANCE")
-                if candidate is not None:
-                    self._merge_or_add(zones, candidate)
+                if candidate is not None and self._merge_or_add(zones, candidate):
+                    active_zones.append(candidate)
             if self._is_swing_low(df, pivot):
                 support_sequence += 1
                 candidate = self._candidate_zone(df, pivot, i, support_sequence, "SUPPORT")
-                if candidate is not None:
-                    self._merge_or_add(zones, candidate)
+                if candidate is not None and self._merge_or_add(zones, candidate):
+                    active_zones.append(candidate)
 
-            for zone in zones:
+            # Keep the full archive for merge parity, but scan only zones that
+            # can still affect breakout/retest decisions.
+            for zone in active_zones:
                 if zone.broken or zone.consumed:
                     continue
                 age = i - zone.available_index
@@ -3147,7 +3154,7 @@ class XAUUSD5MSupplyDemandRejectionV35CandidateA:
 
             if self._open_trade is None and not confirmed:
                 if active_short is None and self.enable_short:
-                    zone, interaction = self._find_candidate_zone(zones, df, i, "RESISTANCE")
+                    zone, interaction = self._find_candidate_zone(active_zones, df, i, "RESISTANCE")
                     if zone is not None:
                         self._counts["zone_interactions"] += 1
                         zone.last_interaction_index = i
@@ -3172,7 +3179,7 @@ class XAUUSD5MSupplyDemandRejectionV35CandidateA:
                             self._counts["rejection_setups"] += 1
 
                 if active_long is None and self.enable_long:
-                    zone, interaction = self._find_candidate_zone(zones, df, i, "SUPPORT")
+                    zone, interaction = self._find_candidate_zone(active_zones, df, i, "SUPPORT")
                     if zone is not None:
                         self._counts["zone_interactions"] += 1
                         zone.last_interaction_index = i
@@ -3219,8 +3226,8 @@ class XAUUSD5MSupplyDemandRejectionV35CandidateA:
                     if interaction == "SWEEP":
                         active_long.sweep_extreme = active_long.rejection_low
                     self._counts["rejection_setups"] += 1
-
-        self._live_v35_state = dict(df=df, zones=zones, active_short=active_short,
+            active_zones = [z for z in active_zones if not z.broken and not z.consumed and z.lifecycle != 'EXPIRED' and (i - z.available_index) <= self.max_zone_age]
+        self._live_v35_state = dict(df=df, zones=zones, active_zones=active_zones, active_short=active_short,
                                     active_long=active_long, resistance_sequence=resistance_sequence,
                                     support_sequence=support_sequence, setup_sequence=setup_sequence)
         diagnostics = {

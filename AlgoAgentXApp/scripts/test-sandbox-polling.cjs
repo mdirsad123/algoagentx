@@ -79,6 +79,15 @@ test('deadline stops stale polling without claiming task cancellation', async ()
   assert.equal(now, 6000);
 });
 
+test('default browser wait matches the four-hour backtest worker deadline', async () => {
+  let now = 0;
+  await assert.rejects(pollSandboxJob(queued, async () => queued, {
+    now: () => now,
+    sleep: async ms => { now += ms; },
+  }), /NOT cancelled/);
+  assert.equal(now, 4 * 60 * 60 * 1000);
+});
+
 test('unknown status fails closed', async () => {
   await assert.rejects(pollSandboxJob(queued, async () => ({ status: 'mystery' }), fast), /Unexpected/);
 });

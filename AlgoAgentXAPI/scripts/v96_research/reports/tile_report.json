@@ -1,0 +1,56 @@
+{
+  "dataset_rows": 389998,
+  "reference_unstable_rows": 1,
+  "windows": {
+    "6000": {
+      "rows_checked": 383997,
+      "mismatches": 1,
+      "genuine": 0,
+      "numerical_ties": 1,
+      "max_abs_sl_diff_on_matching_rows": 0.0,
+      "seconds": 165.8,
+      "details": [
+        {
+          "row": 127474,
+          "date": "2023-04-25 05:55:00",
+          "window": [
+            1,
+            1992.4715357142857,
+            "V432A_BULL_FVG|V61_BULL_FVG_DISPLACEMENT_PULLBACK"
+          ],
+          "full": [
+            0,
+            null,
+            ""
+          ],
+          "class": "NUMERICAL_TIE"
+        }
+      ]
+    },
+    "12000": {
+      "rows_checked": 377997,
+      "mismatches": 1,
+      "genuine": 0,
+      "numerical_ties": 1,
+      "max_abs_sl_diff_on_matching_rows": 0.0,
+      "seconds": 90.2,
+      "details": [
+        {
+          "row": 127474,
+          "date": "2023-04-25 05:55:00",
+          "window": [
+            1,
+            1992.4715357142857,
+            "V432A_BULL_FVG|V61_BULL_FVG_DISPLACEMENT_PULLBACK"
+          ],
+          "full": [
+            0,
+            null,
+            ""
+          ],
+          "class": "NUMERICAL_TIE"
+        }
+      ]
+    }
+  }
+}

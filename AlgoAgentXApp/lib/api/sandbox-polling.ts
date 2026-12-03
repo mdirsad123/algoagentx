@@ -30,7 +30,9 @@ export async function pollSandboxJob<T>(
   const jobId = job?.job_id || job?.id;
   const now = options.now || Date.now;
   const sleep = options.sleep || ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const deadline = now() + (options.timeoutMs ?? 15 * 60 * 1000);
+  const startedAt = now();
+  // Match Celery task_time_limit=14,400s; browser timeout never cancels the durable PG-owned job.
+  const deadline = startedAt + (options.timeoutMs ?? 4 * 60 * 60 * 1000);
   let consecutiveErrors = 0;
 
   for (;;) {
@@ -57,7 +59,9 @@ export async function pollSandboxJob<T>(
     if (now() >= deadline) {
       throw new Error(`Browser stopped waiting for Sandbox job ${jobId}. The job was NOT cancelled; check its status before retrying.`);
     }
-    await sleep(Math.min(3000, deadline - now()));
+    const elapsedMs = now() - startedAt;
+    const pollIntervalMs = elapsedMs < 60_000 ? 3000 : elapsedMs < 10 * 60_000 ? 5000 : 10_000;
+    await sleep(Math.min(pollIntervalMs, deadline - now()));
     try {
       job = unwrap(await fetchJob(jobId));
       consecutiveErrors = 0;

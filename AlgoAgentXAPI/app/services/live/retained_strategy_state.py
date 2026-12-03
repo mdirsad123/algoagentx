@@ -97,6 +97,70 @@ def is_opted_in(strategy_class: type, params: dict, *, global_enabled: bool) -> 
         actual = sha256(str(source).strip().encode('utf8')).hexdigest()
         if not approved or approved != actual:
             return False
+    is_v96 = str(getattr(strategy_class, 'VERSION', '') or '').upper().startswith('XAUUSD_M5_V9_6')
+    if is_v96:
+        # V9.6 may only opt in when the dedicated, DB-source-bound extended
+        # parity workflow has recorded an approval-eligible report. Static
+        # Verify Code and Sandbox success are not native execution approval.
+        report = params.get('live_incremental_extended_parity_report')
+        if not isinstance(report, dict):
+            return False
+        if report.get('schema') != 'V96_EXTENDED_INCREMENTAL_PARITY_V1':
+            return False
+        if report.get('approval_eligible') is not True or report.get('passed') is not True:
+            return False
+        # A report is not an approval until the parity workflow committed it
+        # after re-locking the DB rows and rechecking the exact source SHA.
+        if report.get('approval_status') != 'APPROVED' or not report.get('approved_at'):
+            return False
+        if str(report.get('source_sha256') or '').lower() != actual:
+            return False
+        market_data = report.get('market_data_source')
+        if not isinstance(market_data, dict) or len(str(market_data.get('data_sha256') or '')) != 64:
+            return False
+        required_report_gates = (
+            'source_sha_present', 'static_native_protocol_compatible',
+            'dynamic_native_loader_passed', 'warmup_80000_passed',
+            'chronological_extended_windows_passed', 'signal_parity_zero_mismatches',
+            'snapshot_restore_passed', 'duplicate_idempotency_passed',
+            'gap_fail_closed_passed', 'parent_engine_is_fully_retained',
+            'bos_policy_satisfied',
+        )
+        report_gates = report.get('gates')
+        if not isinstance(report_gates, dict) or any(report_gates.get(key) is not True for key in required_report_gates):
+            return False
+        try:
+            report_windows = int(report.get('windows') or 0)
+            report_tested_bars = int(report.get('tested_bars') or 0)
+            report_mismatches = int(report.get('mismatch_count') or 0)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if report_windows < 4 or report_tested_bars < 96 or report_mismatches != 0:
+            return False
+    if getattr(strategy_class, 'NATIVE_REPORT_SCHEMA', None) == 'NAS100_V424_EXTENDED_INCREMENTAL_PARITY_V1':
+        # Exact-source pinned NAS100 V4.24 runtime: native selection requires the
+        # committed DB-bound report from app.tools.run_nas100_v424_extended_parity.
+        from .pinned_native_runtimes import NAS100_V424_REQUIRED_GATES
+        report = params.get('live_incremental_extended_parity_report')
+        if not source or not isinstance(report, dict):
+            return False
+        if (report.get('schema') != 'NAS100_V424_EXTENDED_INCREMENTAL_PARITY_V1'
+                or report.get('passed') is not True or report.get('approval_eligible') is not True
+                or report.get('approval_status') != 'APPROVED' or not report.get('approved_at')
+                or str(report.get('source_sha256') or '').lower() != actual):
+            return False
+        market_data = report.get('market_data_source')
+        if not isinstance(market_data, dict) or len(str(market_data.get('data_sha256') or '')) != 64:
+            return False
+        gates = report.get('gates')
+        if not isinstance(gates, dict) or any(gates.get(key) is not True for key in NAS100_V424_REQUIRED_GATES):
+            return False
+        try:
+            if (int(report.get('windows') or 0) < 4 or int(report.get('tested_bars') or 0) < 96
+                    or int(report.get('mismatch_count', -1)) != 0):
+                return False
+        except (TypeError, ValueError, OverflowError):
+            return False
     return bool(
         global_enabled and params.get('live_incremental_enabled') is True
         and params.get('live_incremental_parity_verified') is True
@@ -130,6 +194,30 @@ class RetainedStateCache:
         if self._entries.pop(deployment_id, None) is not None:
             log.info('RUNNER_INCREMENTAL_INVALIDATED deployment=%s reason=%s', deployment_id, reason)
 
+    @staticmethod
+    def _session_gap_allowed(entry: RetainedEntry, previous: datetime, next_time: datetime,
+                             timeframe_seconds: int, previous_candle: dict | None) -> bool:
+        """Accept a market-session gap only for strategies that declare native gap handling.
+
+        The latest DB candle's immediate DB predecessor must be exactly the
+        retained last candle (time identity here; the OHLCV fingerprint is
+        checked separately by the caller), so no stored candle was skipped.
+        """
+        if not bool(getattr(entry.strategy, 'LIVE_INCREMENTAL_GAP_TOLERANT', False)):
+            return False
+        if previous_candle is None or timeframe_seconds <= 0:
+            return False
+        try:
+            predecessor_time = utc(canonical_candle(previous_candle)['Date'])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+        delta = (next_time - previous).total_seconds()
+        if predecessor_time != previous or delta <= timeframe_seconds or delta % timeframe_seconds:
+            return False
+        log.info('RUNNER_INCREMENTAL_SESSION_GAP_ACCEPTED previous=%s next=%s missing_bars=%s',
+                 previous, next_time, int(delta // timeframe_seconds) - 1)
+        return True
+
     def rebase_due(self, deployment_id: str, *, history_bars: int, max_advances: int) -> bool:
         entry = self._entries.get(deployment_id)
         return entry is not None and entry.candle_count >= history_bars + max_advances
@@ -150,7 +238,8 @@ class RetainedStateCache:
             failures.append('fingerprint_changed')
         if utc(last_processed) != previous:
             failures.append('cursor_mismatch')
-        if utc(next_candle_time) != expected:
+        if utc(next_candle_time) != expected and not self._session_gap_allowed(
+                entry, previous, utc(next_candle_time), timeframe_seconds, previous_candle):
             failures.append('nonconsecutive_candle')
         actual_candle_fingerprint = None
         if previous_candle is None:

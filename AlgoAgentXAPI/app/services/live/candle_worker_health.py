@@ -26,7 +26,12 @@ def collector_status(stats: dict, now: datetime, *, stale_seconds: int = 420, st
         return 'IDLE'  # Zero matched deployments is not a healthy trading feed.
     last_completed = _timestamp(stats.get('last_poll_completed_at'))
     if last_completed is not None:
-        return 'HEALTHY' if 0 <= (now - last_completed).total_seconds() <= stale_seconds else 'DEGRADED'
+        if 0 <= (now - last_completed).total_seconds() <= stale_seconds:
+            return 'HEALTHY'
+        # Every deployment is idle because the broker's own session calendar
+        # says the market is closed; the collector still owns resumption.
+        closed_until = _timestamp(stats.get('all_sessions_closed_until'))
+        return 'HEALTHY' if closed_until is not None and closed_until > now else 'DEGRADED'
     started = _timestamp(stats.get('started_at'))
     return 'STARTING' if started and 0 <= (now - started).total_seconds() < startup_seconds else 'DEGRADED'
 
@@ -41,6 +46,9 @@ def collector_owns_broker_ingestion(heartbeat: dict | None, now: datetime, *, st
         return False
     completed = _timestamp(heartbeat.get('last_poll_completed_at'))
     heartbeat_at = _timestamp(heartbeat.get('heartbeat_at'))
-    return bool(completed and heartbeat_at and
-                0 <= (now - completed).total_seconds() <= stale_seconds and
-                0 <= (now - heartbeat_at).total_seconds() <= 90)
+    if not (completed and heartbeat_at and 0 <= (now - heartbeat_at).total_seconds() <= 90):
+        return False
+    if 0 <= (now - completed).total_seconds() <= stale_seconds:
+        return True
+    closed_until = _timestamp(heartbeat.get('all_sessions_closed_until'))
+    return bool(closed_until is not None and closed_until > now)

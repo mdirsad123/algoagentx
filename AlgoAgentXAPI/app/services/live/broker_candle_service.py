@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -128,15 +129,117 @@ async def _get_deployment_and_broker(db: AsyncSession, deployment_id: UUID) -> t
     return deployment, broker, source
 
 
-async def refresh_deployment_candles(db: AsyncSession, deployment_id: UUID, count: int = 300, *, allow_empty: bool = False) -> dict[str, Any]:
+# Process-local de-duplication of identical TradeLocker history reads. Several
+# deployments on the same broker account/symbol/timeframe previously issued
+# one REST request each for the very same closed candle. Concurrent callers now
+# share one in-flight request, and a just-completed response is reused for a
+# short window. Only broker OHLCV is shared: every deployment still persists
+# its own rows, and nothing is synthesized.
+_RATES_INFLIGHT: dict[tuple[str, str, str], tuple[asyncio.Future, int, int, datetime]] = {}
+_RATES_RECENT: dict[tuple[str, str, str], tuple[float, int, list, int, datetime]] = {}
+_RATES_SHARE_SOURCES = {"TRADELOCKER"}
+CLOSE_GRACE_SECONDS = 2
+
+
+def _rates_reuse_seconds() -> float:
+    return max(0.0, float(getattr(settings, "live_tradelocker_rates_reuse_seconds", 2.0) or 0.0))
+
+
+def closed_bucket(moment: datetime, timeframe: str) -> int:
+    """Index of the newest candle that is CLOSED (+grace) at ``moment``.
+
+    Two reads share a response only when they agree on this index: a response
+    requested before a candle's close (+grace) can never stand in for a read
+    made after it, so a just-closed candle is never missed or mislabelled.
+    """
+    seconds = _timeframe_minutes(timeframe) * 60
+    return int((moment.timestamp() - CLOSE_GRACE_SECONDS) // seconds)
+
+
+def reset_shared_rates_cache() -> None:
+    """Test helper; never required in production."""
+    _RATES_INFLIGHT.clear()
+    _RATES_RECENT.clear()
+
+
+async def fetch_rates_shared(adapter: Any, *, source: str, broker_account_id: Any, symbol: str,
+                             timeframe: str, count: int) -> tuple[list, bool, datetime]:
+    """Return (rates, shared, requested_at).
+
+    requested_at is when the broker request that produced ``rates`` was sent;
+    candle closedness must be judged against it, never against persist time.
+    Identical concurrent requests in the same closed-candle bucket hit the
+    broker once.
+    """
+    requested_at = datetime.now(timezone.utc)
+    if source not in _RATES_SHARE_SOURCES:
+        return await adapter.get_rates(symbol, timeframe, count), False, requested_at
+    key = (str(broker_account_id), str(symbol).strip().upper(), str(timeframe).strip().upper())
+    bucket = closed_bucket(requested_at, timeframe)
+    reuse = _rates_reuse_seconds()
+    recent = _RATES_RECENT.get(key)
+    if (recent and reuse > 0 and time.monotonic() - recent[0] <= reuse and recent[1] >= count
+            and recent[3] == bucket):
+        return recent[2], True, recent[4]
+    inflight = _RATES_INFLIGHT.get(key)
+    if (inflight is not None and not inflight[0].done() and inflight[1] >= count
+            and inflight[2] == bucket):
+        # Shield: a caller timing out must not cancel another caller's request.
+        return await asyncio.shield(inflight[0]), True, inflight[3]
+
+    async def _request() -> list:
+        rates = await adapter.get_rates(symbol, timeframe, count)
+        _RATES_RECENT[key] = (time.monotonic(), count, rates, bucket, requested_at)
+        return rates
+
+    future = asyncio.ensure_future(_request())
+    _RATES_INFLIGHT[key] = (future, count, bucket, requested_at)
+
+    def _release(done: asyncio.Future, key=key) -> None:
+        current = _RATES_INFLIGHT.get(key)
+        if current is not None and current[0] is done:
+            _RATES_INFLIGHT.pop(key, None)
+        if not done.cancelled():
+            done.exception()  # mark retrieved; callers receive it via await
+
+    future.add_done_callback(_release)
+    return await asyncio.shield(future), False, requested_at
+
+
+async def refresh_deployment_candles(db: AsyncSession, deployment_id: UUID, count: int = 300, *, allow_empty: bool = False,
+                                     lightweight: bool = False, before: datetime | None = None) -> dict[str, Any]:
+    """Fetch and persist closed broker candles.
+
+    lightweight=True is the hot polling path: no per-poll STARTED/NO_NEW log
+    rows, one batched upsert, and no full-table candle count. Interactive and
+    backfill callers keep the original diagnostics.
+    """
+    started = time.perf_counter()
     deployment, broker, source = await _get_deployment_and_broker(db, deployment_id)
-    safe_count = max(1, min(int(count or 300), 2000))
+    # ``before`` = bounded, paginated broker history older than that open time
+    # (missing-candle recovery beyond a single short window). Never synthesized.
+    max_count = 2000
+    if before is not None:
+        max_count = max(120, int(getattr(settings, "live_tradelocker_gap_backfill_max_bars", 6000)))
+    safe_count = max(1, min(int(count or 300), max_count))
     resolved_symbol = _resolve_symbol(deployment, broker)
-    await _write_log(db, deployment, "CANDLE_REFRESH_STARTED", f"{source} candle refresh started for {resolved_symbol} {deployment.timeframe}", metadata={"count": safe_count, "source": source})
+    if not lightweight:
+        await _write_log(db, deployment, "CANDLE_REFRESH_STARTED", f"{source} candle refresh started for {resolved_symbol} {deployment.timeframe}", metadata={"count": safe_count, "source": source})
 
     adapter = get_broker_adapter(broker, db)
+    timings: dict[str, float] = {"db_load_ms": round((time.perf_counter() - started) * 1000, 1)}
+    rest_started = time.perf_counter()
+    shared = False
     try:
-        rates = await adapter.get_rates(resolved_symbol, deployment.timeframe, safe_count)
+        if before is not None and source == "TRADELOCKER" and hasattr(adapter, "get_rates_history"):
+            requested_at = datetime.now(timezone.utc)
+            rates = await adapter.get_rates_history(resolved_symbol, deployment.timeframe, safe_count,
+                                                    before=before if before.tzinfo else before.replace(tzinfo=timezone.utc))
+        else:
+            rates, shared, requested_at = await fetch_rates_shared(
+                adapter, source=source, broker_account_id=broker.id, symbol=resolved_symbol,
+                timeframe=deployment.timeframe, count=safe_count,
+            )
     except Exception as exc:
         message = str(exc)
         await _write_log(db, deployment, "CANDLE_REFRESH_FAILED", message, "ERROR", {"source": source, "symbol": resolved_symbol})
@@ -155,13 +258,19 @@ async def refresh_deployment_candles(db: AsyncSession, deployment_id: UUID, coun
         # The independent live poller opts into this non-error result so its
         # M5-boundary backoff runs. Other callers preserve their prior behavior.
         if source == "TRADELOCKER" and allow_empty:
-            await _write_log(
-                db, deployment, "CANDLE_REFRESH_NO_NEW_CANDLE",
-                f"No new broker candles available for {resolved_symbol} {deployment.timeframe}",
-                metadata={"source": source, "symbol": resolved_symbol, "timeframe": deployment.timeframe},
-            )
-            await db.commit()
+            timings["rest_ms"] = round((time.perf_counter() - rest_started) * 1000, 1)
+            if not lightweight:
+                await _write_log(
+                    db, deployment, "CANDLE_REFRESH_NO_NEW_CANDLE",
+                    f"No new broker candles available for {resolved_symbol} {deployment.timeframe}",
+                    metadata={"source": source, "symbol": resolved_symbol, "timeframe": deployment.timeframe},
+                )
+                await db.commit()
+            else:
+                await db.rollback()
             return {
+                "timings_ms": timings,
+                "shared_request": shared,
                 "source": source,
                 "symbol": deployment.instrument,
                 "resolved_symbol": resolved_symbol,
@@ -179,9 +288,15 @@ async def refresh_deployment_candles(db: AsyncSession, deployment_id: UUID, coun
         await db.commit()
         raise HTTPException(status_code=400, detail=message)
 
+    timings["rest_ms"] = round((time.perf_counter() - rest_started) * 1000, 1)
+    persist_started = time.perf_counter()
     upserted = 0
     skipped_forming = 0
-    now_utc = datetime.now(timezone.utc)
+    # Closedness is judged at the moment the broker request was SENT: a bar
+    # still forming at request time is never stored as closed, even if the
+    # response is persisted (or shared) after its nominal close.
+    now_utc = requested_at
+    batch_values: list[dict[str, Any]] = []
     for item in rates:
         if item.get("success") is False:
             continue
@@ -213,6 +328,10 @@ async def refresh_deployment_candles(db: AsyncSession, deployment_id: UUID, coun
             # ON CONFLICT intentionally preserves the original first-ingest time.
             "created_at": datetime.now(timezone.utc),
         }
+        if lightweight:
+            batch_values.append(values)
+            upserted += 1
+            continue
         stmt = insert(LiveMarketCandle).values(**values)
         stmt = stmt.on_conflict_do_update(
             constraint="uq_live_market_candles_dep_symbol_tf_time",
@@ -232,12 +351,35 @@ async def refresh_deployment_candles(db: AsyncSession, deployment_id: UUID, coun
         await db.execute(stmt)
         upserted += 1
 
-    await _write_log(db, deployment, "CANDLE_REFRESH_COMPLETED", f"{source} candle refresh stored {upserted} closed candles", metadata={"count": safe_count, "stored": upserted, "skipped_forming": skipped_forming, "source": source})
+    if batch_values:
+        # One round trip for the hot path; identical conflict semantics.
+        stmt = insert(LiveMarketCandle).values(batch_values)
+        stmt = stmt.on_conflict_do_update(
+            constraint="uq_live_market_candles_dep_symbol_tf_time",
+            set_={
+                "broker_account_id": stmt.excluded.broker_account_id,
+                "open": stmt.excluded.open,
+                "high": stmt.excluded.high,
+                "low": stmt.excluded.low,
+                "close": stmt.excluded.close,
+                "volume": stmt.excluded.volume,
+                "source": stmt.excluded.source,
+                "is_closed": stmt.excluded.is_closed,
+                "raw_payload": stmt.excluded.raw_payload,
+                "updated_at": func.now(),
+            },
+        )
+        await db.execute(stmt)
+
+    await _write_log(db, deployment, "CANDLE_REFRESH_COMPLETED", f"{source} candle refresh stored {upserted} closed candles", metadata={"count": safe_count, "stored": upserted, "skipped_forming": skipped_forming, "source": source, "shared_request": shared})
     await db.commit()
+    timings["persist_ms"] = round((time.perf_counter() - persist_started) * 1000, 1)
 
     latest_rows = await get_latest_closed_candles(db, deployment_id, limit=5)
     latest = latest_rows[0] if latest_rows else None
-    total_count = int((await db.execute(select(func.count(LiveMarketCandle.id)).where(LiveMarketCandle.deployment_id == deployment_id))).scalar() or 0)
+    # The full count scans every stored candle (80K+ per deployment); the
+    # polling hot path does not use it.
+    total_count = None if lightweight else int((await db.execute(select(func.count(LiveMarketCandle.id)).where(LiveMarketCandle.deployment_id == deployment_id))).scalar() or 0)
     next_closed_expected_at = None
     latest_close_time = None
     latest_ingested_at = None
@@ -277,6 +419,8 @@ async def refresh_deployment_candles(db: AsyncSession, deployment_id: UUID, coun
         "latest_close": latest.get("close") if latest else None,
         "next_closed_candle_expected_at": next_closed_expected_at,
         "candles": latest_rows,
+        "shared_request": shared,
+        "timings_ms": {**timings, "total_ms": round((time.perf_counter() - started) * 1000, 1)},
     }
 
 

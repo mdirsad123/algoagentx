@@ -38,7 +38,7 @@ docker compose --env-file .env.prod -f docker-compose.yml --profile worker up -d
 # check strategy speed windows powerhsell
 docker compose --env-file .env.prod logs -f --tail 0 --no-color live_legacy_runner_worker | ForEach-Object {
     if ($_ -match 'RUNNER_GENERATE_COMPLETE.*deployment=([a-f0-9-]+).*total_wall_s=([\d.]+)') {
-        $strategy = if ($matches[1] -eq 'c07ddcb6-a82e-4174-8e35-e1b021edc871') { 'NAS100' } elseif ($matches[1] -eq '88a20c09-1035-45be-a07c-8b832cc7e91e') { 'GOLD' } else { 'OTHER' }
+        $strategy = if ($matches[1] -eq '5270c9bb-44ec-4fe6-859a-770713e90fc1') { 'NAS100' } elseif ($matches[1] -eq '37b58214-6e8a-4224-8bcf-7f6828159db0') { 'GOLD' } else { 'OTHER' }
         "$strategy : $($matches[2]) seconds"
     }
 }

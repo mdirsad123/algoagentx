@@ -21,7 +21,7 @@ import redis
 from ...core.config import settings
 from ...core.logging_config import configure_logging
 from ...core.redis_manager import redis_manager
-from .auto_runner_service import auto_runner_loop
+from .auto_runner_service import auto_runner_loop, inflight_dispatch_count
 from .live_event_bus import HEALTH_KEY_PREFIX, worker_identity
 
 configure_logging()
@@ -57,6 +57,8 @@ class RunnerMonitor:
                 "phase": self._phase,
                 "cycle_started_at": self._started_at,
                 "last_cycle_finished_at": self._last_finished_at,
+                # Deployments currently being processed in isolated tasks.
+                "inflight_deployments": inflight_dispatch_count(),
             }
 
 

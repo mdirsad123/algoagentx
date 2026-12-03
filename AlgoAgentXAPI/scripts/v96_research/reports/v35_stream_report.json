@@ -1,0 +1,14 @@
+{
+  "warmup": 80000,
+  "streamed": 120000,
+  "warmup_seconds": 217.1,
+  "warmup_ledger_mismatches": 0,
+  "stream_mismatches": 0,
+  "restores_exercised": 6,
+  "max_retained_frame_rows": 4096,
+  "max_snapshot_json_bytes": 202764,
+  "final_zone_archive": 497,
+  "per_bar_ms_median": 26.86,
+  "per_bar_ms_p99": 185.26,
+  "details": []
+}

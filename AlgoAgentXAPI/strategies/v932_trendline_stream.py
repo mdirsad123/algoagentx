@@ -157,9 +157,69 @@ class _EventState:
 
 
 class TrendlineCache:
+    SNAPSHOT_VERSION = "V932_TRENDLINE_CACHE_V1"
+
     def __init__(self):
         self._states: dict[str,_EventState]={}
         self.reset_count=0
+
+    @staticmethod
+    def _json_safe(value):
+        if isinstance(value, (pd.Timestamp,)):
+            return value.isoformat()
+        if isinstance(value, np.generic):
+            value = value.item()
+        if isinstance(value, float) and not np.isfinite(value):
+            return None
+        if isinstance(value, dict):
+            return {str(k): TrendlineCache._json_safe(v) for k,v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [TrendlineCache._json_safe(v) for v in value]
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
+        raise TypeError("TRENDLINE_SNAPSHOT_UNSUPPORTED_TYPE:"+type(value).__name__)
+
+    def snapshot(self) -> dict:
+        """Return a JSON-safe retained detector state for each parameter set."""
+        states=[]
+        for key,state in self._states.items():
+            states.append({
+                "key": key, "params": self._json_safe(state.params),
+                "dates": [str(x) for x in state.dates],
+                "opens": list(state.opens), "highs": list(state.highs),
+                "lows": list(state.lows), "closes": list(state.closes),
+                "true_ranges": list(state.true_ranges), "atrs": list(state.atrs),
+                "lines": self._json_safe(state.lines),
+                "last": self._json_safe(state.last),
+                "events": self._json_safe(state.events),
+                "anchors": self._json_safe(state.anchors),
+            })
+        return {"version": self.SNAPSHOT_VERSION, "reset_count": int(self.reset_count), "states": states}
+
+    def restore(self, snapshot: dict) -> "TrendlineCache":
+        if not isinstance(snapshot, dict) or snapshot.get("version") != self.SNAPSHOT_VERSION:
+            raise ValueError("TRENDLINE_SNAPSHOT_VERSION_MISMATCH")
+        restored={}
+        for item in snapshot.get("states", []):
+            state=_EventState(params=dict(item["params"]))
+            state.dates=[pd.Timestamp(x) for x in item["dates"]]
+            state.opens=[float(x) for x in item["opens"]]
+            state.highs=[float(x) for x in item["highs"]]
+            state.lows=[float(x) for x in item["lows"]]
+            state.closes=[float(x) for x in item["closes"]]
+            state.true_ranges=[float(x) for x in item["true_ranges"]]
+            state.atrs=[float(x) if x is not None else float("nan") for x in item["atrs"]]
+            state.lines=list(item["lines"])
+            state.last=dict(item["last"])
+            state.events=list(item["events"])
+            state.anchors=list(item["anchors"])
+            n=state.size
+            if any(len(getattr(state,name)) != n for name in ("opens","highs","lows","closes","true_ranges","atrs")):
+                raise ValueError("TRENDLINE_SNAPSHOT_LENGTH_MISMATCH")
+            restored[item["key"]]=state
+        self._states=restored
+        self.reset_count=int(snapshot.get("reset_count",0))
+        return self
 
     def detect(self, df:pd.DataFrame, params:dict|None=None):
         p={**frozen.DEFAULTS,**(params or {})}

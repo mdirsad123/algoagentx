@@ -1,0 +1,329 @@
+{
+  "timeZone": "America/New_York",
+  "blockTrading": false,
+  "holidays": [
+    {
+      "name": "Dormition of the Mother of God",
+      "date": "28-08-2026",
+      "workingState": "OPEN",
+      "session_beforemarket": null,
+      "session_preopen": null,
+      "session_regular": null,
+      "session_postclose": null,
+      "session_aftermarket": null
+    },
+    {
+      "name": "Canada Day / SAR Establishment Day",
+      "date": "01-07-2026",
+      "workingState": "OPEN",
+      "session_beforemarket": null,
+      "session_preopen": null,
+      "session_regular": null,
+      "session_postclose": null,
+      "session_aftermarket": null
+    },
+    {
+      "name": "Civic Holiday (CA)",
+      "date": "03-08-2026",
+      "workingState": "OPEN",
+      "session_beforemarket": null,
+      "session_preopen": null,
+      "session_regular": null,
+      "session_postclose": null,
+      "session_aftermarket": null
+    },
+    {
+      "name": "Independence Day",
+      "date": "03-07-2026",
+      "workingState": "OPEN",
+      "session_beforemarket": null,
+      "session_preopen": null,
+      "session_regular": null,
+      "session_postclose": null,
+      "session_aftermarket": null
+    },
+    {
+      "name": "Independence Day",
+      "date": "02-07-2026",
+      "workingState": "OPEN",
+      "session_beforemarket": null,
+      "session_preopen": null,
+      "session_regular": null,
+      "session_postclose": null,
+      "session_aftermarket": null
+    },
+    {
+      "name": "Summer Bank Holiday (UK)",
+      "date": "31-08-2026",
+      "workingState": "OPEN",
+      "session_beforemarket": null,
+      "session_preopen": null,
+      "session_regular": null,
+      "session_postclose": null,
+      "session_aftermarket": null
+    },
+    {
+      "name": "Independence Day",
+      "date": "06-07-2026",
+      "workingState": "OPEN",
+      "session_beforemarket": null,
+      "session_preopen": null,
+      "session_regular": null,
+      "session_postclose": null,
+      "session_aftermarket": null
+    },
+    {
+      "name": "Veterans Day (US)",
+      "date": "11-11-2026",
+      "workingState": "OPEN",
+      "session_beforemarket": null,
+      "session_preopen": null,
+      "session_regular": null,
+      "session_postclose": null,
+      "session_aftermarket": null
+    },
+    {
+      "name": "Thanksgiving (US)",
+      "date": "27-11-2026",
+      "workingState": "OPEN",
+      "session_beforemarket": null,
+      "session_preopen": null,
+      "session_regular": null,
+      "session_postclose": null,
+      "session_aftermarket": null
+    },
+    {
+      "name": "Black Consciousness Day (BR)",
+      "date": "20-11-2026",
+      "workingState": "OPEN",
+      "session_beforemarket": null,
+      "session_preopen": null,
+      "session_regular": null,
+      "session_postclose": null,
+      "session_aftermarket": null
+    },
+    {
+      "name": "Thanksgiving (US)",
+      "date": "26-11-2026",
+      "workingState": "OPEN",
+      "session_beforemarket": null,
+      "session_preopen": null,
+      "session_regular": null,
+      "session_postclose": null,
+      "session_aftermarket": null
+    },
+    {
+      "name": "Thanksgiving Day (CAD)",
+      "date": "12-10-2026",
+      "workingState": "OPEN",
+      "session_beforemarket": null,
+      "session_preopen": null,
+      "session_regular": null,
+      "session_postclose": null,
+      "session_aftermarket": null
+    },
+    {
+      "name": "Chinese National Day",
+      "date": "01-10-2026",
+      "workingState": "OPEN",
+      "session_beforemarket": null,
+      "session_preopen": null,
+      "session_regular": null,
+      "session_postclose": null,
+      "session_aftermarket": null
+    },
+    {
+      "name": "Chung Yeung Festival (Obs)",
+      "date": "19-10-2026",
+      "workingState": "OPEN",
+      "session_beforemarket": null,
+      "session_preopen": null,
+      "session_regular": null,
+      "session_postclose": null,
+      "session_aftermarket": null
+    },
+    {
+      "name": "Labor Day",
+      "date": "07-09-2026",
+      "workingState": "OPEN",
+      "session_beforemarket": null,
+      "session_preopen": null,
+      "session_regular": null,
+      "session_postclose": null,
+      "session_aftermarket": null
+    }
+  ],
+  "session_preopen": null,
+  "session_beforemarket": null,
+  "session_regular": {
+    "sub_type": [
+      {
+        "name": "CLOSED",
+        "sessionTime": [
+          {
+            "startTime": "00:00",
+            "endTime": "18:00"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "00:00"
+          }
+        ]
+      },
+      {
+        "name": "CLOSED",
+        "sessionTime": [
+          {
+            "startTime": "18:00",
+            "endTime": "18:00"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "00:00"
+          }
+        ]
+      },
+      {
+        "name": "OPEN",
+        "sessionTime": [
+          {
+            "startTime": "18:00",
+            "endTime": "18:00"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "16:54"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "16:54"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "16:54"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "16:54"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "16:54"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "00:00"
+          }
+        ]
+      },
+      {
+        "name": "PAUSE",
+        "sessionTime": [
+          {
+            "startTime": "18:00",
+            "endTime": "18:01"
+          },
+          {
+            "startTime": "16:54",
+            "endTime": "18:01"
+          },
+          {
+            "startTime": "16:54",
+            "endTime": "18:05"
+          },
+          {
+            "startTime": "16:54",
+            "endTime": "18:01"
+          },
+          {
+            "startTime": "16:54",
+            "endTime": "18:01"
+          },
+          {
+            "startTime": "16:54",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "00:00"
+          }
+        ]
+      },
+      {
+        "name": "OPEN",
+        "sessionTime": [
+          {
+            "startTime": "18:01",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "18:01",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "18:05",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "18:01",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "18:01",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "00:00"
+          },
+          {
+            "startTime": "00:00",
+            "endTime": "00:00"
+          }
+        ]
+      }
+    ]
+  },
+  "session_aftermarket": null,
+  "session_postclose": null
+}

@@ -69,3 +69,33 @@ async def create_equity_point(db: AsyncSession, deployment: StrategyDeployment, 
         metadata_json={"equity": str(equity), "realized_pnl": str(realized), "unrealized_pnl": str(unrealized), "effective_capital": str(capital), "effective_capital_source": capital_snapshot.effective_capital_source},
     ))
     return point
+
+
+def trading_day_start(broker_account: BrokerAccount | None, now: datetime | None = None) -> tuple[datetime, str]:
+    """Start of the account's current trading day as a UTC instant, plus its label.
+
+    Precedence: an explicit per-account metadata_json['trading_day_timezone']
+    (IANA), then settings.live_trading_day_timezone (default UTC). Brokers that
+    report their own "today" figures (TradeLocker todayNet) are used directly
+    by callers instead of this local boundary.
+    """
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    from ...core.config import settings
+
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    meta = getattr(broker_account, "metadata_json", None) or {}
+    name = meta.get("trading_day_timezone") if isinstance(meta, dict) else None
+    source = "ACCOUNT_SETTING" if name else "PLATFORM_DEFAULT"
+    name = str(name or getattr(settings, "live_trading_day_timezone", "UTC") or "UTC")
+    if source == "PLATFORM_DEFAULT" and name.upper() in {"UTC", "ETC/UTC", "Z"}:
+        # Broker server timezone is unknown for this account: say so explicitly.
+        name, source = "UTC", "UTC_FALLBACK_BROKER_TIMEZONE_UNKNOWN"
+    try:
+        zone = ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        zone, name, source = timezone.utc, "UTC", "INVALID_TIMEZONE_FALLBACK_UTC"
+    local = now.astimezone(zone)
+    start = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return start.astimezone(timezone.utc), f"{name}:{source}"

@@ -1,0 +1,18 @@
+{
+  "window": 6000,
+  "rows_evaluated": 1129,
+  "groups": {
+    "final_signal": 4,
+    "v62_candidate": 4,
+    "v9245_candidate": 4,
+    "pre_gap": 3,
+    "random": 3,
+    "all_trimmed_windows": 1129
+  },
+  "final_signals_evaluated": 4,
+  "mismatches": 0,
+  "genuine": 0,
+  "by_class": {},
+  "seconds": 1174.0,
+  "details": []
+}

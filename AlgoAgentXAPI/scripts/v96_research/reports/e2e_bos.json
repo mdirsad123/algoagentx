@@ -1,0 +1,31 @@
+[
+  {
+    "start": 131200,
+    "warmup": 80000,
+    "steps": 300,
+    "params": {
+      "v95_bos_enabled": true
+    },
+    "first": "2024-07-02 05:40:00",
+    "last": "2024-07-03 07:35:00",
+    "session_gaps_in_stream": 1,
+    "full_history_signals": 11,
+    "incremental_signals": 11,
+    "trade_ledger_events": 20,
+    "trade_ledger_identical": true,
+    "mismatch_count": 0,
+    "mismatches": [],
+    "mode_a_generate_seconds": 661.34,
+    "mode_b_warmup_seconds": 414.86,
+    "per_bar_ms_median": 3281.8,
+    "per_bar_ms_p95": 5592.0,
+    "per_bar_ms_max": 9282.0,
+    "duplicate_idempotent": true,
+    "conflicting_duplicate_rejected": true,
+    "out_of_order_rejected": true,
+    "snapshot_seconds": 1.452,
+    "snapshot_json_bytes": 358222,
+    "restore_seconds": 0.916,
+    "restore_roundtrip_identical": true
+  }
+]

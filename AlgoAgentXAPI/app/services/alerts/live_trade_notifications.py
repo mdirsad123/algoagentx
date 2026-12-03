@@ -16,7 +16,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,6 +26,7 @@ from ...db.models import (
     StrategyDeployment,
 )
 from ...db.models.strategies import Strategy
+from ..live.copy_observability import load_copy_events, resolve_copy_status_from_events
 from .telegram import resolve_chat_id, send_telegram
 
 log = logging.getLogger(__name__)
@@ -341,37 +342,20 @@ async def _build_payload(db: AsyncSession, state: LiveTradeNotificationState, ki
             state.expected_account_ids = ids
     broker_rows = (await db.execute(select(BrokerAccount).where(BrokerAccount.id.in_(ids)))).scalars().all() if ids else []
     broker_map = {str(x.id): x for x in broker_rows}
-    # A pre-submit copy failure can have no LiveOrder. Use the durable
-    # COPY_ACCOUNT_ERROR audit to distinguish a definite SKIPPED outcome from
-    # an uncertain broker POST. Do not guess from a missing order alone.
     missing_ids = [aid for aid in ids if aid not in by_account]
-    audits = []
-    if missing_ids:
-        audits = (await db.execute(select(LiveTradeLog).where(
-            LiveTradeLog.deployment_id == dep.id,
-            LiveTradeLog.event_type.in_(("COPY_ACCOUNT_ERROR", "COPY_ACCOUNT_RESULT")),
-            LiveTradeLog.created_at >= state.first_order_at - timedelta(seconds=30),
-        ).order_by(LiveTradeLog.created_at.desc()).limit(200))).scalars().all()
-    audits_by_account = {}
-    for audit in audits:
-        data = audit.metadata_json if isinstance(audit.metadata_json, dict) else {}
-        if str(data.get("signal_id")) != str(state.signal_id):
-            continue
-        aid = str(data.get("broker_account_id") or "")
-        if aid and aid not in audits_by_account:
-            audits_by_account[aid] = (audit.event_type, data)
+    # A copy can end without a LiveOrder. Resolve its actual stage from the
+    # durable copy lifecycle events (never guess from a missing order alone).
+    copy_events = await load_copy_events(
+        db, dep.id, state.signal_id, since=state.first_order_at - timedelta(seconds=30)) if missing_ids else []
     accounts = []
     for i, account_id in enumerate(ids):
         item = _order_account(by_account.get(account_id), account_id)
-        if item["status"] == "NOT_RECORDED" and account_id in audits_by_account:
-            audit_type, audit = audits_by_account[account_id]
-            # Missing order after a possible POST must NEVER become FAILED.
-            if audit_type == "COPY_ACCOUNT_ERROR" and audit.get("order_status") == "SKIPPED" and not audit.get("submitted_at"):
-                item["status"] = "SKIPPED"
-                item["reason"] = _visible_error(audit.get("reason")) or "Broker copy pre-submit failed"
-            elif audit_type == "COPY_ACCOUNT_ERROR" and audit.get("submitted_at"):
-                item["status"] = "UNCERTAIN"
-                item["reason"] = "Submission may have occurred; broker reconciliation required"
+        if item["status"] == "NOT_RECORDED":
+            resolved = resolve_copy_status_from_events(account_id, copy_events)
+            if resolved is not None:
+                item["status"] = resolved["status"]
+                item["reason"] = (str(resolved["reason"])[:160] if resolved.get("reason_safe")
+                                  else _visible_error(resolved.get("reason")) or "Broker copy pre-submit failed")
         broker = broker_map.get(account_id)
         item["role"] = "PRIMARY" if i == 0 else "CONNECTED"
         item["label"] = str(broker.account_label or "").strip()[:55] if broker else None
@@ -432,29 +416,30 @@ async def schedule_trade_events(db: AsyncSession, limit: int = 50) -> int:
             summary.payload = payload
             summary.signature = signature
             continue
-        if summary.status != "SENT" or state.last_sent_signature == signature:
-            continue
-        # Only one outstanding update at a time. New status truth is coalesced while pending.
-        updates = (await db.execute(select(LiveTradeNotificationEvent).where(
-            LiveTradeNotificationEvent.signal_id == state.signal_id,
-            LiveTradeNotificationEvent.kind == "UPDATE",
-        ).order_by(LiveTradeNotificationEvent.created_at.desc()).limit(1))).scalars().first()
-        payload["kind"] = "UPDATE"
-        if updates and updates.status in {"PENDING", "RETRYING"}:
-            updates.signature = signature
-            updates.payload = payload
-            continue
-        if updates and updates.status in {"SENDING", "AMBIGUOUS"}:
-            continue
-        state.revision = int(state.revision or 0) + 1
-        db.add(LiveTradeNotificationEvent(
-            signal_id=state.signal_id, deployment_id=state.deployment_id, user_id=state.user_id,
-            kind="UPDATE", idempotency_key=f"live:{state.signal_id}:update:{state.revision}",
-            signature=signature, payload=payload,
-        ))
-        created += 1
+        # One signal -> at most one Telegram trade message. Once the SUMMARY
+        # has been handed to the provider (SENT/SENDING/AMBIGUOUS/FAILED) no
+        # later UPDATE is ever created; stop monitoring this signal.
+        state.monitor_until = now
     await db.commit()
     return created
+
+
+def _fresh_persisted_snapshot(broker: BrokerAccount) -> dict[str, Any] | None:
+    """Return a notification snapshot from metadata_json['account_snapshot']
+    only when it is fresh; stale/missing data falls back to one broker read."""
+    from ..live.account_snapshot_service import snapshot_freshness, snapshot_from_metadata
+    snap = snapshot_from_metadata(broker.metadata_json or {})
+    if not snap:
+        return None
+    freshness = snapshot_freshness(snap)
+    if freshness.get("snapshot_stale"):
+        return None
+    return {
+        "balance": _raw(snap.get("balance")), "equity": _raw(snap.get("account_equity")),
+        "currency": str(snap.get("currency") or "")[:12],
+        "timestamp": freshness.get("snapshot_at"),
+        "source": f"{snap.get('source') or 'Broker account'} snapshot ({freshness.get('snapshot_age_seconds')}s old)",
+    }
 
 
 async def _balances(db: AsyncSession, payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -483,6 +468,12 @@ async def _balances(db: AsyncSession, payload: dict[str, Any]) -> dict[str, dict
         aid = str(account.get("broker_account_id"))
         broker = brokers.get(aid)
         if not broker or str(broker.status or "").upper() != "CONNECTED":
+            continue
+        # Prefer the reconcile worker's fresh persisted broker snapshot: no
+        # extra broker REST request per notification.
+        persisted = _fresh_persisted_snapshot(broker)
+        if persisted is not None:
+            snapshots[aid] = persisted
             continue
         # Avoid racing bursty broker copy submissions with notification snapshots.
         if idx:
@@ -514,6 +505,28 @@ async def _balances(db: AsyncSession, payload: dict[str, Any]) -> dict[str, dict
     return snapshots
 
 
+DELIVERED_OR_UNCERTAIN = ("SENDING", "SENT", "AMBIGUOUS")
+
+
+def _signal_lock_key(signal_id: object) -> int:
+    digest = hashlib.sha256(f"live-trade-telegram:{signal_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+async def _already_notified(db: AsyncSession, event: LiveTradeNotificationEvent) -> bool:
+    if str(event.kind or "").upper() != "SUMMARY":
+        return True
+    # Serialize the check-and-claim per signal across alert workers: a second
+    # worker waits until the first commits SENDING, then sees it and suppresses.
+    await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _signal_lock_key(event.signal_id)})
+    other = (await db.execute(select(LiveTradeNotificationEvent.id).where(
+        LiveTradeNotificationEvent.signal_id == event.signal_id,
+        LiveTradeNotificationEvent.id != event.id,
+        LiveTradeNotificationEvent.status.in_(DELIVERED_OR_UNCERTAIN),
+    ).limit(1))).scalar_one_or_none()
+    return other is not None
+
+
 async def process_live_trade_deliveries(db: AsyncSession, limit: int = 10) -> int:
     now = datetime.now(timezone.utc)
     # Stale provider request may have succeeded. No automatic retry after uncertainty.
@@ -540,6 +553,15 @@ async def process_live_trade_deliveries(db: AsyncSession, limit: int = 10) -> in
             LiveTradeNotificationEvent.status.in_(("PENDING", "RETRYING")),
         ).with_for_update(skip_locked=True))).scalar_one_or_none()
         if event is None:
+            continue
+        if await _already_notified(db, event):
+            # Legacy queued UPDATE rows, or any second event for a signal whose
+            # message was already handed to Telegram, are never delivered.
+            event.status = "SUPPRESSED"
+            event.error = "Duplicate notification for signal suppressed (one message per signal)"
+            event.completed_at = datetime.now(timezone.utc)
+            await db.commit()
+            log.info("LIVE_TRADE_TELEGRAM_SUPPRESSED event=%s kind=%s signal=%s", event_id, event.kind, event.signal_id)
             continue
         event.status = "SENDING"
         event.attempt = int(event.attempt or 0) + 1

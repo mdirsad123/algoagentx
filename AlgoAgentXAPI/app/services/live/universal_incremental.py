@@ -69,6 +69,24 @@ def inspect_incremental_source(source: str) -> dict[str, Any]:
     errors = (["Missing native incremental methods: " + ", ".join(missing) + ". "] if missing else [])
     if async_methods:
         errors.append("Native strategy methods must be synchronous: " + ", ".join(async_methods))
+
+    def _is_docstring(statement: ast.stmt) -> bool:
+        return (isinstance(statement, ast.Expr)
+                and isinstance(statement.value, ast.Constant)
+                and isinstance(statement.value.value, str))
+
+    def _is_unconditional_stub(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+        # A method containing only `raise ...` (apart from a docstring) is a
+        # fail-closed placeholder, not an implemented lifecycle method. The
+        # prior checker validated names/signatures only and incorrectly wrapped
+        # these methods in Strategy_NativeIncremental.
+        body = [statement for statement in node.body if not _is_docstring(statement)]
+        if body and all(isinstance(statement, ast.Raise) for statement in body):
+            return "unconditionally raises"
+        if body and all(isinstance(statement, ast.Pass) for statement in body):
+            return "contains only pass"
+        return None
+
     arities = {"generate": 1, "initialize": 3, "on_closed_bar": 2, "snapshot": 1, "restore": 3}
     for name, arity in arities.items():
         node = methods.get(name)
@@ -83,6 +101,10 @@ def inspect_incremental_source(source: str) -> dict[str, Any]:
             errors.append(f"{name} has an incompatible signature; expected {arity - 1} positional arguments after self")
         if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(node)):
             errors.append(f"{name} must return a value, not a generator")
+        if name in {"initialize", "on_closed_bar", "snapshot", "restore"}:
+            stub_reason = _is_unconditional_stub(node)
+            if stub_reason:
+                errors.append(f"{name} {stub_reason}; lifecycle method is a placeholder, not a native implementation")
     return {"compatible": not errors, "sha256": digest, "entrypoint": preferred.name,
             "interface_version": 1 if not errors else None, "errors": errors}
 

@@ -25,6 +25,13 @@ def _is_fresh(agent: MT5Agent | None) -> bool:
     return datetime.now(timezone.utc) - last <= timedelta(seconds=int(settings.mt5_agent_heartbeat_stale_seconds or 90))
 
 
+def _heartbeat_iso(agent: MT5Agent | None) -> str | None:
+    last = getattr(agent, "last_heartbeat_at", None)
+    if last is None:
+        return None
+    return (last if last.tzinfo else last.replace(tzinfo=timezone.utc)).isoformat()
+
+
 class MT5AgentAdapter(BrokerAdapter):
     def __init__(self, broker_account: BrokerAccount, db: AsyncSession | None = None):
         self.broker_account = broker_account
@@ -46,11 +53,14 @@ class MT5AgentAdapter(BrokerAdapter):
         terminal_ok = str(agent.terminal_status or "").upper() in {"CONNECTED", "OK", "READY", "TERMINAL_CONNECTED"}
         if not terminal_ok:
             return BrokerConnectionResult(False, "MT5 terminal is not connected inside the AlgoAgentX MT5 Agent.", account_login=agent.mt5_account_login, server=agent.server_name, balance=agent.balance, equity=agent.equity, currency=agent.currency, raw={"terminal_status": agent.terminal_status})
-        return BrokerConnectionResult(True, "MT5 Agent connected and terminal is ready.", account_login=agent.mt5_account_login, server=agent.server_name, balance=agent.balance, equity=agent.equity, currency=agent.currency, raw={"execution_mode": "AGENT", "agent_id": str(agent.id), "algo_trading_enabled": agent.algo_trading_enabled})
+        return BrokerConnectionResult(True, "MT5 Agent connected and terminal is ready.", account_login=agent.mt5_account_login, server=agent.server_name, balance=agent.balance, equity=agent.equity, currency=agent.currency, raw={"execution_mode": "AGENT", "agent_id": str(agent.id), "algo_trading_enabled": agent.algo_trading_enabled, "snapshot_at": _heartbeat_iso(agent)})
 
     async def get_account_info(self) -> dict[str, Any]:
         result = await self.test_connection()
-        return {"connected": result.connected, "message": result.message, "account_login": result.account_login, "server": result.server, "balance": str(result.balance) if result.balance is not None else None, "equity": str(result.equity) if result.equity is not None else None, "currency": result.currency, "raw": result.raw}
+        raw = result.raw if isinstance(result.raw, dict) else {}
+        # Balance/equity come from the agent heartbeat, so their timestamp is
+        # the heartbeat time, not the time this method was called.
+        return {"connected": result.connected, "message": result.message, "account_login": result.account_login, "server": result.server, "balance": str(result.balance) if result.balance is not None else None, "equity": str(result.equity) if result.equity is not None else None, "account_equity": str(result.equity) if result.connected and result.equity is not None else None, "account_equity_source": "MT5_AGENT_HEARTBEAT" if result.connected and result.equity is not None else None, "currency": result.currency, "snapshot_at": raw.get("snapshot_at"), "raw": result.raw}
 
     async def get_quote(self, symbol: str) -> dict[str, Any]:
         agent = await self._latest_agent()

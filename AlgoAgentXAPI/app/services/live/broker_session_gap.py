@@ -280,22 +280,73 @@ def classify_missing_slots(*, calendar: dict[str, Any], missing_open: datetime,
     while slot < end:
         minute = slot
         while minute < slot + timedelta(seconds=timeframe_seconds):
-            local = minute.astimezone(tz)
-            minute_of_day = local.hour * 60 + local.minute
-            today = local.weekday()
-            yesterday = (today - 1) % 7
-            current = overrides.get(local.date(), periods)
-            prior = overrides.get(local.date() - timedelta(days=1), periods)
-            active = any(a <= minute_of_day < b for a, b in current[today] if a < b)
-            active |= any(minute_of_day >= a for a, b in current[today] if a > b)
-            # A date-specific override replaces the entire local day.
-            if local.date() not in overrides:
-                active |= any(minute_of_day < b for a, b in prior[yesterday] if a > b)
-            if active:
+            if _minute_is_open(tz, periods, overrides, minute):
                 return 'OPEN'
             minute += timedelta(minutes=1)
         slot += timedelta(seconds=timeframe_seconds)
     return 'CLOSED'
+
+
+def _minute_is_open(tz, periods, overrides, minute: datetime) -> bool:
+    local = minute.astimezone(tz)
+    minute_of_day = local.hour * 60 + local.minute
+    today = local.weekday()
+    yesterday = (today - 1) % 7
+    current = overrides.get(local.date(), periods)
+    prior = overrides.get(local.date() - timedelta(days=1), periods)
+    active = any(a <= minute_of_day < b for a, b in current[today] if a < b)
+    active |= any(minute_of_day >= a for a, b in current[today] if a > b)
+    # A date-specific override replaces the entire local day.
+    if local.date() not in overrides:
+        active |= any(minute_of_day < b for a, b in prior[yesterday] if a > b)
+    return active
+
+
+def next_open_minute(*, calendar: dict[str, Any], start: datetime,
+                     horizon_minutes: int = 8 * 1440) -> datetime | None:
+    """First broker-calendar OPEN minute at/after start, or None if unknown.
+
+    Read-only planning aid for polling cadence. It never authorizes skipping a
+    candle: the strategy cursor still requires every actual broker candle.
+    """
+    tz = _zone(calendar.get('timeZone'))
+    if tz is None or start.tzinfo is None or calendar.get('blockTrading') is not False:
+        return None
+    try:
+        periods, overrides = _calendar_days(calendar)
+    except CalendarIncompatible:
+        return None
+    minute = start.astimezone(timezone.utc).replace(second=0, microsecond=0)
+    if minute < start:
+        minute += timedelta(minutes=1)
+    for _ in range(max(1, int(horizon_minutes))):
+        if _minute_is_open(tz, periods, overrides, minute):
+            return minute
+        minute += timedelta(minutes=1)
+    return None
+
+
+def verified_closed_resume_at(*, calendar: dict[str, Any], expected_open: datetime, now: datetime,
+                              timeframe_seconds: int, poll_grace_seconds: int = 10) -> datetime | None:
+    """When the expected slot is broker-verified CLOSED, return when to poll next.
+
+    The next poll is the close (+grace) of the first slot that contains an OPEN
+    minute, i.e. the first candle the broker can actually publish. Returns None
+    for OPEN/UNKNOWN so callers keep ordinary bounded boundary polling.
+    """
+    if timeframe_seconds < 60 or timeframe_seconds % 60:
+        return None
+    status = classify_missing_slots(calendar=calendar, missing_open=expected_open,
+                                    first_pending=expected_open + timedelta(seconds=timeframe_seconds),
+                                    timeframe_seconds=timeframe_seconds)
+    if status != 'CLOSED':
+        return None
+    first_open = next_open_minute(calendar=calendar, start=max(now, expected_open))
+    if first_open is None:
+        return None
+    epoch = int(first_open.timestamp())
+    slot_open = datetime.fromtimestamp(epoch - epoch % timeframe_seconds, tz=timezone.utc)
+    return slot_open + timedelta(seconds=timeframe_seconds + max(0, int(poll_grace_seconds)))
 
 
 async def verified_tradelocker_gap_status(adapter, symbol: str, missing_open: datetime,

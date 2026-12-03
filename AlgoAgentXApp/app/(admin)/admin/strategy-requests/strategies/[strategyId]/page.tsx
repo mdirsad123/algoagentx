@@ -1378,7 +1378,7 @@ export default function AdminStrategyWorkspacePage() {
               </div>
             )}
             {sandboxError && <p className="text-sm text-destructive" role="alert">{sandboxError}</p>}
-            <p className="text-xs text-muted-foreground">Sandbox tests the selected dates without an 80K-bar warmup. Use a separate full-history parity test before approving live incremental trading.</p>
+            <p className="text-xs text-muted-foreground">V9.6 XAUUSD M5 sandbox automatically loads up to 80K preceding candles for its warmup. Other strategies use the selected window. Sandbox success is not a full-history parity approval.</p>
             {sandboxResult && (
               <div className="space-y-3">
                 <div className="grid grid-cols-2 gap-3 text-sm">

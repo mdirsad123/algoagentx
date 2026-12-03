@@ -329,6 +329,34 @@ services:
       retries: 3
       start_period: 20s
 
+  # Run Once only: separate from long dry-test/compatibility jobs so a manual
+  # run never queues behind them. Single child; no hard task time limit.
+  live_runonce_worker:
+    build:
+      context: ./AlgoAgentXAPI
+      dockerfile: Dockerfile.prod
+    container_name: algoagentx_live_runonce_worker
+    restart: unless-stopped
+    cpus: "1.0"
+    stop_grace_period: 120s
+    env_file:
+      - .env.prod
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres_prod:5432/${POSTGRES_DB}
+      REDIS_URL: redis://redis:6379/0
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "--loglevel=info", "--concurrency=1", "--prefetch-multiplier=1", "--without-gossip", "--without-mingle", "-Q", "live_runonce", "-n", "live_runonce@%h"]
+    depends_on:
+      postgres_prod:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import pathlib; c=pathlib.Path('/proc/1/cmdline').read_bytes().decode('utf-8','ignore'); assert 'celery' in c and 'live_runonce' in c"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
   # Isolated heavy compute. Single child; recycling releases allocator high-water
   # memory after each job. Limits protect live services, not a claim of capacity.
   backtest_worker:

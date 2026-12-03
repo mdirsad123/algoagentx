@@ -14,6 +14,16 @@ from ...core.redis_manager import redis_manager
 
 JOB_TTL = 21600
 LOCK_TTL = 7200
+KINDS = {
+    'drytest': ('app.tasks.run_live_full_dry_test_task', LOCK_TTL),
+    'compatibility': ('app.tasks.run_live_compatibility_task', LOCK_TTL),
+    # Run Once executes off the HTTP request; a crashed worker must not block
+    # the button for hours, so its de-duplication marker is short-lived.
+    'runonce': ('app.tasks.run_live_auto_runner_once_task', 900),
+}
+# Run Once has its own queue/worker so it never waits behind long dry-test or
+# compatibility jobs (and they never wait behind it).
+QUEUES = {'drytest': 'live_dry_test', 'compatibility': 'live_dry_test', 'runonce': 'live_runonce'}
 
 
 def _text(value):
@@ -21,8 +31,9 @@ def _text(value):
 
 
 async def enqueue(deployment_id: str, *, kind: str = 'drytest') -> dict:
-    if kind not in {'drytest', 'compatibility'}:
+    if kind not in KINDS:
         raise ValueError('Unsupported validation job kind')
+    task_name, lock_ttl = KINDS[kind]
     redis = redis_manager.client
     if redis is None:
         raise HTTPException(status_code=503, detail="Dry-test queue requires Redis; no synchronous fallback")
@@ -30,7 +41,7 @@ async def enqueue(deployment_id: str, *, kind: str = 'drytest') -> dict:
     job_id = str(uuid4())
     claimed = False
     try:
-        claimed = bool(await redis.set(lock_key, job_id, ex=LOCK_TTL, nx=True))
+        claimed = bool(await redis.set(lock_key, job_id, ex=lock_ttl, nx=True))
         if not claimed:
             existing = await redis.get(lock_key)
             return {"job_id": _text(existing) if existing else None, "status": "QUEUED_OR_RUNNING", "deduplicated": True}
@@ -40,9 +51,8 @@ async def enqueue(deployment_id: str, *, kind: str = 'drytest') -> dict:
             await asyncio.wait_for(
                 asyncio.to_thread(
                     celery_app.send_task,
-                    ('app.tasks.run_live_compatibility_task' if kind == 'compatibility'
-                     else "app.tasks.run_live_full_dry_test_task"),
-                    args=[deployment_id], queue="live_dry_test", task_id=job_id,
+                    task_name,
+                    args=[deployment_id], queue=QUEUES[kind], task_id=job_id,
                 ), timeout=10,
             )
         except Exception as exc:
@@ -69,7 +79,7 @@ async def enqueue(deployment_id: str, *, kind: str = 'drytest') -> dict:
 
 
 async def status(deployment_id: str, job_id: str, *, kind: str = 'drytest') -> dict:
-    if kind not in {'drytest', 'compatibility'}:
+    if kind not in KINDS:
         raise ValueError('Unsupported validation job kind')
     redis = redis_manager.client
     if redis is None:

@@ -377,7 +377,14 @@ async def run_deployment_if_due(db: AsyncSession, deployment_id: UUID, *, force:
         raise HTTPException(status_code=404, detail="Deployment not found")
 
     now = utc_now()
+    stage_started = time.perf_counter()
+    stages: dict[str, float] = {}
+
+    def _mark(name: str) -> None:
+        stages[name] = round((time.perf_counter() - stage_started) * 1000, 1)
+
     result: dict[str, Any] = {
+        "stage_timings_ms": stages,
         "deployment_id": str(deployment.id),
         "status": deployment.status,
         "auto_runner_enabled": bool(getattr(deployment, "auto_runner_enabled", False)),
@@ -502,6 +509,7 @@ async def run_deployment_if_due(db: AsyncSession, deployment_id: UUID, *, force:
         # stored the bar (as shown by Market Data Snapshot latency), use it immediately
         # for market-data readiness; strategy timing is gated separately below.
         candles = await get_latest_closed_candles(db, deployment.id, limit=1)
+        _mark("db_candle_check")
         latest = candles[0] if candles else None
         latest_closed_candle_time = _normalize_dt(latest.get("candle_time") if latest else None)
         # Available backlog must not wait for the newest bucket to be ingested.
@@ -768,6 +776,9 @@ async def run_deployment_if_due(db: AsyncSession, deployment_id: UUID, *, force:
             max(0.0, (utc_now() - (latest_closed_candle_time + timedelta(seconds=parse_timeframe_to_seconds(str(deployment.timeframe or "M5"))))).total_seconds()),
         )
         dispatch_started = time.monotonic()
+        _mark("pre_dispatch")
+        timeframe_s = parse_timeframe_to_seconds(str(deployment.timeframe or "M5"))
+        candle_close = latest_closed_candle_time + timedelta(seconds=timeframe_s)
         runner_result = await run_strategy_for_deployment(
             db, deployment.id, execute=True, refresh_broker_candles=False,
             candle_time=latest_closed_candle_time, trace_id=trace_id,
@@ -784,10 +795,13 @@ async def run_deployment_if_due(db: AsyncSession, deployment_id: UUID, *, force:
                 result,
             )
         warmup_gate.clear(deployment.id)
+        _mark("strategy_dispatch")
         logger.warning(
-            "RUNNER_DISPATCH_FINISHED deployment=%s candle_open=%s elapsed_s=%.3f action=%s success=%s",
+            "RUNNER_DISPATCH_FINISHED deployment=%s candle_open=%s elapsed_s=%.3f action=%s success=%s "
+            "close_to_signal_s=%.3f stages_ms=%s",
             deployment_id, latest_closed_candle_time.isoformat(),
             time.monotonic() - dispatch_started, runner_result.get("final_action"), runner_result.get("success"),
+            max(0.0, (utc_now() - candle_close).total_seconds()), stages,
         )
         # If another request (for example Run Strategy Once) owned the per-deployment
         # runner lock, do not mark this candle processed. A skipped lock must be
@@ -862,6 +876,68 @@ async def run_deployment_if_due(db: AsyncSession, deployment_id: UUID, *, force:
         raise
 
 
+_INFLIGHT: dict[str, asyncio.Task] = {}
+_DISPATCH_SEMAPHORE: asyncio.Semaphore | None = None
+_DISPATCH_SEMAPHORE_SIZE = 0
+
+
+def _dispatch_concurrency() -> int:
+    return max(1, min(32, int(getattr(settings, "live_runner_dispatch_concurrency", 4) or 1)))
+
+
+def inflight_dispatch_count() -> int:
+    return len(_INFLIGHT)
+
+
+async def _dispatch_one(deployment_id) -> dict[str, Any]:
+    global _DISPATCH_SEMAPHORE
+    semaphore = _DISPATCH_SEMAPHORE
+    assert semaphore is not None
+    started = time.monotonic()
+    async with semaphore:
+        waited = time.monotonic() - started
+        async with async_session() as session:
+            result = await run_deployment_if_due(session, deployment_id, claimed=True)
+    elapsed = time.monotonic() - started
+    if result.get("ran") or elapsed >= 5:
+        logger.info("RUNNER_DEPLOYMENT_CYCLE deployment=%s ran=%s queue_wait_s=%.3f total_s=%.3f stages=%s",
+                    deployment_id, bool(result.get("ran")), waited, elapsed, result.get("stage_timings_ms"))
+    return result
+
+
+def _launch_isolated_dispatch(deployment_ids, concurrency: int) -> int:
+    global _DISPATCH_SEMAPHORE, _DISPATCH_SEMAPHORE_SIZE
+    if _DISPATCH_SEMAPHORE is None or _DISPATCH_SEMAPHORE_SIZE != concurrency:
+        if not _INFLIGHT:
+            _DISPATCH_SEMAPHORE = asyncio.Semaphore(concurrency)
+            _DISPATCH_SEMAPHORE_SIZE = concurrency
+    launched = 0
+    for deployment_id in deployment_ids:
+        key = str(deployment_id)
+        if key in _INFLIGHT:
+            continue  # previous candle for this deployment still processing
+        task = asyncio.create_task(_dispatch_one(deployment_id), name=f"live-runner-{key}")
+        _INFLIGHT[key] = task
+
+        def _finished(done: asyncio.Task, key: str = key) -> None:
+            if _INFLIGHT.get(key) is done:
+                _INFLIGHT.pop(key, None)
+            if not done.cancelled() and done.exception() is not None:
+                logger.error("Live runner dispatch task failed deployment=%s", key, exc_info=done.exception())
+
+        task.add_done_callback(_finished)
+        launched += 1
+    return launched
+
+
+async def cancel_inflight_dispatch() -> None:
+    tasks = list(_INFLIGHT.values())
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    _INFLIGHT.clear()
+
+
 async def run_due_deployments(db: AsyncSession | None = None) -> dict[str, Any]:
     """Low-latency scheduler scan.
 
@@ -929,6 +1005,16 @@ async def run_due_deployments(db: AsyncSession | None = None) -> dict[str, Any]:
                 # Registry additions/removals never move existing deployments.
                 deployment_ids = [deployment_id for deployment_id in deployment_ids
                                   if deployment_worker_index(deployment_id, shard_count) == shard_index]
+            concurrency = _dispatch_concurrency()
+            if owns_session and concurrency > 1:
+                # Per-deployment isolation: each deployment runs in its own task
+                # and DB session. A slow strategy no longer delays every other
+                # deployment's candle check. At most one task per deployment at
+                # a time keeps its candles strictly chronological; the
+                # per-deployment advisory lock still guards cross-process runs.
+                launched = _launch_isolated_dispatch(deployment_ids, concurrency)
+                return {"success": True, "checked": len(deployment_ids), "results": [],
+                        "launched": launched, "inflight": len(_INFLIGHT)}
             results: list[dict[str, Any]] = []
             for deployment_id in deployment_ids:
                 results.append(await run_deployment_if_due(session, deployment_id, claimed=True))
@@ -940,7 +1026,15 @@ async def run_due_deployments(db: AsyncSession | None = None) -> dict[str, Any]:
 
 async def auto_runner_loop(cycle_observer: Callable[[str], None] | None = None) -> None:
     interval = max(1, int(getattr(settings, "live_runner_interval_seconds", 1) or 1))
-    logger.info("Live auto runner loop started, scheduler scan interval=%ss", interval)
+    logger.info("Live auto runner loop started, scheduler scan interval=%ss dispatch_concurrency=%s",
+                interval, _dispatch_concurrency())
+    try:
+        await _auto_runner_scan_forever(interval, cycle_observer)
+    finally:
+        await cancel_inflight_dispatch()
+
+
+async def _auto_runner_scan_forever(interval: int, cycle_observer: Callable[[str], None] | None) -> None:
     while True:
         started = time.monotonic()
         try:
@@ -952,9 +1046,9 @@ async def auto_runner_loop(cycle_observer: Callable[[str], None] | None = None) 
             results = result.get("results") or []
             ran = sum(bool(item.get("ran")) for item in results)
             if elapsed >= 30:
-                logger.warning("Legacy scheduler slow cycle: duration=%.3fs checked=%s ran=%s", elapsed, result.get("checked"), ran)
+                logger.warning("Legacy scheduler slow cycle: duration=%.3fs checked=%s ran=%s inflight=%s", elapsed, result.get("checked"), ran, result.get("inflight"))
             elif elapsed >= 5 or ran:
-                logger.info("Legacy scheduler cycle: duration=%.3fs checked=%s ran=%s", elapsed, result.get("checked"), ran)
+                logger.info("Legacy scheduler cycle: duration=%.3fs checked=%s ran=%s inflight=%s", elapsed, result.get("checked"), ran, result.get("inflight"))
         except asyncio.CancelledError:
             logger.info("Live auto runner loop cancelled")
             raise

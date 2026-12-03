@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
@@ -36,7 +38,8 @@ from .retained_strategy_state import (
 )
 from .runner_cache import history_ready_cache
 from .native_checkpoint_store import restore_native_checkpoint, stage_native_checkpoint
-from .incremental_adapter_registry import select_registered_adapter, configured_max_advances, adapter_required_for_instrument, v932_demo_forward_test_orders_permitted
+from .incremental_adapter_registry import select_registered_adapter, configured_max_advances, adapter_required_for_instrument, adapter_required_hold, v932_demo_forward_test_orders_permitted
+from .pinned_native_runtimes import native_mode_permitted
 from .v932_hybrid_gate import V932_NORMALIZED_SHA256
 from .v933_causal_gate import matches_v933_causal_source
 from .signal_contract import (
@@ -281,6 +284,28 @@ def _candles_to_dataframe(candles: list[dict[str, Any]]) -> pd.DataFrame:
 
 def _extract_latest_signal(result_df: pd.DataFrame) -> str:
     return str(extract_latest_signal_payload(result_df).get("signal_type") or "HOLD")
+
+
+_GENERATE_EXECUTOR = None
+
+
+async def run_generate_off_loop(func: Any, strategy_instance: Any) -> pd.DataFrame:
+    """Run CPU-heavy generate() on a dedicated executor, not the shared event loop.
+
+    One thread by default keeps strategy CPU work serialized exactly as before
+    (no new intra-process parallelism for strategy code), while the scheduler,
+    heartbeats and other deployments' DB/broker I/O continue meanwhile. The
+    calculation itself, its inputs and its output are unchanged.
+    """
+    global _GENERATE_EXECUTOR
+    if not bool(getattr(settings, "live_strategy_generate_offload_enabled", True)):
+        return func(strategy_instance)
+    if _GENERATE_EXECUTOR is None:
+        from concurrent.futures import ThreadPoolExecutor
+        workers = max(1, min(8, int(getattr(settings, "live_strategy_generate_threads", 1) or 1)))
+        _GENERATE_EXECUTOR = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="strategy-generate")
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_GENERATE_EXECUTOR, func, strategy_instance)
 
 
 def _run_strategy_generate(strategy_instance: Any) -> pd.DataFrame:
@@ -647,6 +672,11 @@ async def run_strategy_for_deployment(
             strategy_class, strategy_params,
             global_enabled=bool(getattr(settings, "live_incremental_enabled", False)),
         )
+        if native_selected and not native_mode_permitted(strategy_class, strategy_params, mode):
+            # Pinned-runtime approvals are mode-scoped (NAS100 V4.24: DEMO/PAPER).
+            # LIVE keeps its existing fail-closed required-adapter behavior.
+            logger.warning("RUNNER_NATIVE_INCREMENTAL_MODE_NOT_APPROVED deployment=%s mode=%s", deployment_id, mode)
+            native_selected = False
         if allow_demo_gap_reseed:
             # Only exact-source, registered, supported-mode adapters can perform a
             # cold recovery. A broker-session verification is required by the
@@ -722,20 +752,21 @@ async def run_strategy_for_deployment(
         elif native_selected:
             logger.info("RUNNER_NATIVE_INCREMENTAL_SELECTED deployment=%s source_sha256=%s",
                         deployment_id, str(strategy_params.get("source_code_sha256") or ""))
-        elif hybrid_reason != "disabled":
-            # The required-adapter guard below will HOLD instead of evaluating
-            # full history. Report that accurately in the initial log marker.
-            fail_closed = (execute and adapter_required_for_instrument(
-                settings, mode=mode, instrument=str(deployment.instrument)))
+        # Required-adapter instruments: LIVE always fails closed. DEMO falls back
+        # to the original full-history generate() path unless the operator set
+        # the explicit strict mode LIVE_INCREMENTAL_NO_LIVE_FULL_HISTORY.
+        adapter_required = bool(
+            execute and not (hybrid_selected or native_selected)
+            and adapter_required_for_instrument(settings, mode=mode, instrument=str(deployment.instrument))
+        )
+        hold_required = adapter_required_hold(
+            settings, mode=mode, instrument=str(deployment.instrument), execute=execute,
+            incremental_selected=bool(hybrid_selected or native_selected))
+        if not (hybrid_selected or native_selected) and (hybrid_reason != "disabled" or adapter_required):
             logger.warning("RUNNER_INCREMENTAL_ADAPTER_FALLBACK deployment=%s reason=%s mode=%s",
                            deployment_id, hybrid_reason,
-                           "HOLD_REQUIRED_ADAPTER" if fail_closed else "FULL_HISTORY")
-        # Explicit fail-closed instrument scope. Do not silently submit broker
-        # orders through FULL_HISTORY when an operator requires a source-pinned
-        # incremental adapter for this DEMO instrument. Other assets unaffected.
-        if execute and adapter_required_for_instrument(
-            settings, mode=mode, instrument=str(deployment.instrument),
-) and not (hybrid_selected or native_selected):
+                           "HOLD_REQUIRED_ADAPTER" if hold_required else "FULL_HISTORY")
+        if hold_required:
             detail = {"error_code": "INCREMENTAL_ADAPTER_REQUIRED",
                       "reason": hybrid_reason, "instrument": str(deployment.instrument),
                       "message": "HOLD: required approved incremental adapter was not selected"}
@@ -961,7 +992,7 @@ async def run_strategy_for_deployment(
             if bool(getattr(settings, "live_strategy_cprofile_enabled", False)):
                 generated = profile_generate(_run_strategy_generate, strategy_instance, logger, state_id)
             else:
-                generated = _run_strategy_generate(strategy_instance)
+                generated = await run_generate_off_loop(_run_strategy_generate, strategy_instance)
             stage_clock.stop("strategy_generate", timer, bars=len(df))
             if incremental_allowed and isinstance(generated, pd.DataFrame) and not generated.empty:
                 primed = retained_states.prime(

@@ -1,0 +1,99 @@
+{
+  "window": 6000,
+  "rows_evaluated": 7685,
+  "groups": {
+    "final_signal": 1655,
+    "v62_candidate": 1706,
+    "v9245_candidate": 1779,
+    "pre_gap": 1151,
+    "random": 1500
+  },
+  "final_signals_evaluated": 4693,
+  "mismatches": 4,
+  "genuine": 3,
+  "by_class": {
+    "NUMERICAL_TIE_ROW_127474": 1,
+    "GENUINE": 3
+  },
+  "seconds": 7612.2,
+  "details": [
+    {
+      "row": 127474,
+      "date": "2023-04-25 05:55:00",
+      "groups": [
+        "v62_candidate"
+      ],
+      "class": "NUMERICAL_TIE_ROW_127474",
+      "incremental": [
+        1,
+        1992.4715357142857,
+        "V432A_BULL_FVG|V61_BULL_FVG_DISPLACEMENT_PULLBACK"
+      ],
+      "full_history": [
+        0,
+        NaN,
+        ""
+      ]
+    },
+    {
+      "row": 215727,
+      "date": "2024-07-24 19:00:00",
+      "groups": [
+        "final_signal",
+        "v62_candidate",
+        "v9245_candidate"
+      ],
+      "class": "GENUINE",
+      "incremental": [
+        -1,
+        2409.601,
+        "V432A_V431B|TRENDLINE_V430B_RESEARCH_ONLY|SWEEP_RECLAIM|TL-SHORT-0215684-0215700"
+      ],
+      "full_history": [
+        -1,
+        2409.601,
+        "V432A_V431B|TRENDLINE_V430B_RESEARCH_ONLY|SWEEP_RECLAIM|TL-SHORT-0215685-0215701"
+      ]
+    },
+    {
+      "row": 215727,
+      "date": "2024-07-24 19:00:00",
+      "groups": [
+        "final_signal",
+        "v62_candidate",
+        "v9245_candidate"
+      ],
+      "class": "GENUINE",
+      "incremental": [
+        -1,
+        2409.601,
+        "V432A_V431B|TRENDLINE_V430B_RESEARCH_ONLY|SWEEP_RECLAIM|TL-SHORT-0215684-0215700"
+      ],
+      "full_history": [
+        -1,
+        2409.601,
+        "V432A_V431B|TRENDLINE_V430B_RESEARCH_ONLY|SWEEP_RECLAIM|TL-SHORT-0215685-0215701"
+      ]
+    },
+    {
+      "row": 215727,
+      "date": "2024-07-24 19:00:00",
+      "groups": [
+        "final_signal",
+        "v62_candidate",
+        "v9245_candidate"
+      ],
+      "class": "GENUINE",
+      "incremental": [
+        -1,
+        2409.601,
+        "V432A_V431B|TRENDLINE_V430B_RESEARCH_ONLY|SWEEP_RECLAIM|TL-SHORT-0215684-0215700"
+      ],
+      "full_history": [
+        -1,
+        2409.601,
+        "V432A_V431B|TRENDLINE_V430B_RESEARCH_ONLY|SWEEP_RECLAIM|TL-SHORT-0215685-0215701"
+      ]
+    }
+  ]
+}

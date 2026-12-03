@@ -1017,7 +1017,8 @@ def run_live_compatibility_task(self, deployment_id: str):
             result.setdefault('verification_mode', 'full_deep' if lightweight.get('status') != 'FAIL' else 'lightweight_failed')
         if result.get('status') in {'PASS', 'WARNING'}:
             client.set(approval_key,
-                       json.dumps({'fingerprint': fingerprint, 'status': result['status']}), ex=COMPATIBILITY_TTL)
+                       json.dumps({'fingerprint': fingerprint, 'status': result['status'],
+                                   'approved_at': __import__('time').time()}), ex=COMPATIBILITY_TTL)
         else:
             client.delete(approval_key)
         return json.loads(json.dumps(result, default=str))
@@ -1068,6 +1069,85 @@ def run_live_full_dry_test_task(self, deployment_id: str):
             client.close()
         except Exception:
             logger.exception("Could not release dry-test dedupe marker")
+
+
+RUN_ONCE_OVERDUE_SECONDS = 900
+
+
+def _run_once_overdue_watchdog(task, deployment_id: str, done):
+    """Observe, never interrupt: a Run Once past its expected duration is
+    reported (log + task state) but is NOT killed, because a hard/soft time
+    limit could land between a durable order reservation and the broker
+    response. Every broker call already has its own bounded timeout."""
+    import threading
+
+    def _watch():
+        if done.wait(RUN_ONCE_OVERDUE_SECONDS):
+            return
+        logger.error("RUN_ONCE_OVERDUE deployment=%s job=%s seconds=%s not_interrupted=true",
+                     deployment_id, task.request.id, RUN_ONCE_OVERDUE_SECONDS)
+        try:
+            task.update_state(state="PROGRESS", meta={"overdue": True, "overdue_after_s": RUN_ONCE_OVERDUE_SECONDS})
+        except Exception:
+            logger.exception("Could not mark Run Once job overdue")
+
+    thread = threading.Thread(target=_watch, name=f"runonce-watchdog-{deployment_id}", daemon=True)
+    thread.start()
+    return thread
+
+
+# No time_limit/soft_time_limit: see _run_once_overdue_watchdog. acks_late=False
+# makes delivery at-most-once: a worker crash never silently re-runs Run Once;
+# the durable PENDING order reservation + reconciliation cover the crash.
+@celery_app.task(name="app.tasks.run_live_auto_runner_once_task", bind=True, acks_late=False)
+def run_live_auto_runner_once_task(self, deployment_id: str):
+    """Run Once off the HTTP request: the SAME run_deployment_if_due(force=True).
+
+    Execution, risk, locking (per-deployment advisory lock) and broker checks
+    are unchanged; only the caller moved from the API request to this job.
+    """
+    import threading
+    finished = threading.Event()
+    _run_once_overdue_watchdog(self, deployment_id, finished)
+    try:
+        return _run_live_auto_runner_once(self, deployment_id)
+    finally:
+        finished.set()
+
+
+def _run_live_auto_runner_once(self, deployment_id: str):
+    from uuid import UUID
+    import redis
+    from .core.config import settings
+    from .core.redis_manager import redis_manager
+    from .services.live.auto_runner_service import run_deployment_if_due
+
+    async def _execute():
+        worker_engine, session_factory = _fresh_async_engine_and_sessionmaker()
+        # Broker adapters share 429 cooldowns/caches through Redis exactly as
+        # in the API process.
+        await redis_manager.initialize()
+        try:
+            async with session_factory() as db:
+                return await run_deployment_if_due(db, UUID(deployment_id), force=True)
+        finally:
+            await redis_manager.close()
+            await worker_engine.dispose()
+
+    try:
+        logger.info("Run Once started deployment=%s job=%s", deployment_id, self.request.id)
+        result = asyncio.run(_execute())
+        return json.loads(json.dumps(result, default=str))
+    finally:
+        try:
+            client = redis.Redis.from_url(settings.redis_url, socket_connect_timeout=2, socket_timeout=2)
+            client.eval(
+                "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+                1, f"live:runonce:active:{deployment_id}", str(self.request.id),
+            )
+            client.close()
+        except Exception:
+            logger.exception("Could not release run-once dedupe marker")
 
 
 async def _verified_gap_reseed_async(deployment_id: str, missing_iso: str, target_iso: str) -> dict[str, Any]:

@@ -209,3 +209,10 @@ migration.log
 /artifacts/**/*.zip
 /AlgoAgentXApp/algoagentx.zip
 /bat_file/oracle_cloud_ubuntu_cmd.txt
+# ----------------------------
+# Credentials (cleanup 2026-12-04)
+# ----------------------------
+# MT5 Agent local config holds the agent token; config.json.example stays tracked.
+AlgoAgentXAPI/AlgoAgentXMT5Agent/config.json
+# Oracle Cloud SSH keys must never be committed.
+docs/oracle_cloud_keys/

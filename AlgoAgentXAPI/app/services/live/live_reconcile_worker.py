@@ -151,6 +151,9 @@ class LiveReconcileWorker:
         # One dedicated queue consumer in the EXISTING reconciliation service.
         # A slow _run_cycle() can no longer delay the next claim by 30+ seconds.
         self._manual_task = asyncio.create_task(self._manual_queue_loop())
+        # Independent of the slower reconciliation cycle: balance/equity are
+        # refreshed on their own cadence and never wait for position repair.
+        snapshot_task = asyncio.create_task(self._account_snapshot_loop())
         try:
             while not self._stop.is_set():
                 try:
@@ -175,8 +178,31 @@ class LiveReconcileWorker:
                 # be left for broker reconciliation, never blind resubmission.
                 self._manual_task.cancel()
                 await asyncio.gather(self._manual_task, return_exceptions=True)
+            snapshot_task.cancel()
             health_task.cancel()
-            await asyncio.gather(health_task, return_exceptions=True)
+            await asyncio.gather(health_task, snapshot_task, return_exceptions=True)
+
+    async def _account_snapshot_loop(self) -> None:
+        """Timestamped TradeLocker balance/equity/PnL snapshot (MT5 uses its agent heartbeat)."""
+        from .account_snapshot_service import refresh_tradelocker_snapshots
+        while not self._stop.is_set():
+            interval = max(15, int(getattr(settings, 'live_account_snapshot_interval_seconds', 60)))
+            if bool(getattr(settings, 'live_account_snapshot_enabled', True)):
+                try:
+                    started = time.monotonic()
+                    stats = await refresh_tradelocker_snapshots(
+                        async_session, redis_manager.client, interval_seconds=interval)
+                    self._last_result = {**self._last_result, 'account_snapshot': {
+                        **stats, 'duration_s': round(time.monotonic() - started, 3),
+                        'at': datetime.now(timezone.utc).isoformat()}}
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning('Account snapshot cycle failed type=%s', type(exc).__name__)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=interval)
+            except asyncio.TimeoutError:
+                pass
 
     async def _drain_one_manual_signal(self) -> None:
         """Claim one durable manual intent, then call the ORIGINAL execution path.

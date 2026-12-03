@@ -6,6 +6,7 @@ import hashlib
 import secrets
 import asyncio
 import json
+import time as time_module
 from datetime import datetime, time, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core.config import settings
@@ -26,7 +27,9 @@ from ...db.models.instruments import Instrument
 from ...schemas.live_trading import BrokerOrderEventOut, FundedPhaseAdvanceRequest, FundedRiskPlanUpdate, LiveOrderOut, LivePositionOut, LiveSignalOut, LiveTradeLogOut, ManualDeploymentSignalIn, RunStrategyOnceIn, StrategyDeploymentCreate, StrategyDeploymentOut, StrategyDeploymentUpdate
 from ...services.brokers.factory import get_broker_adapter, get_broker_code
 from ...services.live.execution_engine import execute_signal
-from ...services.live.pnl_service import to_decimal
+from ...services.live.copy_observability import load_copy_events, resolve_copy_status_from_events
+from ...services.live.pnl_service import to_decimal, trading_day_start
+from ...services.live.account_snapshot_service import snapshot_freshness, snapshot_from_metadata
 from ...services.live.capital_service import get_effective_trading_capital
 from ...services.live.funded_guard_service import (
     add_funded_event,
@@ -195,6 +198,64 @@ def _as_money(value: object | None) -> Decimal | None:
     return _dec(value)
 
 
+def _parse_snapshot_time(value: object) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _account_financial_view(row: BrokerAccount, meta: dict, last_test: dict) -> dict:
+    """Balance/equity with their real broker timestamp and source.
+
+    Prefers a consistent (balance, equity) pair from the freshest timestamped
+    source: the background account snapshot (TradeLocker /state), the MT5
+    agent heartbeat, or the last broker sync. Equity is only ever a broker
+    equity value; it is never filled from balance here.
+    """
+    view = {
+        "balance": _as_money(last_test.get("balance")),
+        "equity": _as_money(last_test.get("equity")),
+        "equity_source": "BROKER_EQUITY" if last_test.get("equity") is not None else None,
+        "snapshot_at": last_test.get("synced_at"),
+        "snapshot_source": "LAST_BROKER_SYNC" if last_test else None,
+        "currency": last_test.get("currency"),
+    }
+    candidates = []
+    agent = meta.get("mt5_agent") if isinstance(meta.get("mt5_agent"), dict) else None
+    if agent and get_broker_code(row) == "MT5" and agent.get("last_heartbeat_at"):
+        candidates.append((_parse_snapshot_time(agent.get("last_heartbeat_at")), {
+            "balance": _as_money(agent.get("balance")), "equity": _as_money(agent.get("equity")),
+            "equity_source": "BROKER_EQUITY" if agent.get("equity") is not None else None,
+            "snapshot_at": agent.get("last_heartbeat_at"), "snapshot_source": "MT5_AGENT_HEARTBEAT",
+            "currency": agent.get("currency") or view["currency"],
+        }))
+    snap = snapshot_from_metadata(meta)
+    if snap and snap.get("snapshot_at"):
+        candidates.append((_parse_snapshot_time(snap.get("snapshot_at")), {
+            "balance": _as_money(snap.get("balance")), "equity": _as_money(snap.get("account_equity")),
+            "equity_source": "BROKER_EQUITY" if snap.get("account_equity") is not None else None,
+            "equity_detail_source": snap.get("account_equity_source"),
+            "snapshot_at": snap.get("snapshot_at"), "snapshot_source": snap.get("source"),
+            "currency": snap.get("currency") or view["currency"],
+            "account_today_pnl": _as_money(snap.get("today_pnl")),
+            "account_today_realized_pnl": _as_money(snap.get("today_net_pnl")),
+            "account_open_pnl": _as_money(snap.get("open_gross_pnl")),
+            "account_today_fees": _as_money(snap.get("today_fees")),
+            "account_positions_count": snap.get("positions_count"),
+            "pnl_day_boundary": snap.get("pnl_day_boundary"),
+        }))
+    current = _parse_snapshot_time(view["snapshot_at"])
+    for taken, candidate in candidates:
+        if taken is not None and (current is None or taken >= current):
+            view, current = candidate, taken
+    view.update(snapshot_freshness({"snapshot_at": view.get("snapshot_at")}))
+    return view
+
+
 def _broker_safe(row: BrokerAccount | None) -> dict | None:
     if row is None:
         return None
@@ -202,6 +263,7 @@ def _broker_safe(row: BrokerAccount | None) -> dict | None:
     last_test = meta.get("last_test") if isinstance(meta, dict) else {}
     if not isinstance(last_test, dict):
         last_test = {}
+    financial = _account_financial_view(row, meta if isinstance(meta, dict) else {}, last_test)
     return {
         "id": str(row.id),
         "broker_account_id": str(row.id),
@@ -211,9 +273,8 @@ def _broker_safe(row: BrokerAccount | None) -> dict | None:
         "status": row.status,
         "login_id": row.login_id,
         "server_name": row.server_name or last_test.get("server"),
-        "balance": _as_money(last_test.get("balance")),
-        "equity": _as_money(last_test.get("equity")),
-        "currency": last_test.get("currency"),
+        **financial,
+        "currency": financial.get("currency") or last_test.get("currency"),
         "last_connected_at": row.last_connected_at,
         "broker_code": row.broker_code,
         "selected_account": _selected_ctrader_account(row),
@@ -492,7 +553,8 @@ async def _refresh_demo_broker_state(db: AsyncSession, row: StrategyDeployment, 
                 "used_margin": str(account_info.get("used_margin")) if account_info.get("used_margin") is not None else None,
                 "currency": account_info.get("currency"),
                 "warning": account_info.get("warning"),
-                "synced_at": datetime.now(timezone.utc).isoformat(),
+                # MT5 values come from the agent heartbeat: keep its real time.
+                "synced_at": account_info.get("snapshot_at") or datetime.now(timezone.utc).isoformat(),
             },
             "safe_message": account_info.get("warning") or account_info.get("message"),
             "provider": broker_row.broker_name,
@@ -529,7 +591,7 @@ async def _refresh_demo_broker_state(db: AsyncSession, row: StrategyDeployment, 
             raw_positions = await adapter.get_positions()
     raw_positions = [p for p in (raw_positions or []) if isinstance(p, dict) and not (p.get("success") is False)]
 
-    today_start = datetime.combine(datetime.now(timezone.utc).date(), time.min, tzinfo=timezone.utc)
+    today_start, day_boundary = trading_day_start(broker_row)
     deals_pnl = {"realized_pnl": "0", "deal_count": 0}
     if hasattr(adapter, "get_deals_pnl"):
         deals_pnl = await adapter.get_deals_pnl(getattr(row, "broker_symbol", None) or row.instrument, since=today_start)
@@ -636,6 +698,7 @@ async def _refresh_demo_broker_state(db: AsyncSession, row: StrategyDeployment, 
         "today_pnl": today_pnl,
         "position_rows": raw_positions,
         "deals_pnl": deals_pnl,
+        "pnl_day_boundary": day_boundary,
         "broker_pnl_source": "MT5_AGENT_POSITIONS_AND_DEALS" if get_broker_code(broker_row) == "MT5" else "BROKER_POSITIONS",
     }
 
@@ -744,6 +807,7 @@ async def _summary(db: AsyncSession, row: StrategyDeployment, refresh_broker: bo
     deployment_broker_account_id = row.broker_account_id
     deployment_capital = row.capital
     day_start = datetime.combine(datetime.now(timezone.utc).date(), time.min, tzinfo=timezone.utc)
+    day_boundary = "UTC:PLATFORM_DEFAULT"
 
     broker = None
     broker_row = None
@@ -752,6 +816,7 @@ async def _summary(db: AsyncSession, row: StrategyDeployment, refresh_broker: bo
     if deployment_broker_account_id:
         broker_row = (await db.execute(select(BrokerAccount).where(BrokerAccount.id == deployment_broker_account_id))).scalar_one_or_none()
         broker = _broker_safe(broker_row)
+        day_start, day_boundary = trading_day_start(broker_row)
         if refresh_broker:
             try:
                 broker_code = get_broker_code(broker_row) if broker_row is not None else ""
@@ -970,6 +1035,28 @@ async def _summary(db: AsyncSession, row: StrategyDeployment, refresh_broker: bo
     # with open positions the actual equity remains unavailable (None).
     trade_locker_account = bool(broker_row and get_broker_code(broker_row) == 'TRADELOCKER')
     equity_source = 'LOCAL_EQUITY_HISTORY' if latest_equity is not None else 'LOCAL_ESTIMATE'
+    pnl_scope = 'DEPLOYMENT'
+    today_fees = None
+    account_pnl_source = None
+    if (trade_locker_account and broker_metrics is None and isinstance(broker, dict)
+            and not broker.get('snapshot_stale') and broker.get('account_today_pnl') is not None):
+        # Account-level broker Today PnL is the deployment's PnL only when no
+        # other deployment trades on (or copies to) this account; otherwise it
+        # is shown separately to avoid primary/copy double counting.
+        account_id_text = str(deployment_broker_account_id)
+        shared = int((await db.execute(select(func.count(StrategyDeployment.id)).where(
+            StrategyDeployment.id != deployment_id,
+            or_(StrategyDeployment.broker_account_id == deployment_broker_account_id,
+                StrategyDeployment.copy_broker_account_ids.contains([account_id_text])),
+        ))).scalar() or 0)
+        if shared == 0:
+            today_realized_pnl = _dec(broker.get('account_today_realized_pnl'), str(today_realized_pnl))
+            today_unrealized_pnl = _dec(broker.get('account_open_pnl'), str(today_unrealized_pnl))
+            today_pnl = _dec(broker.get('account_today_pnl'), str(today_pnl))
+            today_fees = broker.get('account_today_fees')
+            pnl_scope = 'BROKER_ACCOUNT'
+            account_pnl_source = 'TRADELOCKER_ACCOUNT_STATE'
+            day_boundary = str(broker.get('pnl_day_boundary') or 'BROKER_TRADING_DAY')
     if trade_locker_account:
         # Use exactly the same account snapshot shown in Broker Summary.
         # Do not inherit stale equity from older selected_account metadata.
@@ -1075,6 +1162,14 @@ async def _summary(db: AsyncSession, row: StrategyDeployment, refresh_broker: bo
             "today_realized_pnl": today_realized_pnl,
             "today_unrealized_pnl": today_unrealized_pnl,
             "today_pnl": today_pnl,
+            "today_fees": today_fees,
+            "today_pnl_scope": pnl_scope,
+            "pnl_day_boundary": (broker_metrics or {}).get("pnl_day_boundary") or day_boundary,
+            "account_today_pnl": broker.get("account_today_pnl") if isinstance(broker, dict) else None,
+            "equity_snapshot_at": broker.get("snapshot_at") if isinstance(broker, dict) else None,
+            "equity_snapshot_age_seconds": broker.get("snapshot_age_seconds") if isinstance(broker, dict) else None,
+            "equity_snapshot_stale": broker.get("snapshot_stale") if isinstance(broker, dict) else None,
+            "equity_snapshot_source": broker.get("snapshot_source") if isinstance(broker, dict) else None,
             "open_positions": open_positions_count,
             "open_positions_count": open_positions_count,
             "orders_today": orders_count_today,
@@ -1084,10 +1179,10 @@ async def _summary(db: AsyncSession, row: StrategyDeployment, refresh_broker: bo
             "signals_count_today": signals_count_today,
             "total_orders": total_orders,
             "total_signals": total_signals,
-            "source": (broker_metrics or {}).get("broker_pnl_source") if broker_metrics is not None else "DATABASE",
-            "broker_synced": bool(broker_metrics is not None),
-            "broker_pnl_source": (broker_metrics or {}).get("broker_pnl_source") if broker_metrics is not None else "LOCAL_DEPLOYMENT_RECORDS",
-            "pnl_source_note": "Local deployment realized/unrealized PnL; not reconciled broker-wide PnL" if broker_metrics is None else None,
+            "source": (broker_metrics or {}).get("broker_pnl_source") if broker_metrics is not None else (account_pnl_source or "DATABASE"),
+            "broker_synced": bool(broker_metrics is not None or account_pnl_source),
+            "broker_pnl_source": (broker_metrics or {}).get("broker_pnl_source") if broker_metrics is not None else (account_pnl_source or "LOCAL_DEPLOYMENT_RECORDS"),
+            "pnl_source_note": ("Local deployment realized/unrealized PnL; not reconciled broker-wide PnL" if broker_metrics is None and not account_pnl_source else None),
             "broker_deal_count": (broker_metrics or {}).get("deals_pnl", {}).get("deal_count") if isinstance((broker_metrics or {}).get("deals_pnl"), dict) else None,
             "broker_sync_warning": broker_sync_warning,
         },
@@ -1615,7 +1710,8 @@ async def check_deployment_live_compatibility(deployment_id: UUID, db: AsyncSess
                         await asyncio.wait_for(
                             redis_client.set(
                                 f'live:compatibility:approved:{deployment_id}',
-                                json.dumps({'fingerprint': fingerprint, 'status': result['status']}),
+                                json.dumps({'fingerprint': fingerprint, 'status': result['status'],
+                                            'approved_at': time_module.time()}),
                                 ex=COMPATIBILITY_TTL,
                             ), timeout=1.0,
                         )
@@ -2118,13 +2214,26 @@ async def manual_signal_request_status(deployment_id: UUID, request_id: UUID,
     latest_by_account = {}
     for order in copy_orders:
         latest_by_account.setdefault(str(order.broker_account_id), order)
-    copy_results = [
-        {'account_id': account_id,
-         'status': latest_by_account[account_id].status if account_id in latest_by_account else 'NOT_RECORDED',
-         'broker_order_id': latest_by_account[account_id].broker_order_id if account_id in latest_by_account else None,
-         'error': (latest_by_account[account_id].error_message or '')[:220] if account_id in latest_by_account else None}
-        for account_id in copies
-    ]
+    # A copy can end without a LiveOrder (primary fill unverified, deferred
+    # copy skipped, pre-submit validation failure). Report the actual stage
+    # from the durable copy lifecycle events instead of NOT_RECORDED.
+    copy_events = []
+    if any(account_id not in latest_by_account for account_id in copies):
+        copy_events = await load_copy_events(db, deployment_id, signal.id)
+    copy_results = []
+    for account_id in copies:
+        order = latest_by_account.get(account_id)
+        if order is not None:
+            copy_results.append({'account_id': account_id, 'status': order.status,
+                                 'broker_order_id': order.broker_order_id,
+                                 'error': (order.error_message or '')[:220]})
+            continue
+        resolved = resolve_copy_status_from_events(account_id, copy_events)
+        copy_results.append({'account_id': account_id,
+                             'status': resolved['status'] if resolved else 'NOT_RECORDED',
+                             'broker_order_id': None,
+                             'error': str(resolved.get('reason') or '')[:220] if resolved else None,
+                             'stage': resolved.get('event_type') if resolved else None})
     return success_response({
         'request_id': str(request_id), 'signal_id': str(signal.id),
         'status': signal.status, 'rejection_reason': signal.rejection_reason,
@@ -2219,11 +2328,22 @@ async def disable_deployment_auto_runner(deployment_id: UUID, db: AsyncSession =
     return success_response(dump_one(StrategyDeploymentOut, row), "Auto runner disabled")
 
 
-@router.post("/{deployment_id}/auto-runner/run-now")
+@router.post("/{deployment_id}/auto-runner/run-now", status_code=202)
 async def run_deployment_auto_runner_now(deployment_id: UUID, db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
+    # Queue the unchanged force=True runner; the HTTP request no longer waits
+    # for the strategy calculation or broker execution.
     await get_deployment_or_404(db, deployment_id, current_user)
-    result = await run_deployment_if_due(db, deployment_id, force=True)
-    return success_response(result, result.get("message") or result.get("reason") or "Auto runner checked")
+    job = await enqueue_dry_test(str(deployment_id), kind='runonce')
+    return success_response(job, "Run Once queued; poll the job status endpoint")
+
+
+@router.get("/{deployment_id}/auto-runner/run-now/jobs/{job_id}")
+async def get_deployment_auto_runner_now_job(
+    deployment_id: UUID, job_id: UUID,
+    db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user),
+):
+    await get_deployment_or_404(db, deployment_id, current_user)
+    return success_response(await dry_test_status(str(deployment_id), str(job_id), kind='runonce'), "Run Once job status")
 
 
 @router.post("/{deployment_id}/refresh-candles")
@@ -2471,9 +2591,12 @@ async def update_deployment(deployment_id: UUID, payload: StrategyDeploymentUpda
 
     _validate_safe_deployment_values(values, row)
     if values.get("auto_trade_enabled") is True and not bool(getattr(row, "auto_trade_enabled", False)):
-        await require_compatibility_evidence(db, row, values)
-        compatibility = await run_live_compatibility_check(db, row.id, deep_strategy_check=False)
-        if compatibility_failed(compatibility):
+        evidence = await require_compatibility_evidence(db, row, values)
+        # Authoritative server check retained. When the evidence step itself
+        # just ran a fresh lightweight check (or the approval was minted
+        # moments ago by one), repeating it adds only broker latency.
+        compatibility = None if evidence == 'FRESH' else await run_live_compatibility_check(db, row.id, deep_strategy_check=False)
+        if compatibility is not None and compatibility_failed(compatibility):
             failing = [c for c in compatibility.get("checks", []) if c.get("status") == "FAIL"]
             detail = failing[0].get("message") if failing else "Live compatibility check failed. Fix compatibility before enabling Auto Trade."
             raise HTTPException(status_code=400, detail=detail)

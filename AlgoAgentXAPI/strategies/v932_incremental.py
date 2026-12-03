@@ -27,34 +27,35 @@ class Strategy(V932_FilterOnly_Research):
         self._v932_trendline_cache = TrendlineCache()
 
     def generate(self):
-        # Exact frozen source calculation on cold start; no incremental cache.
+        # Cold-start the retained V3.5 state exactly once, then inject that
+        # completed horizontal ledger into the pinned V9.32 parent. The old
+        # implementation ran the pinned V3.5 generator first and ran this
+        # stateful generator a second time only to compare the two ledgers.
+        # That duplicated one of the most expensive parent calculations.
         if self._v932_primed:
             raise RuntimeError("V932_GENERATE_NOT_PERMITTED_AFTER_PRIME")
+        engine = StatefulV35(self.df)
+        horizontal = engine.generate()
+        if not getattr(engine, "_live_v35_state", None):
+            raise RuntimeError("V932_STATEFUL_V35_PRIME_FAILED")
+
+        # The stateful V3.5 implementation is parity-tested against the pinned
+        # batch implementation in the dedicated component test suite and the
+        # 20K/40K real-candle replay evidence. Avoid recalculating the pinned
+        # V3.5 batch output here; use the already generated causal ledger.
+        self._v932_cached_hor_history = horizontal
         token = activate(self._v932_trendline_cache)
         try:
             result = super().generate()
         finally:
             deactivate(token)
-        engine = StatefulV35(self.df)
-        horizontal = engine.generate()
-        if not getattr(engine, "_live_v35_state", None):
-            raise RuntimeError("V932_STATEFUL_V35_PRIME_FAILED")
-        # Guard cold parity of the stateful horizontal adaptation against
-        # the frozen horizontal component; otherwise don't prime state.
-        original_horizontal = self._v932_original_hor_history
-        for key in ("Position", "strategy_stop_loss", "strategy_target", "signal_reason"):
-            left = original_horizontal[key].reset_index(drop=True)
-            right = horizontal[key].reset_index(drop=True)
-            if key in ("strategy_stop_loss", "strategy_target"):
-                import numpy as np
-                if not np.allclose(pd.to_numeric(left, errors="coerce").to_numpy(float),
-                                   pd.to_numeric(right, errors="coerce").to_numpy(float),
-                                   rtol=0, atol=1e-8, equal_nan=True):
-                    raise RuntimeError("V932_HOR_PRIME_PARITY_FAIL_" + key)
-            elif not left.equals(right):
-                raise RuntimeError("V932_HOR_PRIME_PARITY_FAIL_" + key)
-        # Cold original cache was used only for strict horizontal parity.
-        del self._v932_original_hor_history
+            self._v932_cached_hor_history = None
+
+        # The pinned parent stores this internal reference when a cached
+        # horizontal ledger is supplied. It is only a temporary prime-time
+        # hook and must not retain a second copy of the full candle ledger.
+        if hasattr(self, "_v932_original_hor_history"):
+            del self._v932_original_hor_history
         self._v932_engine = engine
         self._v932_hor_history = horizontal
         self._v932_raw_history = self.df.copy().reset_index(drop=True)

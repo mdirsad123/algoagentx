@@ -604,6 +604,14 @@ export interface LiveDeploymentSummaryMetrics {
   broker_pnl_source?: string | null;
   broker_deal_count?: number | null;
   broker_sync_warning?: string | null;
+  today_fees?: number | string | null;
+  today_pnl_scope?: "DEPLOYMENT" | "BROKER_ACCOUNT" | string;
+  pnl_day_boundary?: string | null;
+  account_today_pnl?: number | string | null;
+  equity_snapshot_at?: string | null;
+  equity_snapshot_age_seconds?: number | null;
+  equity_snapshot_stale?: boolean | null;
+  equity_snapshot_source?: string | null;
 }
 
 export interface LiveDeploymentSummaryDeployment {

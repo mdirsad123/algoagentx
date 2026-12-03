@@ -20,3 +20,10 @@ logs/
 .git/
 .gitignore
 tests/local_debug/
+# Nested caches/venvs (root-only patterns above do not match subdirectories).
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+AlgoAgentXMT5Agent/.venv/
+# MT5 Agent token config runs on the Windows MT5 host, never in the API image.
+AlgoAgentXMT5Agent/config.json

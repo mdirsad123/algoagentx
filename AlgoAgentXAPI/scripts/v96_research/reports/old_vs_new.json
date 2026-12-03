@@ -1,0 +1,28 @@
+[
+  {
+    "start": 251993,
+    "rows": 80300,
+    "first": "2025-01-27 12:05:00",
+    "last": "2026-02-13 01:05:00",
+    "bos": false,
+    "original_signals": 440,
+    "new_signals": 440,
+    "mismatches": 0,
+    "mismatch_detail": [],
+    "original_generate_seconds": 611.6,
+    "new_generate_seconds": 458.4
+  },
+  {
+    "start": 59624,
+    "rows": 80300,
+    "first": "2022-05-08 23:55:00",
+    "last": "2023-06-28 16:30:00",
+    "bos": false,
+    "original_signals": 329,
+    "new_signals": 329,
+    "mismatches": 0,
+    "mismatch_detail": [],
+    "original_generate_seconds": 528.1,
+    "new_generate_seconds": 546.3
+  }
+]

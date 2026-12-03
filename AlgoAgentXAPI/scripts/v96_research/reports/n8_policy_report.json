@@ -1,0 +1,61 @@
+{
+  "rows": 389998,
+  "first": "2021-07-02 13:35:00",
+  "last": "2026-11-27 19:40:00",
+  "v942_additions": 81,
+  "baseline_signals": 1736,
+  "legacy_signals": 1717,
+  "causal_signals": 1717,
+  "signal_rows_differing": 0,
+  "differing_rows_detail": [],
+  "execution": {
+    "baseline_no_n8": {
+      "trades": 1625,
+      "wins": 949,
+      "win_rate": 0.584,
+      "total_r": 1221.417,
+      "expectancy_r": 0.7516,
+      "max_drawdown_r": 12.267
+    },
+    "legacy_n8": {
+      "trades": 1607,
+      "wins": 944,
+      "win_rate": 0.5874,
+      "total_r": 1224.474,
+      "expectancy_r": 0.762,
+      "max_drawdown_r": 16.163
+    },
+    "causal_n8": {
+      "trades": 1607,
+      "wins": 944,
+      "win_rate": 0.5874,
+      "total_r": 1224.474,
+      "expectancy_r": 0.762,
+      "max_drawdown_r": 16.163
+    }
+  },
+  "legacy_filter_diagnostics": {
+    "version": "XAUUSD_M5_V9_6_N8_RM1_RESEARCH_ONLY",
+    "filter": "N8_RM1_NY_ASIA_LONDON_OVERLAP",
+    "enabled": true,
+    "mode": "FILTER_EXISTING_SIGNALS_ONLY",
+    "eligibility": "preceding closed M5 signal candle, New York local 03:00-07:55 inclusive",
+    "eligibility_timezone": "America/New_York",
+    "lookback_eligible_completed_trades": 8,
+    "veto_threshold_cumulative_r": -1.0,
+    "input_baseline_signal_count": 1736,
+    "shadow_executable_trades": 1632,
+    "shadow_completed_trades": 1632,
+    "eligible_executable_trades": 286,
+    "eligible_completed_trades": 286,
+    "vetoed_signal_count": 19,
+    "signals_skipped_while_shadow_position_open": 102,
+    "invalid_next_open_rejections_in_shadow": 2,
+    "shadow_stop_exits": 677,
+    "shadow_target_exits": 955,
+    "shadow_end_of_data_exits": 0,
+    "new_signals_created": 0
+  },
+  "seconds": 472.3,
+  "simulator": "next-open entry, single position, STOP_FIRST intrabar, R=pnl/|entry-stop|; identical for all variants"
+}

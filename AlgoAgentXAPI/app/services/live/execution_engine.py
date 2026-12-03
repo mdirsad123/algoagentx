@@ -1114,7 +1114,7 @@ async def _execute_signal_for_account(db: AsyncSession, deployment: StrategyDepl
     # Primary and copies share the same request-priority mechanism. Copy tasks
     # already carry the original candle deadline; never reset it mid-execution.
     if order_request_context.get() is not None:
-        return await _execute_signal_for_account_inner(db, deployment, signal)
+        return await _execute_with_account_lock(db, deployment, signal)
     deadline = float('inf')
     if str(getattr(signal, 'source', '')).upper() == 'ENGINE':
         from .runner_scheduler import ensure_utc, parse_timeframe_to_seconds
@@ -1128,9 +1128,66 @@ async def _execute_signal_for_account(db: AsyncSession, deployment: StrategyDepl
     token = order_request_context.set(context)
     try:
         check_order_deadline()
-        return await _execute_signal_for_account_inner(db, deployment, signal)
+        return await _execute_with_account_lock(db, deployment, signal)
     finally:
         order_request_context.reset(token)
+
+
+async def _execute_with_account_lock(db: AsyncSession, deployment, signal) -> Optional[LiveOrder]:
+    """Serialize ALL executions (primary and copy) that target one broker account.
+
+    Covers the pre-trade broker sync, account risk/exposure checks, the durable
+    reservation and the broker submission, so two deployments sharing an account
+    can never both pass the same exposure check. Waiting is bounded by the
+    order's own deadline. A busy account rejects a NEW entry before any
+    reservation (no order is sent); a risk-reducing EXIT still proceeds.
+    """
+    from .deployment_lock import account_execution_lock
+    account_id = getattr(deployment, 'broker_account_id', None)
+    mode = str(getattr(deployment, 'mode', '') or '').upper()
+    if (not account_id or mode not in {'DEMO', 'LIVE'}
+            or not bool(getattr(settings, 'live_account_execution_lock_enabled', True))):
+        return await _execute_signal_for_account_inner(db, deployment, signal)
+    is_exit = str(getattr(signal, 'signal_type', '') or '').upper() == 'EXIT'
+    wait = max(0.0, float(getattr(settings, 'live_account_execution_lock_wait_seconds', 20)))
+    context = order_request_context.get()
+    if context is not None and context.deadline != float('inf'):
+        wait = max(0.0, min(wait, context.deadline - time.time()))
+    started = time.monotonic()
+    lock_cm = account_execution_lock(db, account_id, wait_seconds=wait)
+    try:
+        held = await lock_cm.__aenter__()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        lock_cm = None
+        held = False
+        _trace_logger.warning('ACCOUNT_EXECUTION_LOCK_UNAVAILABLE account_suffix=%s error_type=%s',
+                              str(account_id)[-4:], type(exc).__name__)
+    waited_ms = round((time.monotonic() - started) * 1000, 3)
+    if context is not None:
+        context.metrics['account_lock_wait_ms'] = waited_ms
+        context.metrics['account_lock_held'] = held
+    try:
+        if not held and not is_exit:
+            signal.status = 'REJECTED'
+            signal.rejection_reason = ('Another execution is in progress on this broker account; '
+                                       'entry blocked to keep account exposure checks serialized')
+            _trace_logger.warning('ACCOUNT_EXECUTION_LOCK_BUSY account_suffix=%s signal=%s waited_ms=%s',
+                                  str(account_id)[-4:], getattr(signal, 'id', None), waited_ms)
+            await _log(db, deployment, 'ACCOUNT_EXECUTION_LOCK_BUSY', signal.rejection_reason, 'WARNING',
+                       {'signal_id': str(getattr(signal, 'id', '')), 'waited_ms': waited_ms})
+            return None
+        if not held:
+            _trace_logger.warning('ACCOUNT_EXECUTION_LOCK_BUSY_EXIT_PROCEEDING account_suffix=%s signal=%s',
+                                  str(account_id)[-4:], getattr(signal, 'id', None))
+        elif waited_ms >= 250:
+            _trace_logger.info('ACCOUNT_EXECUTION_LOCK_WAITED account_suffix=%s waited_ms=%s',
+                               str(account_id)[-4:], waited_ms)
+        return await _execute_signal_for_account_inner(db, deployment, signal)
+    finally:
+        if lock_cm is not None:
+            await lock_cm.__aexit__(None, None, None)
 
 
 async def _execute_signal_for_account_inner(db: AsyncSession, deployment: StrategyDeployment, signal: LiveSignal) -> Optional[LiveOrder]:
@@ -1704,29 +1761,57 @@ async def execute_signal(db: AsyncSession, deployment: StrategyDeployment, signa
     copy_entry = str(signal_snapshot.get('signal_type') or '').upper() in {'BUY', 'SELL'}
     if copy_entry and primary_broker_code == 'TRADELOCKER' and primary_status == 'PLACED' and primary_order_state.get('broker_order_id'):
         # Dispatch copies only after broker fill truth, never infer a fill from
-        # an HTTP acknowledgement. One bounded history read; no catch-up queue.
+        # an HTTP acknowledgement. A few bounded history reads; no catch-up queue.
+        #
+        # The primary's OrderRequestContext was reset when
+        # _execute_signal_for_account returned. Without a context the adapter
+        # treats this read as *background* and refuses it while the primary's
+        # own order-priority flag is still set (15s after the POST), so every
+        # ack_pending_fill primary used to fail verification here. The
+        # verification is part of the same order-critical flow: give it its
+        # own short, bounded context.
         from .broker_sync_service import reconcile_orders
+        verify_started = time.time()
+        verify_context = OrderRequestContext(
+            verify_started + _primary_fill_verify_budget_seconds(), str(signal_id),
+            str(primary_id), verify_started)
+        verify_context.metrics['deployment_id'] = str(deployment_id)
+        verify_context.metrics['purpose'] = 'primary_fill_verification'
+        verify_token = order_request_context.set(verify_context)
+        verify_attempts = 0
         try:
             adapter = get_broker_adapter(primary_broker, db)
-            history = await adapter.get_order_history([primary_order_state['broker_order_id']])
-            await reconcile_orders(db, canonical_probe_deployment, history, 'TRADELOCKER')
-            await db.commit()
-            await db.refresh(primary_order)
-            primary_status = str(primary_order.status).upper()
-            primary_order_state = dict(object.__getattribute__(primary_order, '__dict__'))
+            for verify_attempts in range(1, _PRIMARY_FILL_VERIFY_ATTEMPTS + 1):
+                history = await adapter.get_order_history([primary_order_state['broker_order_id']])
+                await reconcile_orders(db, canonical_probe_deployment, history, 'TRADELOCKER')
+                await db.commit()
+                await db.refresh(primary_order)
+                primary_status = str(primary_order.status).upper()
+                primary_order_state = dict(object.__getattribute__(primary_order, '__dict__'))
+                if primary_status != 'PLACED' or verify_attempts == _PRIMARY_FILL_VERIFY_ATTEMPTS:
+                    break
+                # Fill can lag the ACK by a moment in broker history.
+                if time.time() + _PRIMARY_FILL_VERIFY_INTERVAL_SECONDS >= verify_context.deadline:
+                    break
+                await asyncio.sleep(_PRIMARY_FILL_VERIFY_INTERVAL_SECONDS)
         except Exception as exc:
             await db.rollback()
             await _log(db, log_deployment, 'COPY_WAITING_FOR_PRIMARY_FILL',
                        'Primary broker fill remains unverified; copy intent persisted for bounded reconciliation',
                        'WARNING', {'signal_id': str(signal_id), 'error_type': type(exc).__name__,
+                                   'reason': str(exc)[:300], 'verify_attempts': verify_attempts,
                                    'accounts': [str(x) for x in copy_ids]})
             return primary_order
+        finally:
+            order_request_context.reset(verify_token)
     # New exposure requires confirmed primary execution. Explicit EXIT signals
     # still close each target independently, including when the primary is flat.
     if copy_entry and (primary_order is None or primary_status not in {'FILLED', 'RECONCILED'}):
         await _log(db, log_deployment, 'COPY_WAITING_FOR_PRIMARY_FILL',
                    'Primary order not confirmed filled; only a matching broker fill can trigger a deferred copy',
                    'WARNING', {'signal_id': str(signal_id), 'primary_status': primary_status,
+                               'reason': ('Primary order was not created' if primary_order is None else
+                                          f'Primary broker status {primary_status or "UNKNOWN"} is not a confirmed fill'),
                                'accounts': [str(x) for x in copy_ids]})
         return primary_order
     # Copy timing starts when a primary order is *confirmed*, NOT from candle
@@ -1767,6 +1852,15 @@ async def execute_signal(db: AsyncSession, deployment: StrategyDeployment, signa
         signal.rejection_reason = None
 
     return primary_order or latest_copy_order
+
+
+_PRIMARY_FILL_VERIFY_ATTEMPTS = 3
+_PRIMARY_FILL_VERIFY_INTERVAL_SECONDS = 1.5
+
+
+def _primary_fill_verify_budget_seconds() -> float:
+    """Bounded window for the immediate post-ACK primary fill check."""
+    return float(max(5, min(60, int(getattr(settings, 'live_copy_primary_fill_verify_seconds', 20) or 20))))
 
 
 def _copy_deadline(deployment_snapshot, signal_snapshot):
@@ -1827,11 +1921,55 @@ async def dispatch_confirmed_copy_orders(deployment_id) -> dict[str, int]:
         primary_mode = str(primary_broker.mode or '').upper()
         now = datetime.now(timezone.utc)
         max_followup = max(30, int(getattr(settings, 'live_copy_fill_followup_seconds', 600)))
+        log_target = SimpleNamespace(id=deployment_id, user_id=deployment.user_id)
+        dirty = False
+
+        async def pending_targets(intent, sig_proxy) -> list:
+            """Targets with no durable copy reservation (never submitted)."""
+            from uuid import UUID
+            pending = []
+            for raw_id in list(intent.get('targets') or []):
+                try:
+                    target_id = UUID(str(raw_id))
+                except (ValueError, TypeError):
+                    continue
+                target_dep = SimpleNamespace(**dep_snapshot)
+                target_dep.broker_account_id = target_id
+                prior = await _existing_order_for_client_id(
+                    db, _client_order_id(target_dep, sig_proxy, 'ENTRY'))
+                if prior is None or _safe_to_reclaim_copy_pre_submit(prior):
+                    pending.append(target_id)
+            return pending
+
+        async def note_skip(primary, intent, signal_id, code, reason, targets) -> None:
+            """Record WHY a confirmed primary was not copied, once per reason.
+
+            Without this, a skipped deferred copy left no LiveOrder and no
+            event, and the UI could only show NOT_RECORDED.
+            """
+            nonlocal dirty
+            if intent.get('last_skip_code') == code:
+                return
+            if targets:  # Nothing to explain when every target already has an order.
+                await _log(db, log_target, 'COPY_DEFERRED_SKIPPED', reason, 'WARNING', {
+                    'signal_id': str(signal_id), 'primary_order_id': str(primary.id),
+                    'skip_code': code, 'reason': reason,
+                    'accounts': [str(x) for x in targets]})
+            # Marker only; keep the order's own updated_at (broker truth time).
+            await db.execute(update(LiveOrder).where(LiveOrder.id == primary.id).values(
+                raw_response={**(primary.raw_response or {}), 'copy_dispatch_intent': {
+                    **intent, 'last_skip_code': code,
+                    'last_skip_at': datetime.now(timezone.utc).isoformat()}},
+                updated_at=LiveOrder.updated_at).execution_options(synchronize_session=False))
+            dirty = True
+
         for primary in candidates:
             raw = primary.raw_response if isinstance(primary.raw_response, dict) else {}
             intent = raw.get('copy_dispatch_intent')
             if not isinstance(intent, dict) or intent.get('version') != 2:
                 continue  # No catch-up for orders created by older code.
+            if intent.get('last_skip_code') == 'EXPIRED':
+                continue  # Final, already recorded.
             age_anchor = primary.created_at
             if not isinstance(age_anchor, datetime):
                 counts['skipped'] += 1
@@ -1840,8 +1978,16 @@ async def dispatch_confirmed_copy_orders(deployment_id) -> dict[str, int]:
                 age_anchor = age_anchor.replace(tzinfo=timezone.utc)
             # Never renew eligibility on each reconciliation pass. A persisted
             # primary intent bounds both discovery and subsequent safe retries.
-            if (now - age_anchor).total_seconds() > min(max_followup, max(10, int(getattr(settings, 'live_copy_max_age_after_primary_seconds', 180)))):
+            max_age = min(max_followup, max(10, int(getattr(settings, 'live_copy_max_age_after_primary_seconds', 180))))
+            if (now - age_anchor).total_seconds() > max_age:
                 counts['skipped'] += 1
+                expired_signal = (await db.execute(select(LiveSignal.__table__).where(
+                    LiveSignal.id == primary.signal_id))).mappings().one_or_none()
+                if expired_signal is not None:
+                    await note_skip(primary, intent, primary.signal_id, 'EXPIRED',
+                                    f'Copy window of {max_age}s after the primary order elapsed before a copy could be '
+                                    'dispatched; no catch-up copy is opened',
+                                    await pending_targets(intent, SimpleNamespace(**dict(expired_signal))))
                 continue
             signal = (await db.execute(select(LiveSignal.__table__).where(
                 LiveSignal.id == primary.signal_id))).mappings().one_or_none()
@@ -1854,8 +2000,12 @@ async def dispatch_confirmed_copy_orders(deployment_id) -> dict[str, int]:
                 LiveSignal.candle_time > signal['candle_time'],
                 LiveSignal.signal_type.in_(('BUY', 'SELL', 'EXIT')),
             ).limit(1))).scalar_one_or_none() if signal.get('candle_time') else None
+            sig_proxy = SimpleNamespace(**{**dict(signal), 'status': 'RECEIVED', 'rejection_reason': None})
             if subsequent is not None:
                 counts['skipped'] += 1
+                await note_skip(primary, intent, primary.signal_id, 'SUPERSEDED',
+                                'A newer signal superseded this one before the primary fill was confirmed; copy not opened',
+                                await pending_targets(intent, sig_proxy))
                 continue
             # Confirm the primary exposure is STILL open; a late fill of a
             # now-closed position must not open fresh risk on copy accounts.
@@ -1869,6 +2019,10 @@ async def dispatch_confirmed_copy_orders(deployment_id) -> dict[str, int]:
             if not any(str(pos.side).upper() == side and
                        _canonical_symbol_fallback(pos.symbol) == primary_symbol for pos in positions):
                 counts['skipped'] += 1
+                await note_skip(primary, intent, primary.signal_id, 'PRIMARY_POSITION_NOT_OPEN',
+                                f'Primary fill confirmed but no open primary {side} {primary_symbol} position remains; '
+                                'copy not opened to avoid fresh unhedged risk',
+                                await pending_targets(intent, sig_proxy))
                 continue
             counts['eligible'] += 1
             sig_snapshot = dict(signal)
@@ -1898,11 +2052,19 @@ async def dispatch_confirmed_copy_orders(deployment_id) -> dict[str, int]:
                     due.append(target_id)
             if not due:
                 continue
+            await _log(db, log_target, 'COPY_DISPATCH_READY',
+                       'Primary fill verified by reconciliation; dispatching deferred copy targets',
+                       metadata={'signal_id': str(primary.signal_id), 'source': 'DEFERRED_RECONCILE',
+                                 'primary_order_id': str(primary.id),
+                                 'broker_account_ids': [str(x) for x in due]})
+            dirty = True
             # Close the DB session before any external copy order requests.
             # A network stall must not occupy a primary database connection.
             plans.append((tuple(due), dict(dep_snapshot), dict(sig_snapshot),
                           canonical, str(signal.get('symbol') or ''),
                           primary_mode, primary_code, age_anchor.timestamp()))
+        if dirty:
+            await db.commit()
 
     # Each copy uses its own connection and durable, account-scoped order key.
     for due, dep_snapshot, sig_snapshot, canonical, symbol, primary_mode, primary_code, started in plans:

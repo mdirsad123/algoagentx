@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import time
 import logging
 from decimal import Decimal
 from pathlib import Path
@@ -83,7 +84,13 @@ async def configuration_fingerprint(db, row, overrides: dict | None = None) -> s
     return hashlib.sha256(json.dumps(source, sort_keys=True, default=str).encode()).hexdigest()
 
 
-async def require_compatibility_evidence(db, row, values: dict) -> None:
+# An approval minted this recently already reflects a fresh lightweight
+# broker/runtime check; the save path need not repeat it.
+FRESH_APPROVAL_SECONDS = 120
+
+
+async def require_compatibility_evidence(db, row, values: dict) -> str:
+    """Return 'FRESH' when a lightweight check ran within FRESH_APPROVAL_SECONDS, else 'APPROVED'."""
     """Fail-closed Auto Trade authorization with revalidation of existing deep proof.
 
     The first 80K output verification is still mandatory. If its short-lived
@@ -111,7 +118,11 @@ async def require_compatibility_evidence(db, row, values: dict) -> None:
         except (ValueError, TypeError):
             evidence = {}
         if isinstance(evidence, dict) and evidence.get('fingerprint') == fingerprint and evidence.get('status') in {'PASS', 'WARNING'}:
-            return
+            try:
+                age = time.time() - float(evidence.get('approved_at'))
+            except (TypeError, ValueError):
+                age = None
+            return 'FRESH' if age is not None and 0 <= age <= FRESH_APPROVAL_SECONDS else 'APPROVED'
 
         if isinstance(evidence, dict) and evidence.get('fingerprint'):
             reason = 'approval_config_mismatch'
@@ -138,11 +149,11 @@ async def require_compatibility_evidence(db, row, values: dict) -> None:
                 if result is not None and result.get('status') in {'PASS', 'WARNING'}:
                     await asyncio.wait_for(client.set(
                         f'live:compatibility:approved:{row.id}',
-                        json.dumps({'fingerprint': fingerprint, 'status': result['status']}),
+                        json.dumps({'fingerprint': fingerprint, 'status': result['status'], 'approved_at': time.time()}),
                         ex=COMPATIBILITY_TTL,
                     ), 3)
                     logger.info('AUTO_TRADE_COMPATIBILITY_REVALIDATED deployment=%s mode=verified_output_plus_fresh_lightweight', row.id)
-                    return
+                    return 'FRESH'
                 reason = 'fresh_lightweight_compatibility_failed'
     except Exception as exc:
         logger.warning('AUTO_TRADE_COMPATIBILITY_EVIDENCE_UNAVAILABLE deployment=%s error_type=%s', row.id, type(exc).__name__)

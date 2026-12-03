@@ -1,0 +1,227 @@
+{
+  "schema": "V96_EXTENDED_INCREMENTAL_PARITY_V1",
+  "source_sha256": "dea2c14894d12a3ef8d5b8bf81e8d5dc823940f108fcab34146f769c6d79e6d5",
+  "passed": true,
+  "verification_passed": true,
+  "approval_eligible": true,
+  "gates": {
+    "source_sha_present": true,
+    "static_native_protocol_compatible": true,
+    "dynamic_native_loader_passed": true,
+    "warmup_80000_passed": true,
+    "chronological_extended_windows_passed": true,
+    "signal_parity_zero_mismatches": true,
+    "snapshot_restore_passed": true,
+    "duplicate_idempotency_passed": true,
+    "gap_fail_closed_passed": true,
+    "parent_engine_is_fully_retained": true,
+    "bos_policy_satisfied": true,
+    "future_bos_inference_available": false,
+    "bos_disabled": true
+  },
+  "failed_gates": [],
+  "failed_verification_gates": [],
+  "release_blockers": [],
+  "windows": 4,
+  "tested_bars": 96,
+  "mismatch_count": 0,
+  "parent_engine_mode": "V932_RETAINED_V35_BOUNDED_WINDOW_EXACT",
+  "bos_policy": "V95_BOS_RETEST_DISABLED_V932_BASELINE_UNCHANGED",
+  "bos_disabled": true,
+  "future_bos_inference_available": false,
+  "requirements": {
+    "warmup_bars": 80000,
+    "minimum_windows": 4,
+    "minimum_steps_per_window": 24,
+    "orders_approved": false,
+    "required_bos_manifest_fields": [
+      "model_sha256",
+      "feature_schema_sha256",
+      "training_data_sha256",
+      "causal=true",
+      "future_event_inference=true",
+      "chronological_holdout_passed=true",
+      "independent_holdout_passed=true",
+      "user_accepted=true"
+    ]
+  },
+  "created_at": "2026-12-03T08:36:56.500228+00:00",
+  "strategy_version": "XAUUSD_M5_V9_6_NATIVE_WINDOWED_EXACT_V4",
+  "dynamic_class": "Strategy_NativeIncremental",
+  "static_contract": {
+    "compatible": true,
+    "sha256": "dea2c14894d12a3ef8d5b8bf81e8d5dc823940f108fcab34146f769c6d79e6d5",
+    "entrypoint": "Strategy",
+    "interface_version": 1,
+    "errors": []
+  },
+  "parent_execution_audit": {
+    "available": true,
+    "parent_class": "strategies.v96_windowed_parent.V932WindowedExactParent",
+    "parent_method": "on_closed_bar",
+    "parent_method_sha256": "27477b3403c083c8c8f24f35296e9ecbcf9624d28febcc66beb791d21bdc7892",
+    "parent_engine_mode": "V932_RETAINED_V35_BOUNDED_WINDOW_EXACT",
+    "parent_evaluation_scope": "BOUNDED_WINDOW",
+    "bounded_window": {
+      "declared": true,
+      "window_bars": 6000,
+      "candle_buffer_maxlen": 6000,
+      "ledger_buffer_maxlen": 6000,
+      "verified": true
+    },
+    "full_history_generate_call_detected": false,
+    "fully_retained": true,
+    "method_source_excerpt": "    def on_closed_bar(self, candle: Mapping[str, Any]) -> dict[str, Any]:\n        if not self.ready:\n            raise RuntimeError(\"V932_WINDOWED_NOT_WARM\")\n        ts = pd.Timestamp(candle[\"Date\"])\n        last_ts = self.candles[-1][0]\n        if ts <= last_ts:\n            raise ValueError(\"V932_WINDOWED_NON_ADVANCING_CANDLE\")\n        if (ts - last_ts) % M5 != pd.Timedelta(0):\n            raise ValueError(\"V932_WINDOWED_INVALID_M5_INTERVAL\")\n        t0 = time.perf_counter()\n        hor_row = self.v35.advance(candle)\n        t1 = time.perf_counter()\n        bar = (ts, float(candle[\"Open\"]), float(candle[\"High\"]), float(candle[\"Low\"]),\n               float(candle[\"Close\"]), float(candle.get(\"Volume\", 0.0) or 0.0))\n        self.candles.append(bar)\n        self.ledger.append(self._ledger_tuple(hor_row))\n        self.abs_index += 1\n        result = self.evaluate_right_edge(list(self.candles), list(self.ledger), self.abs_index)\n        t2 = time.perf_counter()\n        self.last_seconds = {\"v35\": t1 - t0, \"parent_window\": t2 - t1}\n        return {\"Date\": ts, \"Open\": bar[1], \"High\": bar[2], \"Low\": bar[3], \"Close\": bar[4], \"Volume\": bar[5], **result}\n"
+  },
+  "bos_inference_audit": {
+    "available": false,
+    "manifest": null,
+    "reason": "No validated future BOS inference manifest on runtime class"
+  },
+  "market_data_rows": 389998,
+  "market_data_first_candle": "2021-07-02 13:35:00",
+  "market_data_last_candle": "2026-11-27 19:40:00",
+  "source_bytes": 863,
+  "windows_detail": [
+    {
+      "window": 1,
+      "warmup_bars": 80000,
+      "tested_bars": 24,
+      "warmup_start": "2021-07-02 13:35:00",
+      "warmup_end": "2022-08-19 08:05:00",
+      "test_start": "2022-08-19 08:10:00",
+      "test_end": "2022-08-19 10:05:00",
+      "mismatch_count": 0,
+      "mismatches": [],
+      "duplicate_idempotency_passed": true,
+      "gap_rejected_without_state_mutation": true,
+      "gap_policy": "RUNNER_VERIFIED_SESSION_GAP_ACCEPTED_SKIPPED_STORED_CANDLE_REJECTED",
+      "gap_checks": [
+        {
+          "backdated_candle_rejected": true,
+          "misaligned_interval_rejected": true,
+          "strategy_state_unchanged": true,
+          "runner_skipped_stored_candle_rejected": true,
+          "runner_verified_session_gap_accepted": true
+        }
+      ],
+      "session_gaps_streamed_with_parity": 0,
+      "snapshot_restore_passed": true,
+      "snapshot_json_bytes": 346199,
+      "batch_reference_seconds": 696.975,
+      "cold_warmup_seconds": 385.111,
+      "live_update_seconds": 29.813,
+      "average_live_update_seconds": 1.242219,
+      "snapshot_restore_seconds": 0.369,
+      "incremental_test_seconds": 415.769,
+      "average_incremental_bar_seconds": 1.242219
+    },
+    {
+      "window": 2,
+      "warmup_bars": 80000,
+      "tested_bars": 24,
+      "warmup_start": "2022-12-30 20:40:00",
+      "warmup_end": "2024-02-22 09:00:00",
+      "test_start": "2024-02-22 09:05:00",
+      "test_end": "2024-02-22 11:00:00",
+      "mismatch_count": 0,
+      "mismatches": [],
+      "duplicate_idempotency_passed": true,
+      "gap_rejected_without_state_mutation": true,
+      "gap_policy": "RUNNER_VERIFIED_SESSION_GAP_ACCEPTED_SKIPPED_STORED_CANDLE_REJECTED",
+      "gap_checks": [
+        {
+          "backdated_candle_rejected": true,
+          "misaligned_interval_rejected": true,
+          "strategy_state_unchanged": true,
+          "runner_skipped_stored_candle_rejected": true,
+          "runner_verified_session_gap_accepted": true
+        }
+      ],
+      "session_gaps_streamed_with_parity": 0,
+      "snapshot_restore_passed": true,
+      "snapshot_json_bytes": 330217,
+      "batch_reference_seconds": 66.329,
+      "cold_warmup_seconds": 68.084,
+      "live_update_seconds": 58.552,
+      "average_live_update_seconds": 2.439649,
+      "snapshot_restore_seconds": 0.817,
+      "incremental_test_seconds": 128.376,
+      "average_incremental_bar_seconds": 2.439649
+    },
+    {
+      "window": 3,
+      "warmup_bars": 80000,
+      "tested_bars": 24,
+      "warmup_start": "2024-06-19 06:00:00",
+      "warmup_end": "2025-07-21 10:30:00",
+      "test_start": "2025-07-21 10:35:00",
+      "test_end": "2025-07-21 12:30:00",
+      "mismatch_count": 0,
+      "mismatches": [],
+      "duplicate_idempotency_passed": true,
+      "gap_rejected_without_state_mutation": true,
+      "gap_policy": "RUNNER_VERIFIED_SESSION_GAP_ACCEPTED_SKIPPED_STORED_CANDLE_REJECTED",
+      "gap_checks": [
+        {
+          "backdated_candle_rejected": true,
+          "misaligned_interval_rejected": true,
+          "strategy_state_unchanged": true,
+          "runner_skipped_stored_candle_rejected": true,
+          "runner_verified_session_gap_accepted": true
+        }
+      ],
+      "session_gaps_streamed_with_parity": 0,
+      "snapshot_restore_passed": true,
+      "snapshot_json_bytes": 360003,
+      "batch_reference_seconds": 177.172,
+      "cold_warmup_seconds": 196.402,
+      "live_update_seconds": 64.423,
+      "average_live_update_seconds": 2.684304,
+      "snapshot_restore_seconds": 0.992,
+      "incremental_test_seconds": 262.781,
+      "average_incremental_bar_seconds": 2.684304
+    },
+    {
+      "window": 4,
+      "warmup_bars": 80000,
+      "tested_bars": 24,
+      "warmup_start": "2025-10-28 21:25:00",
+      "warmup_end": "2026-11-27 17:40:00",
+      "test_start": "2026-11-27 17:45:00",
+      "test_end": "2026-11-27 19:40:00",
+      "mismatch_count": 0,
+      "mismatches": [],
+      "duplicate_idempotency_passed": true,
+      "gap_rejected_without_state_mutation": true,
+      "gap_policy": "RUNNER_VERIFIED_SESSION_GAP_ACCEPTED_SKIPPED_STORED_CANDLE_REJECTED",
+      "gap_checks": [
+        {
+          "backdated_candle_rejected": true,
+          "misaligned_interval_rejected": true,
+          "strategy_state_unchanged": true,
+          "runner_skipped_stored_candle_rejected": true,
+          "runner_verified_session_gap_accepted": true
+        }
+      ],
+      "session_gaps_streamed_with_parity": 0,
+      "snapshot_restore_passed": true,
+      "snapshot_json_bytes": 379637,
+      "batch_reference_seconds": 201.471,
+      "cold_warmup_seconds": 200.018,
+      "live_update_seconds": 63.773,
+      "average_live_update_seconds": 2.657214,
+      "snapshot_restore_seconds": 0.949,
+      "incremental_test_seconds": 265.842,
+      "average_incremental_bar_seconds": 2.657214
+    }
+  ],
+  "approval_write_performed": false,
+  "orders_approved": false,
+  "market_data_source": {
+    "csv": "market_data_5m_xauusd_2021_28nov2026.csv",
+    "csv_sha256": "508e17c87829bc94cf1412a81a3607f1124f350a4230edac8efa6b8bc1a0cb4a"
+  },
+  "offline_evidence_only": true,
+  "approval_status": "NOT_APPROVED_OFFLINE_RUN"
+}

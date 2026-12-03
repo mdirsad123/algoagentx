@@ -466,11 +466,45 @@ class TradeLockerAdapter(BrokerAdapter):
             'server': self.server,
             'currency': selected.get('currency'),
             'balance': self._account_value(details, 'balance', 'accountBalance'),
+            # Unchanged risk input: TradeLocker's accountDetailsConfig has no
+            # 'equity' column, so this stays None and capital sizing keeps
+            # using balance exactly as before.
             'equity': self._account_value(details, 'equity', 'accountEquity'),
             'free_margin': self._account_value(details, 'freeMargin', 'availableFunds', 'marginAvailable'),
             'unrealized_pnl': self._account_value(details, 'unrealizedPl', 'unrealizedPnl'),
+            **self.financial_snapshot(details),
+            'snapshot_at': datetime.now(timezone.utc).isoformat(),
             'account': selected, 'state': details,
             'account_id': self.account_id, 'acc_num': self.acc_num,
+        }
+
+    @classmethod
+    def financial_snapshot(cls, details: dict) -> dict:
+        """Verified TradeLocker /state fields (observed in stored broker responses).
+
+        projectedBalance == balance + openGrossPnL (verified on a live DEMO
+        account), i.e. the account equity. todayNet == todayGross - todayFees
+        is realized for the broker's own trading day and already includes
+        commissions/fees, so Today PnL = todayNet + openGrossPnL counts each
+        fee once (openNetPnL would subtract open-position fees a second time).
+        Swap is not exposed as a separate /state column.
+        """
+        value = lambda *names: cls._account_value(details, *names)  # noqa: E731
+        account_equity = value('projectedBalance')
+        today_net = value('todayNet')
+        open_gross = value('openGrossPnL')
+        return {
+            'account_equity': account_equity,
+            'account_equity_source': 'TRADELOCKER_PROJECTED_BALANCE' if account_equity is not None else None,
+            'open_gross_pnl': open_gross,
+            'open_net_pnl': value('openNetPnL'),
+            'today_net_pnl': today_net,
+            'today_gross_pnl': value('todayGross'),
+            'today_fees': value('todayFees'),
+            'today_trades_count': value('todayTradesCount'),
+            'positions_count': value('positionsCount'),
+            'today_pnl': (today_net + open_gross) if today_net is not None and open_gross is not None else None,
+            'pnl_day_boundary': 'BROKER_TRADING_DAY',
         }
 
     async def _selected_account_metadata(self):

@@ -1,0 +1,4 @@
+@echo off
+cd /d D:\Stock_market\algoagentx\AlgoAgentXAPI
+.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider tests\test_v96_native_runtime_orchestration.py tests\test_v96_n8_rm1_causal_state.py tests\test_v96_bos_optional_mode.py tests\test_v96_dynamic_runtime_entrypoint.py tests\test_v96_current_runtime_release_blockers.py tests\test_v96_native_opt_in_report_gate.py tests\test_v96_native_placeholder_rejection.py tests\test_v96_trusted_dynamic_import.py tests\test_v96_m5_prefix_filter.py tests\test_v96_parent_v35_stream_component.py tests\test_v96_parent_trendline_stream_snapshot.py tests\test_v96_registry_reason_refinement.py tests\test_v96_bos_sandbox_warmup_scope.py > D:\Stock_market\algoagentx\v96_suite.log 2>&1
+echo EXIT=%ERRORLEVEL% >> D:\Stock_market\algoagentx\v96_suite.log
