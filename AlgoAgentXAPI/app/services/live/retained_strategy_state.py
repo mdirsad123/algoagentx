@@ -89,89 +89,14 @@ def candle_fingerprint(candle: dict) -> str:
 
 
 def is_opted_in(strategy_class: type, params: dict, *, global_enabled: bool) -> bool:
-    # A dynamic strategy approval must be bound to its *actual* current source,
-    # not inherited accidentally when an admin edits and republishes code.
-    source = params.get('source_code')
-    if source:
-        approved = str(params.get('live_incremental_approved_source_sha256') or '').lower()
-        actual = sha256(str(source).strip().encode('utf8')).hexdigest()
-        if not approved or approved != actual:
-            return False
-    is_v96 = str(getattr(strategy_class, 'VERSION', '') or '').upper().startswith('XAUUSD_M5_V9_6')
-    if is_v96:
-        # V9.6 may only opt in when the dedicated, DB-source-bound extended
-        # parity workflow has recorded an approval-eligible report. Static
-        # Verify Code and Sandbox success are not native execution approval.
-        report = params.get('live_incremental_extended_parity_report')
-        if not isinstance(report, dict):
-            return False
-        if report.get('schema') != 'V96_EXTENDED_INCREMENTAL_PARITY_V1':
-            return False
-        if report.get('approval_eligible') is not True or report.get('passed') is not True:
-            return False
-        # A report is not an approval until the parity workflow committed it
-        # after re-locking the DB rows and rechecking the exact source SHA.
-        if report.get('approval_status') != 'APPROVED' or not report.get('approved_at'):
-            return False
-        if str(report.get('source_sha256') or '').lower() != actual:
-            return False
-        market_data = report.get('market_data_source')
-        if not isinstance(market_data, dict) or len(str(market_data.get('data_sha256') or '')) != 64:
-            return False
-        required_report_gates = (
-            'source_sha_present', 'static_native_protocol_compatible',
-            'dynamic_native_loader_passed', 'warmup_80000_passed',
-            'chronological_extended_windows_passed', 'signal_parity_zero_mismatches',
-            'snapshot_restore_passed', 'duplicate_idempotency_passed',
-            'gap_fail_closed_passed', 'parent_engine_is_fully_retained',
-            'bos_policy_satisfied',
-        )
-        report_gates = report.get('gates')
-        if not isinstance(report_gates, dict) or any(report_gates.get(key) is not True for key in required_report_gates):
-            return False
-        try:
-            report_windows = int(report.get('windows') or 0)
-            report_tested_bars = int(report.get('tested_bars') or 0)
-            report_mismatches = int(report.get('mismatch_count') or 0)
-        except (TypeError, ValueError, OverflowError):
-            return False
-        if report_windows < 4 or report_tested_bars < 96 or report_mismatches != 0:
-            return False
-    if getattr(strategy_class, 'NATIVE_REPORT_SCHEMA', None) == 'NAS100_V424_EXTENDED_INCREMENTAL_PARITY_V1':
-        # Exact-source pinned NAS100 V4.24 runtime: native selection requires the
-        # committed DB-bound report from app.tools.run_nas100_v424_extended_parity.
-        from .pinned_native_runtimes import NAS100_V424_REQUIRED_GATES
-        report = params.get('live_incremental_extended_parity_report')
-        if not source or not isinstance(report, dict):
-            return False
-        if (report.get('schema') != 'NAS100_V424_EXTENDED_INCREMENTAL_PARITY_V1'
-                or report.get('passed') is not True or report.get('approval_eligible') is not True
-                or report.get('approval_status') != 'APPROVED' or not report.get('approved_at')
-                or str(report.get('source_sha256') or '').lower() != actual):
-            return False
-        market_data = report.get('market_data_source')
-        if not isinstance(market_data, dict) or len(str(market_data.get('data_sha256') or '')) != 64:
-            return False
-        gates = report.get('gates')
-        if not isinstance(gates, dict) or any(gates.get(key) is not True for key in NAS100_V424_REQUIRED_GATES):
-            return False
-        try:
-            if (int(report.get('windows') or 0) < 4 or int(report.get('tested_bars') or 0) < 96
-                    or int(report.get('mismatch_count', -1)) != 0):
-                return False
-        except (TypeError, ValueError, OverflowError):
-            return False
-    return bool(
-        global_enabled and params.get('live_incremental_enabled') is True
-        and params.get('live_incremental_parity_verified') is True
-        # Admin Verify Code checks only three recent right-edge candles. That
-        # smoke check must never by itself authorize native broker execution.
-        # Extended multi-session parity is an independent approval gate.
-        and params.get('live_incremental_extended_parity_verified') is True
-        and getattr(strategy_class, 'LIVE_INCREMENTAL_VERSION', None) == 1
-        and callable(getattr(strategy_class, 'start_live_incremental', None))
-        and callable(getattr(strategy_class, 'on_closed_candle', None))
-    )
+    """Native retained execution approval (registry-driven; see execution_policy).
+
+    A dynamic strategy approval is bound to its *actual* current source SHA and,
+    for registered runtime families (V9.6, NAS100 V4.24, ...), to a committed
+    DB-bound extended-parity report satisfying that family's policy.
+    """
+    from .execution_policy import native_rejection
+    return native_rejection(strategy_class, params, global_enabled=global_enabled) is None
 
 
 @dataclass
@@ -189,6 +114,8 @@ class RetainedEntry:
 class RetainedStateCache:
     def __init__(self):
         self._entries: dict[str, RetainedEntry] = {}
+        # Exact reason of the latest failed prime per deployment (for reporting).
+        self.last_prime_error: dict[str, str] = {}
 
     def invalidate(self, deployment_id: str, reason: str = 'invalidated') -> None:
         if self._entries.pop(deployment_id, None) is not None:
@@ -282,12 +209,14 @@ class RetainedStateCache:
               generated: pd.DataFrame, candle_count: int, latest_candle: dict,
               fields: dict | None = None, observed_capital: str | None = None) -> bool:
         self.invalidate(deployment_id, 'new_cold_warmup')
+        self.last_prime_error.pop(deployment_id, None)
         try:
             if ('Date' not in generated or generated.empty or
                     utc(pd.Timestamp(generated.iloc[-1]['Date']).to_pydatetime()) != utc(candle_time)):
                 raise ValueError('Warmup output must end at the requested candle')
             accepted = strategy.start_live_incremental(generated)
             if accepted is not True:
+                self.last_prime_error[deployment_id] = 'start_live_incremental returned %r' % (accepted,)
                 return False
             if len(self._entries) >= MAX_RETAINED:
                 victim = next(iter(self._entries))
@@ -298,7 +227,8 @@ class RetainedStateCache:
                 candle_fingerprint(latest_candle), dict(fields or {}), dict(latest_candle), observed_capital)
             log.info('RUNNER_INCREMENTAL_PRIMED deployment=%s bars=%s', deployment_id, candle_count)
             return True
-        except Exception:
+        except Exception as exc:
+            self.last_prime_error[deployment_id] = f'{type(exc).__name__}: {exc}'[:1000]
             log.exception('RUNNER_INCREMENTAL_PRIME_FAILED deployment=%s', deployment_id)
             return False
 

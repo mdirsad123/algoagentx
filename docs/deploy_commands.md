@@ -49,7 +49,7 @@ docker compose --env-file .env.prod logs -f --tail 0 --no-color live_legacy_runn
     id=substr($0, RSTART+11, RLENGTH-11)
     if (match($0, /total_wall_s=[0-9.]+/)) {
       seconds=substr($0, RSTART+13, RLENGTH-13)
-      strategy=(id=="4362f853-69aa-431f-b45f-3733ce3181ae" ? "NAS100" : id=="75daebe6-ccb4-4197-af61-e8048ca6eb60" ? "GOLD" : "OTHER")
+      strategy=(id=="0ff8c0ae-be6e-469c-a32c-dbc789d58203" ? "NAS100" : id=="e1cd1e64-994f-439c-9265-e98bb31fbd40" ? "GOLD" : "OTHER")
       print strftime("%H:%M:%S") " | " strategy " | " seconds " seconds"
       fflush()
     }

@@ -55,7 +55,9 @@ def test_runner_hold_is_gated_by_the_policy_helper():
     tree = ast.parse(src)
     holds = [n for n in ast.walk(tree) if isinstance(n, ast.Constant) and n.value == "HOLD_INCREMENTAL_ADAPTER_REQUIRED"]
     assert len(holds) == 1
-    assert "hold_required = adapter_required_hold(" in src
+    # The universal execution policy (which calls adapter_required_hold) decides.
+    assert "decision = select_execution_mode(" in src
+    assert 'hold_required = decision.hold_code == "INCREMENTAL_ADAPTER_REQUIRED"' in src
     assert "        if hold_required:\n" in src
     # The former unconditional DEMO guard is gone.
     assert "if execute and adapter_required_for_instrument(" not in src

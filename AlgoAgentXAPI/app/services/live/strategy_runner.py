@@ -39,7 +39,7 @@ from .retained_strategy_state import (
 from .runner_cache import history_ready_cache
 from .native_checkpoint_store import restore_native_checkpoint, stage_native_checkpoint
 from .incremental_adapter_registry import select_registered_adapter, configured_max_advances, adapter_required_for_instrument, adapter_required_hold, v932_demo_forward_test_orders_permitted
-from .pinned_native_runtimes import native_mode_permitted
+from .execution_policy import select_execution_mode
 from .v932_hybrid_gate import V932_NORMALIZED_SHA256
 from .v933_causal_gate import matches_v933_causal_source
 from .signal_contract import (
@@ -668,15 +668,24 @@ async def run_strategy_for_deployment(
         hybrid_class = adapter.strategy_class if adapter else None
         hybrid_reason = adapter.reason if adapter else "disabled"
         hybrid_selected = hybrid_class is not None
-        native_selected = is_opted_in(
-            strategy_class, strategy_params,
-            global_enabled=bool(getattr(settings, "live_incremental_enabled", False)),
+        # Universal, registry-driven decision (execution_policy). Approval is
+        # strategy/source-bound, so every new deployment of an approved source
+        # selects native automatically; anything else uses FULL_HISTORY where
+        # permitted. Only explicit LIVE safety restrictions HOLD.
+        decision = select_execution_mode(
+            settings=settings, strategy_class=strategy_class, params=strategy_params,
+            mode=mode, instrument=str(deployment.instrument), execute=execute,
+            adapter_selected=hybrid_selected, adapter_reason=hybrid_reason,
+            refresh_broker_candles=refresh_broker_candles,
         )
-        if native_selected and not native_mode_permitted(strategy_class, strategy_params, mode):
+        native_selected = decision.native_selected
+        logger.info("RUNNER_EXECUTION_POLICY deployment=%s decision=%s reason=%s native=%s adapter=%s mode=%s",
+                    deployment_id, decision.mode, decision.reason, decision.native_selected,
+                    decision.adapter_selected, mode)
+        if decision.reason == "native_mode_not_approved":
             # Pinned-runtime approvals are mode-scoped (NAS100 V4.24: DEMO/PAPER).
             # LIVE keeps its existing fail-closed required-adapter behavior.
             logger.warning("RUNNER_NATIVE_INCREMENTAL_MODE_NOT_APPROVED deployment=%s mode=%s", deployment_id, mode)
-            native_selected = False
         if allow_demo_gap_reseed:
             # Only exact-source, registered, supported-mode adapters can perform a
             # cold recovery. A broker-session verification is required by the
@@ -759,16 +768,14 @@ async def run_strategy_for_deployment(
             execute and not (hybrid_selected or native_selected)
             and adapter_required_for_instrument(settings, mode=mode, instrument=str(deployment.instrument))
         )
-        hold_required = adapter_required_hold(
-            settings, mode=mode, instrument=str(deployment.instrument), execute=execute,
-            incremental_selected=bool(hybrid_selected or native_selected))
+        hold_required = decision.hold_code == "INCREMENTAL_ADAPTER_REQUIRED"
         if not (hybrid_selected or native_selected) and (hybrid_reason != "disabled" or adapter_required):
             logger.warning("RUNNER_INCREMENTAL_ADAPTER_FALLBACK deployment=%s reason=%s mode=%s",
-                           deployment_id, hybrid_reason,
+                           deployment_id, decision.reason,
                            "HOLD_REQUIRED_ADAPTER" if hold_required else "FULL_HISTORY")
         if hold_required:
             detail = {"error_code": "INCREMENTAL_ADAPTER_REQUIRED",
-                      "reason": hybrid_reason, "instrument": str(deployment.instrument),
+                      "reason": decision.reason, "instrument": str(deployment.instrument),
                       "message": "HOLD: required approved incremental adapter was not selected"}
             await _log(db, deployment, "RUNNER_INCREMENTAL_ADAPTER_REQUIRED_HOLD",
                        detail["message"], "WARNING", detail)
@@ -805,12 +812,8 @@ async def run_strategy_for_deployment(
         # original full-history generate() path without semantic changes.
         source_code = str(strategy_params.get("source_code") or "").strip()
         source_code_sha256 = hashlib.sha256(source_code.encode("utf-8")).hexdigest() if source_code else ""
-        incremental_allowed = (
-            hybrid_selected or native_selected
-        ) and mode in {"DEMO", "LIVE", "PAPER"} and execute and not refresh_broker_candles
-        if (execute and mode in {"DEMO", "LIVE"}
-                and bool(getattr(settings, "live_incremental_no_live_full_history", False))
-                and not incremental_allowed and not refresh_broker_candles):
+        incremental_allowed = decision.incremental
+        if decision.hold_code == "NATIVE_INCREMENTAL_REQUIRED":
             # Optional operator mode after migrating old batch-only strategies:
             # prevents a slow 80K fallback from blocking other deployments.
             detail = {"error_code": "NATIVE_INCREMENTAL_REQUIRED",
@@ -992,7 +995,21 @@ async def run_strategy_for_deployment(
             if bool(getattr(settings, "live_strategy_cprofile_enabled", False)):
                 generated = profile_generate(_run_strategy_generate, strategy_instance, logger, state_id)
             else:
-                generated = await run_generate_off_loop(_run_strategy_generate, strategy_instance)
+                try:
+                    generated = await run_generate_off_loop(_run_strategy_generate, strategy_instance)
+                except Exception as exc:
+                    # Cold start (FULL_HISTORY or native prime) failed inside the
+                    # strategy itself. RUNNER_ERROR (outer handler) reports the
+                    # exact error with this stage; the scheduler's error retry
+                    # backs off so a deterministic failure cannot monopolise the
+                    # runner shard every second.
+                    try:
+                        exc.runner_context = {'stage': 'strategy_generate_cold_start',
+                                              'execution_policy': decision.mode,
+                                              'policy_reason': decision.reason, 'bars': len(df)}
+                    except Exception:
+                        pass
+                    raise
             stage_clock.stop("strategy_generate", timer, bars=len(df))
             if incremental_allowed and isinstance(generated, pd.DataFrame) and not generated.empty:
                 primed = retained_states.prime(
@@ -1012,6 +1029,16 @@ async def run_strategy_for_deployment(
                                detail["message"], 'ERROR', detail)
                     await db.commit()
                     return {"success": False, "final_action": "HOLD_INCREMENTAL_PRIME_FAILED", **detail}
+                if not primed:
+                    # Native (protocol) initialization failed: report the exact
+                    # failure and keep this candle's original FULL_HISTORY
+                    # result. The next candle re-attempts a verified cold prime.
+                    error = retained_states.last_prime_error.get(state_id, 'unknown')
+                    logger.warning('RUNNER_NATIVE_INIT_FAILED_FULL_HISTORY_FALLBACK deployment=%s error=%s',
+                                   deployment_id, error)
+                    await _log(db, deployment, 'RUNNER_NATIVE_INIT_FAILED',
+                               f'Native incremental initialization failed; using FULL_HISTORY result: {error}',
+                               'WARNING', {'error': error, 'fallback': 'FULL_HISTORY'})
             elif hybrid_selected and adapter.adapter_id in {'nas100_v48_native_v1', 'v932_hybrid_v1'}:
                 detail = {"error_code": "INCREMENTAL_GENERATE_INVALID",
                           "message": f"HOLD: {adapter.adapter_id} full-history warmup produced no valid DataFrame"}
@@ -1421,7 +1448,11 @@ async def run_strategy_for_deployment(
             await db.execute(select(StrategyDeployment).where(StrategyDeployment.id == deployment_id))
         ).scalar_one_or_none()
         if failed_deployment is not None:
-            await _log(db, failed_deployment, "RUNNER_ERROR", latest_log_message, "ERROR", {"deployment_id": str(deployment_id)})
+            error_meta = {"deployment_id": str(deployment_id), "error_type": exc.__class__.__name__,
+                          "error": str(exc)[:1000]}
+            if isinstance(getattr(exc, "runner_context", None), dict):
+                error_meta.update(exc.runner_context)
+            await _log(db, failed_deployment, "RUNNER_ERROR", latest_log_message, "ERROR", error_meta)
             await db.commit()
         raise
     except Exception as exc:
@@ -1436,7 +1467,11 @@ async def run_strategy_for_deployment(
             await db.execute(select(StrategyDeployment).where(StrategyDeployment.id == deployment_id))
         ).scalar_one_or_none()
         if failed_deployment is not None:
-            await _log(db, failed_deployment, "RUNNER_ERROR", latest_log_message, "ERROR", {"deployment_id": str(deployment_id)})
+            error_meta = {"deployment_id": str(deployment_id), "error_type": exc.__class__.__name__,
+                          "error": str(exc)[:1000]}
+            if isinstance(getattr(exc, "runner_context", None), dict):
+                error_meta.update(exc.runner_context)
+            await _log(db, failed_deployment, "RUNNER_ERROR", latest_log_message, "ERROR", error_meta)
             await db.commit()
         status_code = 500 if candle_time is not None else 400
         detail = latest_log_message if candle_time is not None else "Strategy runner failed. Check execution logs for details."

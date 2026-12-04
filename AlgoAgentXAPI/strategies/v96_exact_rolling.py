@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from fractions import Fraction
 from typing import Any, Iterable, Mapping
 
 import numpy as np
@@ -162,7 +163,10 @@ class PandasEwmMean:
                 self.old_wt *= (1.0 - self.alpha)
                 if is_obs:
                     if w != cur:
-                        w = self.old_wt * w + self.alpha * cur
+                        if _ewm_kernel_uses_fma():
+                            w = _fma(self.old_wt, w, self.alpha * cur)
+                        else:
+                            w = self.old_wt * w + self.alpha * cur
                         w /= (self.old_wt + self.alpha)
                     self.old_wt = 1.0
                 self.weighted = w
@@ -180,6 +184,49 @@ class PandasEwmMean:
         obj.alpha = _dec(s["alpha"]); obj.minp = int(s["minp"]); obj.weighted = _dec(s["weighted"])
         obj.old_wt = _dec(s["old_wt"]); obj.nobs = int(s["nobs"]); obj.started = bool(s["started"])
         return obj
+
+
+def _fma(a: float, b: float, c: float) -> float:
+    """Correctly rounded a*b + c (one rounding), like a hardware fused multiply-add."""
+    if not (math.isfinite(a) and math.isfinite(b) and math.isfinite(c)):
+        return a * b + c
+    return float(Fraction(a) * Fraction(b) + Fraction(c))
+
+
+_EWM_FMA: bool | None = None
+
+
+def _ewm_kernel_uses_fma() -> bool:
+    """Whether the installed pandas Cython ``ewm`` kernel contracts its update to an FMA.
+
+    pandas wheels built for aarch64 (e.g. Oracle Ampere hosts) compile
+    ``old_wt * weighted + new_wt * cur`` as ``fma(old_wt, weighted, new_wt * cur)``;
+    x86-64 wheels round the product and the sum separately.  The two differ in
+    the last bit, so the replica probes the installed kernel once and follows it.
+    If neither formulation matches, the plain one is kept and the callers'
+    bit-for-bit self-checks still fail closed.
+    """
+    global _EWM_FMA
+    if _EWM_FMA is None:
+        seed, values = 12345, []
+        for _ in range(512):
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            values.append(1.0 + 9.0 * seed / 2147483648.0)
+        alpha = 1.0 / (1.0 + (1.0 - 1.0 / 14.0) / (1.0 / 14.0))
+        ref = pd.Series(values, dtype=float).ewm(alpha=1.0 / 14.0, adjust=False).mean().to_numpy(dtype=float)
+
+        def replay(fused: bool) -> bool:
+            w, out = values[0], [values[0]]
+            for cur in values[1:]:
+                old_wt = 1.0 * (1.0 - alpha)
+                if w != cur:
+                    w = _fma(old_wt, w, alpha * cur) if fused else old_wt * w + alpha * cur
+                    w /= (old_wt + alpha)
+                out.append(w)
+            return bool(np.array_equal(np.asarray(out, dtype=float), ref))
+
+        _EWM_FMA = (not replay(False)) and replay(True)
+    return _EWM_FMA
 
 
 def _enc(x: float):

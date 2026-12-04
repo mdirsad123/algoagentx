@@ -38,31 +38,21 @@ def _nas100_v424() -> PinnedNativeRuntime:
 
 _FACTORIES = (_nas100_v424,)
 
-# Report schemas of DB-bound extended parity approvals, by native runtime family.
-V96_REPORT_SCHEMA = "V96_EXTENDED_INCREMENTAL_PARITY_V1"
-NAS100_V424_REPORT_SCHEMA = "NAS100_V424_EXTENDED_INCREMENTAL_PARITY_V1"
-EXTENDED_REPORT_SCHEMAS = frozenset({V96_REPORT_SCHEMA, NAS100_V424_REPORT_SCHEMA})
-
-NAS100_V424_REQUIRED_GATES = (
-    "source_sha_present", "original_generate_unchanged", "pinned_native_runtime_selected",
-    "dynamic_native_loader_passed", "warmup_80000_passed", "parent_v422_parity_passed",
-    "chronological_extended_windows_passed", "signal_parity_zero_mismatches",
-    "trade_ledger_parity_passed", "as_of_prefix_no_lookahead_passed",
-    "snapshot_restore_passed", "duplicate_idempotency_passed", "gap_handling_passed",
-    "per_candle_performance_passed",
+# Report schemas / gates live in the universal approval-policy registry.
+from .execution_policy import (  # noqa: E402  (re-exported for existing callers)
+    NAS100_V424_REPORT_SCHEMA, NAS100_V424_REQUIRED_GATES, NATIVE_APPROVAL_POLICIES,
+    V96_REPORT_SCHEMA, native_mode_rejection,
 )
+
+EXTENDED_REPORT_SCHEMAS = frozenset(NATIVE_APPROVAL_POLICIES)
 
 
 def native_mode_permitted(strategy_class: type, params: dict, mode: str) -> bool:
-    """Mode scope of a pinned-runtime approval (V4.24 reports approve DEMO/PAPER only).
+    """Mode scope of an approval (NAS100 V4.24 reports approve DEMO/PAPER only).
 
-    Strategies without a pinned-runtime report schema keep their existing behavior.
+    Families whose policy is not mode-scoped keep their existing behavior.
     """
-    if getattr(strategy_class, "NATIVE_REPORT_SCHEMA", None) != NAS100_V424_REPORT_SCHEMA:
-        return True
-    report = params.get("live_incremental_extended_parity_report") if isinstance(params, dict) else None
-    modes = report.get("approved_modes") if isinstance(report, dict) else None
-    return isinstance(modes, list) and str(mode).upper() in {str(m).upper() for m in modes}
+    return native_mode_rejection(strategy_class, params, mode) is None
 
 
 def source_sha256(source: str) -> str:

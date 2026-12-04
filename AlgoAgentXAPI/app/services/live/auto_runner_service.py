@@ -17,6 +17,7 @@ from ...core.config import settings
 from ...db.models import BrokerAccount, BrokerProvider, LiveMarketCandle, LiveTradeLog, StrategyDeployment
 from ...db.session import async_session
 from .broker_candle_service import get_latest_closed_candles, refresh_deployment_candles
+from .execution_policy import strategy_error_retry_seconds
 from .runner_scheduler import calculate_next_runner_after_candle, calculate_next_runner_at, ensure_utc, latest_expected_closed_candle_open, parse_timeframe_to_seconds, utc_now
 from .strategy_runner import run_strategy_for_deployment
 from ..brokers.factory import get_broker_code
@@ -866,7 +867,14 @@ async def run_deployment_if_due(db: AsyncSession, deployment_id: UUID, *, force:
             # Scheduler/network/candle errors must not silently pause a running
             # deployment. Safety pauses remain the responsibility of explicit
             # user controls, kill switch, and funded-risk guard.
-            error_retry_seconds = _retry_delay(deployment)
+            # Fast retry for transient errors; a repeating (deterministic)
+            # failure backs off up to one candle interval instead of looping
+            # every second and starving other deployments on the same shard.
+            error_retry_seconds = strategy_error_retry_seconds(
+                deployment.runner_error_count,
+                parse_timeframe_to_seconds(str(deployment.timeframe or "M5")),
+                base_seconds=_retry_delay(deployment),
+            )
             deployment.next_run_at = now + timedelta(seconds=error_retry_seconds)
             message = f"{message} Auto runner remains RUNNING and will retry in {error_retry_seconds}s."
             await _write_log(db, deployment, event_type, message, level, {"error_count": deployment.runner_error_count, "next_run_at": deployment.next_run_at.isoformat()})
