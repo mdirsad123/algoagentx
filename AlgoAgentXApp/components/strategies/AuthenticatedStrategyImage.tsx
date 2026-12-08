@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Download, ExternalLink, ImageIcon, Loader2 } from "lucide-react";
 import { getApiAssetUrl } from "@/lib/api-assets";
-import { getStoredAccessToken } from "@/lib/axios";
+import { authFetch } from "@/lib/auth/session";
 
 type AuthenticatedStrategyImageProps = {
   src: string;
@@ -38,11 +38,7 @@ function errorMessageFor(status?: number): string {
 }
 
 export async function fetchProtectedStrategyImageBlob(url: string, download = false): Promise<Blob> {
-  const token = getStoredAccessToken();
-  const response = await fetch(download ? withDownloadFlag(url) : url, {
-    method: "GET",
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-  });
+  const response = await authFetch(download ? withDownloadFlag(url) : url, { method: "GET" });
 
   if (!response.ok) {
     const error = new Error(errorMessageFor(response.status));
@@ -153,7 +149,7 @@ export function AuthenticatedStrategyImage({
       >
         {loading ? (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-card/50 text-xs text-muted-foreground">
-            <Loader2 className="h-5 w-5 animate-spin text-primary" />
+            <Loader2 className="h-5 w-5 animate-spin text-violet-300" />
             <span>Loading screenshot...</span>
           </div>
         ) : null}
@@ -163,7 +159,7 @@ export function AuthenticatedStrategyImage({
         ) : null}
         {!loading && !blobUrl ? (
           <div className="flex h-full w-full flex-col items-center justify-center px-4 text-center text-xs text-muted-foreground">
-            <ImageIcon className="mb-2 h-6 w-6 text-primary/70" />
+            <ImageIcon className="mb-2 h-6 w-6 text-violet-300/70" />
             <span>{error || "Preview unavailable — download file"}</span>
           </div>
         ) : null}
@@ -182,7 +178,7 @@ export function AuthenticatedStrategyImage({
         <div className="space-y-3 p-3">
           <div className="flex items-start justify-between gap-3">
             <p className="min-w-0 truncate text-xs font-medium text-foreground" title={fileName || alt}>{fileName || alt}</p>
-            {imageNumber ? <span className="shrink-0 rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-semibold text-primary">Image {imageNumber}</span> : null}
+            {imageNumber ? <span className="shrink-0 rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-semibold text-violet-300">Image {imageNumber}</span> : null}
           </div>
           <div className="flex flex-wrap gap-2">
             {showOpen ? (

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import razorpay
 from fastapi import APIRouter, Depends, HTTPException, Header, Request
-from sqlalchemy import or_, select, text
+from sqlalchemy import and_, or_, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -301,6 +301,9 @@ async def _ensure_billing_documents(
         )
 
 
+TOPUP_WEBHOOK_KEY_PREFIX = "topup:"
+
+
 def _verify_webhook_signature(raw_body: bytes, signature: str | None) -> bool:
     secret = settings.razorpay_webhook_secret
     if not secret or not signature:
@@ -329,7 +332,14 @@ async def _find_processed_webhook_event(
     if event_key:
         duplicate_clauses.append(BillingWebhookEvent.event_key == event_key)
     if payload_hash:
-        duplicate_clauses.append(BillingWebhookEvent.payload_hash == payload_hash)
+        # Same payload may also be delivered to the subscription webhook; only
+        # rows written by this endpoint count as duplicates.
+        duplicate_clauses.append(
+            and_(
+                BillingWebhookEvent.payload_hash == payload_hash,
+                BillingWebhookEvent.event_key.like(f"{TOPUP_WEBHOOK_KEY_PREFIX}%"),
+            )
+        )
     if not duplicate_clauses:
         return None
 
@@ -919,7 +929,15 @@ async def razorpay_topup_webhook(
 
     event_type = str(payload.get('event') or '')
     payment_entity = payload.get('payload', {}).get('payment', {}).get('entity', {})
-    webhook_event_key = str(payment_entity.get('id') or payload.get('id') or '') or None
+    # Dedupe key is scoped to this endpoint and event type. A bare payment id is
+    # shared by payment.authorized / payment.captured / payment.failed and by the
+    # subscription webhook (same billing_webhook_events table), so an IGNORED
+    # payment.authorized (or a subscription-endpoint record) for the same payment
+    # used to short-circuit the later payment.captured and the paid top-up was
+    # never credited. Correctness never depended on this table alone: the payment
+    # row lock, PAID status and the ledger grant check still guard double credits.
+    raw_event_id = str(payment_entity.get('id') or payload.get('id') or '')
+    webhook_event_key = f"{TOPUP_WEBHOOK_KEY_PREFIX}{event_type}:{raw_event_id}" if raw_event_id else None
 
     existing_webhook = await _find_processed_webhook_event(
         db,

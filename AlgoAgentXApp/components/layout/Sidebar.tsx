@@ -5,6 +5,9 @@ import { usePathname } from "next/navigation";
 import { Dispatch, SetStateAction, useEffect, useMemo, useState } from "react";
 import {
   BarChart3,
+  BookOpen,
+  Gauge,
+  LineChart,
   BellRing,
   ChevronLeft,
   ChevronRight,
@@ -21,6 +24,7 @@ import {
   Settings,
   Shield,
   ShieldCheck,
+  Sparkles,
   TrendingUp,
   Activity,
   User,
@@ -28,47 +32,104 @@ import {
   Wallet,
   BadgeDollarSign,
   TicketPercent,
-  ReceiptText,
+  Lock,
+  Cpu,
+  ServerCog,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { useFeatureAccess } from "@/components/feature-access/FeatureAccessProvider";
+import type { FeatureKey } from "@/lib/api/users";
+import { AlgoAgentXIcon } from '@/components/branding/AlgoAgentXLogo'
 
-const userMenuItems = [
-  { icon: Home, label: "Dashboard", href: "/dashboard" },
-  { icon: Layers, label: "Brokers", href: "/brokers" },
-  { icon: Activity, label: "Live Trading", href: "/live-trading" },
-  { icon: BellRing, label: "Alerts", href: "/alerts" },
-  { icon: BarChart3, label: "Strategies", href: "/strategies" },
-  { icon: PlayCircle, label: "Backtest", href: "/backtest" },
-  { icon: History, label: "Backtest History", href: "/backtest-history" },
-  { icon: FileText, label: "Reports", href: "/reports" },
-  { icon: CreditCard, label: "Pricing", href: "/pricing" },
-  { icon: Wallet, label: "Credits", href: "/credits" },
-  { icon: Headset, label: "Support Tickets", href: "/support-tickets" },
-  // { icon: User, label: "My Profile", href: "/profile" },
-  // { icon: Settings, label: "Settings", href: "/settings" },
+// User workspace navigation, grouped like the Admin console. Profile/Settings live in the pinned footer.
+// "Subscription" is the plans page (/pricing); there is no separate user payments page.
+const userMenuSections: { title: string; items: { icon: any; label: string; href: string; feature?: FeatureKey }[] }[] = [
+  {
+    title: "Overview",
+    items: [{ icon: Home, label: "Dashboard", href: "/dashboard" }],
+  },
+  {
+    title: "Trading",
+    items: [
+      { icon: Layers, label: "Brokers", href: "/brokers", feature: "brokers" },
+      { icon: Activity, label: "Live Trading", href: "/live-trading", feature: "live_trading" },
+      { icon: BellRing, label: "Alerts", href: "/alerts", feature: "alerts" },
+    ],
+  },
+  {
+    title: "Strategy & Research",
+    items: [
+      { icon: BarChart3, label: "Strategies", href: "/strategies" },
+      { icon: PlayCircle, label: "Backtest", href: "/backtest" },
+      { icon: History, label: "Backtest History", href: "/backtest-history" },
+      { icon: FileText, label: "Reports", href: "/reports" },
+    ],
+  },
+  {
+    title: "Account & Billing",
+    items: [
+      { icon: Wallet, label: "Credits", href: "/credits" },
+      { icon: CreditCard, label: "Subscription", href: "/pricing" },
+    ],
+  },
+  {
+    title: "Support",
+    items: [{ icon: Headset, label: "Support Tickets", href: "/support-tickets" }],
+  },
 ];
 
-const adminMenuItems = [
-  { icon: Home, label: "Dashboard", href: "/admin/dashboard" },
-  { icon: Users, label: "Users", href: "/admin/users" },
-  { icon: CreditCard, label: "Subscriptions", href: "/admin/subscriptions" },
-  { icon: BadgeDollarSign, label: "Pricing", href: "/admin/pricing" },
-  { icon: TicketPercent, label: "Coupons", href: "/admin/coupons" },
-  { icon: ReceiptText, label: "Credit Rules", href: "/admin/credit-rules" },
-  { icon: Wallet, label: "Payments", href: "/admin/payments" },
-  { icon: FileText, label: "Orders", href: "/admin/orders" },
-  { icon: BarChart3, label: "Credits", href: "/admin/credits" },
-  { icon: Layers, label: "Strategies", href: "/admin/strategy-requests" },
-  { icon: Database, label: "Market Data", href: "/admin/market-data" },
-  { icon: MapPinned, label: "Market Master", href: "/admin/market-master" },
-  { icon: TrendingUp, label: "Backtests", href: "/admin/backtests" },
-  { icon: PlayCircle, label: "Backtest Studio", href: "/backtest" },
-  { icon: History, label: "Backtest History", href: "/backtest-history" },
-  { icon: Activity, label: "Live Trading", href: "/admin/live-trading" },
-  { icon: Layers, label: "Brokers", href: "/admin/brokers" },
-  { icon: Shield, label: "Live Settings", href: "/admin/live-settings" },
-  { icon: Shield, label: "Support Tickets", href: "/admin/support-tickets" },
+type NavItem = { icon: any; label: string; href: string; feature?: FeatureKey };
+type NavSection = { title: string; items: NavItem[] };
+
+// Admin navigation grouped by business workflow. Profile/Settings live in the pinned footer.
+const adminMenuSections: NavSection[] = [
+  {
+    title: "Overview",
+    items: [{ icon: Home, label: "Dashboard", href: "/admin/dashboard" }],
+  },
+  {
+    title: "Users & Business",
+    items: [
+      { icon: Users, label: "Users", href: "/admin/users" },
+      { icon: CreditCard, label: "Subscriptions", href: "/admin/subscriptions" },
+      { icon: BadgeDollarSign, label: "Pricing", href: "/admin/pricing" },
+      { icon: TicketPercent, label: "Coupons", href: "/admin/coupons" },
+      { icon: FileText, label: "Orders", href: "/admin/orders" },
+      { icon: Wallet, label: "Payments", href: "/admin/payments" },
+      { icon: BarChart3, label: "Credits", href: "/admin/credits" },
+    ],
+  },
+  {
+    title: "Trading & Market",
+    items: [
+      { icon: Database, label: "Market Data", href: "/admin/market-data" },
+      { icon: MapPinned, label: "Market Master", href: "/admin/market-master" },
+      { icon: Layers, label: "Strategies", href: "/admin/strategy-requests" },
+      { icon: ShieldCheck, label: "Community Strategies", href: "/admin/community-strategies" },
+      { icon: TrendingUp, label: "Backtests", href: "/admin/backtests" },
+      { icon: Layers, label: "Brokers", href: "/admin/brokers" },
+      { icon: Activity, label: "Live Trading", href: "/admin/live-trading" },
+    ],
+  },
+  {
+    title: "AI & Knowledge",
+    items: [
+      { icon: Sparkles, label: "AI Settings", href: "/admin/ai-settings" },
+      { icon: Cpu, label: "AI Control Center", href: "/admin/ai-control-center" },
+      { icon: BookOpen, label: "Knowledge Base", href: "/admin/knowledge-base" },
+      { icon: Gauge, label: "AI Quality", href: "/admin/ai-quality" },
+    ],
+  },
+  {
+    title: "Support & Operations",
+    items: [
+      { icon: Shield, label: "Support Tickets", href: "/admin/support-tickets" },
+      { icon: LineChart, label: "Support Analytics", href: "/admin/support-analytics" },
+      { icon: ServerCog, label: "Platform Operations", href: "/admin/platform-operations" },
+    ],
+  },
 ];
+
 
 function getCookie(name: string): string | null {
   if (typeof document === "undefined") return null;
@@ -83,6 +144,7 @@ function SidebarItem({
   isActive,
   isCollapsed,
   onNavigate,
+  locked = false,
 }: {
   icon: any;
   label: string;
@@ -90,30 +152,43 @@ function SidebarItem({
   isActive: boolean;
   isCollapsed: boolean;
   onNavigate?: () => void;
+  /** Shown with a lock: the feature exists but the current plan needs an upgrade. */
+  locked?: boolean;
 }) {
   return (
     <Link
       href={href}
       onClick={onNavigate}
+      title={isCollapsed ? label : undefined}
+      aria-current={isActive ? "page" : undefined}
       className={[
-        "group flex items-center gap-2 rounded-2xl px-2 py-2 text-sm font-medium transition-all duration-200 sm:gap-3 sm:px-3 sm:py-2.5",
+        "group relative flex min-h-[44px] items-center gap-3 rounded-xl px-2 py-1.5 text-sm font-medium transition-colors duration-200 sm:px-2.5",
         isCollapsed ? "justify-center" : "justify-start",
         isActive
-          ? "bg-white/16 text-white shadow-lg shadow-purple-900/30 ring-1 ring-white/10"
-          : "text-purple-100/90 hover:bg-white/8 hover:text-white",
+          ? "bg-gradient-to-r from-brand-purple/25 via-brand-violet/10 to-transparent text-white ring-1 ring-inset ring-brand-lavender/20"
+          : "text-ink-secondary hover:bg-white/[0.05] hover:text-white",
       ].join(" ")}
     >
       <span
         className={[
-          "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition-all duration-200",
+          "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors duration-200",
           isActive
-            ? "border-white/10 bg-gradient-to-br from-fuchsia-500 to-violet-500 text-white shadow-lg"
-            : "border-white/5 bg-white/5 text-purple-100 group-hover:border-white/10 group-hover:bg-white/10",
+            ? "bg-gradient-to-br from-brand-purple to-brand-violet text-white shadow-glow"
+            : "text-ink-muted group-hover:bg-white/[0.06] group-hover:text-brand-lavender",
         ].join(" ")}
       >
-        <Icon className="h-4 w-4 sm:h-5 sm:w-5" />
+        <Icon className="h-[18px] w-[18px]" />
       </span>
+      {isActive && !isCollapsed && (
+        <span aria-hidden className="absolute -left-2 top-1/2 h-5 w-1 -translate-y-1/2 rounded-r-full bg-brand-lavender sm:-left-3" />
+      )}
       {!isCollapsed && <span className="truncate">{label}</span>}
+      {!isCollapsed && locked && (
+        <span className="ml-auto flex items-center gap-1 rounded-md bg-amber-400/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-200">
+          <Lock className="h-3 w-3" aria-hidden />
+          Upgrade
+        </span>
+      )}
     </Link>
   );
 }
@@ -132,6 +207,7 @@ export default function Sidebar({
   onMobileClose?: () => void;
 } = {}) {
   const pathname = usePathname();
+  const featureAccess = useFeatureAccess();
   const [role, setRole] = useState<string>("");
   const [internalCollapsed, setInternalCollapsed] = useState(false);
   const [internalCompactViewport, setInternalCompactViewport] = useState(false);
@@ -198,8 +274,22 @@ export default function Sidebar({
   const displayCollapsed = isCompactViewport ? false : isCollapsed;
   const isAdminSection = pathname.startsWith("/admin");
   const isAdminUser = role === "admin" || role === "1";
-  const menuItems =
-    isAdminSection || isAdminUser ? adminMenuItems : userMenuItems;
+  // Gated items appear only once the backend confirms the grant (fail closed while loading).
+  // Items the plan does not include (but an admin has not restricted) stay visible with a lock,
+  // so users can see the feature exists; the page itself shows Upgrade Required.
+  const isLockedForPlan = (feature?: FeatureKey) =>
+    Boolean(feature && featureAccess?.isEnabled(feature) !== true && featureAccess?.stateOf(feature)?.state === "upgrade_required");
+  const isAdminNav = isAdminSection || isAdminUser;
+  const menuSections: NavSection[] = isAdminNav
+    ? adminMenuSections
+    : userMenuSections
+        .map((section) => ({
+          ...section,
+          items: section.items.filter(
+            (item) => !item.feature || featureAccess?.isEnabled(item.feature) === true || isLockedForPlan(item.feature),
+          ),
+        }))
+        .filter((section) => section.items.length > 0);
   const brandSubtitle =
     isAdminSection || isAdminUser ? "Admin Console" : "Trading Workspace";
 
@@ -221,7 +311,7 @@ export default function Sidebar({
   return (
     <aside
       className={[
-        "fixed inset-y-0 left-0 z-50 flex h-[100dvh] min-h-0 flex-col overflow-y-auto overflow-x-hidden overscroll-contain border-r border-white/10 bg-gradient-to-b from-[#4f1d95] via-[#341672] to-[#1f2647] text-white shadow-2xl shadow-purple-950/35 backdrop-blur-2xl transition-all duration-300 sidebar-scroll",
+        "fixed inset-y-0 left-0 z-50 flex h-[100dvh] min-h-0 flex-col overflow-hidden border-r border-white/[0.06] bg-navy-900 text-white shadow-2xl shadow-black/40 transition-all duration-300 sidebar-scroll",
         isCompactViewport
           ? `w-72 max-w-[84vw] ${localMobileOpen ? "translate-x-0" : "-translate-x-full pointer-events-none"}`
           : displayCollapsed
@@ -231,40 +321,32 @@ export default function Sidebar({
     >
       <div
         className={[
-          "sticky top-0 z-10 flex h-16 shrink-0 items-center border-b border-white/10 bg-[#4f1d95]/95 px-2 backdrop-blur-xl sm:h-[72px] sm:px-4",
+          "sticky top-0 z-10 flex h-16 shrink-0 items-center border-b border-white/[0.06] bg-navy-900/95 px-3 backdrop-blur-xl sm:h-[72px] sm:px-4",
           displayCollapsed ? "justify-center" : "justify-between",
         ].join(" ")}
       >
         {!displayCollapsed && (
           <div className="flex items-center gap-3 overflow-hidden">
-            <img
-              src="/images/algoagentx_icon.jpeg"
-              alt="AlgoAgentX"
-              className="h-9 w-9 rounded-xl object-cover ring-1 ring-white/10 sm:h-10 sm:w-10"
-            />
+            <AlgoAgentXIcon size={40} className="h-9 w-9 rounded-xl ring-1 ring-white/10 sm:h-10 sm:w-10" />
             <div className="min-w-0">
-              <div className="truncate text-xl font-bold text-white">
-                AlgoAgentX
+              <div className="truncate text-lg font-bold tracking-tight text-white">
+                AlgoAgent<span className="bg-gradient-to-r from-brand-lavender to-brand-highlight bg-clip-text text-transparent">X</span>
               </div>
-              <div className="truncate text-sm text-purple-100/80">
+              <div className="truncate text-xs font-medium text-ink-muted">
                 {brandSubtitle}
               </div>
             </div>
           </div>
         )}
         {displayCollapsed && (
-          <img
-            src="/images/algoagentx_icon.jpeg"
-            alt="AlgoAgentX"
-            className="h-9 w-9 rounded-xl object-cover ring-1 ring-white/10 sm:h-10 sm:w-10"
-          />
+          <AlgoAgentXIcon size={40} className="h-9 w-9 rounded-xl ring-1 ring-white/10 sm:h-10 sm:w-10" />
         )}
         {isCompactViewport ? (
           <button
             type="button"
             aria-label="Close sidebar"
             title="Close sidebar"
-            className="relative z-20 inline-flex h-10 w-10 shrink-0 touch-manipulation items-center justify-center rounded-xl border border-white/10 bg-white/10 text-white shadow-lg shadow-purple-950/30 transition hover:bg-white/15 active:scale-95"
+            className="relative z-20 inline-flex h-10 w-10 shrink-0 touch-manipulation items-center justify-center rounded-xl border border-white/10 bg-white/[0.05] text-white transition hover:bg-white/10 active:scale-95"
             onClick={(event) => {
               event.preventDefault();
               event.stopPropagation();
@@ -287,7 +369,8 @@ export default function Sidebar({
           <Button
             variant="ghost"
             size="sm"
-            className="rounded-xl border border-white/10 bg-white/5 text-white hover:bg-white/10 hover:text-white"
+            aria-label={displayCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            className="h-8 w-8 rounded-lg border border-white/10 bg-white/[0.04] p-0 text-ink-secondary hover:bg-white/10 hover:text-white"
             onClick={() => setIsCollapsed((v) => !v)}
           >
             {displayCollapsed ? (
@@ -299,21 +382,36 @@ export default function Sidebar({
         )}
       </div>
 
-      <nav className="min-h-0 flex-none space-y-1.5 px-2 py-3 pr-1 sm:space-y-1.5 sm:px-3 sm:py-4 sm:pr-2">
-        {menuItems.map((item) => (
-          <SidebarItem
-            key={item.href}
-            icon={item.icon}
-            label={item.label}
-            href={item.href}
-            isActive={getIsActive(item.href)}
-            isCollapsed={displayCollapsed}
-            onNavigate={isCompactViewport ? closeMobileSidebar : undefined}
-          />
+      <nav aria-label="Primary" className="sidebar-scroll min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-2 py-3 sm:px-3 sm:py-4">
+        {menuSections.map((section, index) => (
+          <div key={section.title || "main"} className={index > 0 ? "mt-3" : undefined}>
+            {section.title &&
+              (displayCollapsed ? (
+                index > 0 && <div aria-hidden className="mx-3 mb-3 border-t border-white/[0.06]" />
+              ) : (
+                <div className="px-2.5 pb-1.5 pt-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-ink-muted/70">
+                  {section.title}
+                </div>
+              ))}
+            <div className="space-y-1" role="group" aria-label={section.title || undefined}>
+              {section.items.map((item) => (
+                <SidebarItem
+                  key={item.href}
+                  icon={item.icon}
+                  label={item.label}
+                  href={item.href}
+                  isActive={getIsActive(item.href)}
+                  isCollapsed={displayCollapsed}
+                  onNavigate={isCompactViewport ? closeMobileSidebar : undefined}
+                  locked={!isAdminNav && isLockedForPlan(item.feature)}
+                />
+              ))}
+            </div>
+          </div>
         ))}
       </nav>
 
-      <div className="shrink-0 space-y-1.5 border-t border-white/10 px-2 py-3 sm:space-y-1.5 sm:px-3 sm:py-3">
+      <div className="shrink-0 space-y-1 border-t border-white/[0.06] bg-navy-900 px-2 py-3 sm:px-3">
         {footerLinks.map((item) => (
           <SidebarItem
             key={item.href}

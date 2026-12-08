@@ -21,8 +21,19 @@ from ...services.brokers.ctrader import CTraderAdapter
 from ...utils.api_response import success_response
 from ...utils.credential_crypto import encrypt_credential
 from .live_common import dump_list, dump_one, get_broker_account_or_404, is_admin, user_id_from
+from ...services.subscriptions.entitlements import enforce_resource_limit, resource_usage
+
+
+async def _enforce_broker_limit(db: AsyncSession, current_user: dict) -> None:
+    """Plan limit on broker connections (admin-portal accounts are exempt)."""
+    if is_admin(current_user):
+        return
+    await enforce_resource_limit(db, user_id_from(current_user), "max_broker_connections")
 
 router = APIRouter()
+# Browser redirects from brokers: no bearer token (state-verified), so they are mounted
+# without the per-user feature gate. Starting an OAuth flow is gated on `router`.
+oauth_callback_router = APIRouter()
 
 
 BROKER_STATUS_CONNECTED = "CONNECTED"
@@ -245,6 +256,11 @@ async def _provider_for_payload(db: AsyncSession, values: dict) -> BrokerProvide
     if provider and not provider.is_enabled:
         raise HTTPException(status_code=400, detail="Broker provider is disabled")
     return provider
+
+
+@router.get("/plan-usage")
+async def get_broker_plan_usage(db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
+    return success_response(await resource_usage(db, user_id_from(current_user), "max_broker_connections"))
 
 
 @router.get("/providers/available")
@@ -494,6 +510,7 @@ async def connect_ctrader_oauth(
         if str(account.broker_code or account.broker_name or "").upper() not in {"CTRADER", "CTRADER_API"}:
             raise HTTPException(status_code=400, detail="Broker account is not a cTrader account")
     if not account:
+        await _enforce_broker_limit(db, current_user)
         account = BrokerAccount(user_id=user_id_from(current_user), broker_provider_id=provider.id, broker_name="CTRADER", broker_code="CTRADER", auth_type="OAUTH2", account_label=account_label, mode="DEMO")
 
     account.broker_provider_id = provider.id
@@ -542,6 +559,7 @@ async def connect_ctrader_oauth(
 @router.post("/upstox", status_code=status.HTTP_201_CREATED)
 async def create_upstox_byo_account(payload: UpstoxBrokerAccountCreate, db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
     provider = await _upstox_provider_or_400(db)
+    await _enforce_broker_limit(db, current_user)
     row = BrokerAccount(
         user_id=user_id_from(current_user),
         broker_provider_id=provider.id,
@@ -594,7 +612,7 @@ async def get_upstox_account_connect_url(broker_account_id: UUID, redirect_after
     return success_response({"auth_url": auth_url, "state": state_value, "broker_account_id": str(account.id)})
 
 
-@router.get("/upstox/callback")
+@oauth_callback_router.get("/upstox/callback")
 async def upstox_oauth_callback(code: str | None = None, state: str | None = None, error: str | None = None, db: AsyncSession = Depends(get_db)):
     redirect_base = "/brokers"
     if error:
@@ -652,7 +670,7 @@ async def upstox_oauth_callback(code: str | None = None, state: str | None = Non
         return RedirectResponse(_frontend_url(f"{redirect_base}?broker=upstox&connected=false&{safe_error}"), status_code=302)
 
 
-@router.get("/ctrader/callback")
+@oauth_callback_router.get("/ctrader/callback")
 async def ctrader_oauth_callback(
     request: Request,
     code: str | None = None,
@@ -843,6 +861,7 @@ async def create_broker_account(payload: BrokerAccountCreate, db: AsyncSession =
     for secret_key in ("encrypted_password", "encrypted_token", "encrypted_refresh_token", "encrypted_client_secret", "encrypted_api_key", "encrypted_api_secret", "encrypted_api_passphrase"):
         if values.get(secret_key):
             values[secret_key] = encrypt_credential(values.get(secret_key))
+    await _enforce_broker_limit(db, current_user)
     row = BrokerAccount(user_id=user_id_from(current_user), **values)
     db.add(row)
     await db.commit()

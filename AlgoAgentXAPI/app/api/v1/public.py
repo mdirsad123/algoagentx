@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,73 +10,93 @@ from ...core.dependencies import get_db
 from ...utils.api_response import success_response
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+
+# Backtest rows in performance_metrics are written with status "completed" once a run
+# finishes; failed/cancelled runs never count as public achievements.
+COMPLETED_BACKTEST_STATUSES = "('COMPLETED', 'SUCCESS', 'DONE')"
+
+# Mirrors strategies.READY_BACKTEST_LIFECYCLES for PUBLIC strategies: the library a
+# signed-in user can actually backtest.
+LIBRARY_STRATEGY_LIFECYCLES = "('PUBLISHED', 'DEPLOYED', 'BACKTEST_READY', 'LIVE_APPROVED', 'PRIVATE_DEPLOYED', 'PRIVATE')"
 
 
-async def _table_exists(db: AsyncSession, table_name: str) -> bool:
+async def _scalar_or_none(db: AsyncSession, sql: str) -> int | None:
+    """Run an aggregate count. Returns None (unavailable) instead of a fake zero on failure."""
     try:
-        result = await db.execute(text("SELECT to_regclass(:table_name)"), {"table_name": f"public.{table_name}"})
-        return result.scalar() is not None
-    except Exception:
-        return False
-
-
-async def _column_exists(db: AsyncSession, table_name: str, column_name: str) -> bool:
-    try:
-        result = await db.execute(
-            text(
-                """
-                SELECT 1
-                FROM information_schema.columns
-                WHERE table_schema = 'public'
-                  AND table_name = :table_name
-                  AND column_name = :column_name
-                LIMIT 1
-                """
-            ),
-            {"table_name": table_name, "column_name": column_name},
-        )
-        return result.scalar() is not None
-    except Exception:
-        return False
-
-
-async def _safe_count(db: AsyncSession, table_name: str, where_sql: str | None = None) -> int:
-    """Return an aggregate count without exposing sensitive rows.
-
-    Missing optional module tables/columns should never break the public landing page.
-    """
-    try:
-        if not await _table_exists(db, table_name):
-            return 0
-        query = f"SELECT COUNT(*) FROM {table_name}"
-        if where_sql:
-            query += f" WHERE {where_sql}"
-        result = await db.execute(text(query))
+        result = await db.execute(text(sql))
         return int(result.scalar() or 0)
-    except Exception:
-        return 0
+    except Exception as exc:  # pragma: no cover - defensive: optional tables/columns
+        logger.warning("landing stats query failed: %s", exc)
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        return None
+
+
+async def _rows_or_empty(db: AsyncSession, sql: str) -> list[dict]:
+    try:
+        result = await db.execute(text(sql))
+        return [dict(row) for row in result.mappings().all()]
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("landing markets query failed: %s", exc)
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        return []
 
 
 @router.get("/landing-stats")
 async def get_landing_stats(db: AsyncSession = Depends(get_db)):
     """Public aggregate landing page metrics only.
 
-    This endpoint intentionally returns counts only. It does not expose users,
-    broker credentials, strategy code, deployment details, or trade data.
+    Returns counts and the backtest-eligible market catalogue only. It does not expose
+    users, broker credentials, strategy code, deployment details, or trade data.
+    A value of null means the metric is unavailable and must not be shown as zero.
     """
-    connected_brokers_filter = None
-    if await _column_exists(db, "broker_accounts", "status"):
-        connected_brokers_filter = "UPPER(COALESCE(status, '')) IN ('CONNECTED', 'ACTIVE', 'AUTHORIZED')"
+    total_users = await _scalar_or_none(db, "SELECT COUNT(*) FROM users")
+    completed_backtests = await _scalar_or_none(
+        db,
+        f"SELECT COUNT(*) FROM performance_metrics WHERE UPPER(COALESCE(status, '')) IN {COMPLETED_BACKTEST_STATUSES}",
+    )
+    library_strategies = await _scalar_or_none(
+        db,
+        "SELECT COUNT(*) FROM strategies "
+        "WHERE UPPER(COALESCE(visibility, '')) = 'PUBLIC' "
+        f"AND UPPER(COALESCE(lifecycle_status, '')) IN {LIBRARY_STRATEGY_LIFECYCLES}",
+    )
 
-    live_deployments_filter = None
-    if await _column_exists(db, "strategy_deployments", "status"):
-        live_deployments_filter = "UPPER(COALESCE(status, '')) IN ('RUNNING', 'ACTIVE', 'STARTED', 'LIVE', 'PAUSED')"
+    instruments = await _rows_or_empty(
+        db,
+        "SELECT symbol, name, asset_class FROM instruments "
+        "WHERE is_active IS TRUE AND is_tradeable_backtest IS TRUE "
+        "ORDER BY asset_class NULLS LAST, symbol ASC LIMIT 60",
+    )
+    timeframes = await _rows_or_empty(
+        db,
+        "SELECT code, label FROM timeframes WHERE is_active IS TRUE "
+        "ORDER BY display_order ASC, id ASC",
+    )
 
     data = {
-        "total_users": await _safe_count(db, "users"),
-        "total_backtests": (await _safe_count(db, "backtests")) or (await _safe_count(db, "performance_metrics")),
-        "total_strategies": await _safe_count(db, "strategies"),
-        "connected_brokers": await _safe_count(db, "broker_accounts", connected_brokers_filter),
-        "live_deployments": await _safe_count(db, "strategy_deployments", live_deployments_filter),
+        "total_users": total_users,
+        "completed_backtests": completed_backtests,
+        "library_strategies": library_strategies,
+        "instruments": [
+            {
+                "symbol": str(row.get("symbol") or ""),
+                "name": row.get("name"),
+                "asset_class": row.get("asset_class"),
+            }
+            for row in instruments
+            if row.get("symbol")
+        ],
+        "timeframes": [
+            {"code": str(row.get("code") or ""), "label": row.get("label")}
+            for row in timeframes
+            if row.get("code")
+        ],
     }
     return success_response(data)

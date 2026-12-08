@@ -195,7 +195,7 @@ function RuntimeSettingsSummary({ runtime }: { runtime?: Record<string, any> | n
     return (
       <GlassCard className="border border-border/60 bg-card/30 p-6 shadow-xl backdrop-blur-xl">
         <div className="flex items-center gap-2">
-          <Settings2 className="h-5 w-5 text-primary" />
+          <Settings2 className="h-5 w-5 text-violet-300" />
           <h2 className="text-lg font-semibold text-foreground">Runtime Settings</h2>
         </div>
         <p className="mt-3 text-sm text-muted-foreground">Runtime settings are not configured for this strategy yet.</p>
@@ -208,12 +208,12 @@ function RuntimeSettingsSummary({ runtime }: { runtime?: Record<string, any> | n
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <div className="flex items-center gap-2">
-            <Settings2 className="h-5 w-5 text-primary" />
+            <Settings2 className="h-5 w-5 text-violet-300" />
             <h2 className="text-lg font-semibold text-foreground">Runtime Settings</h2>
           </div>
           <p className="mt-1 text-sm text-muted-foreground">Human-friendly summary of the default backtest and execution configuration.</p>
         </div>
-        <Badge className="w-fit border-primary/30 bg-primary/10 text-primary">Default Preset</Badge>
+        <Badge className="w-fit border-primary/30 bg-primary/10 text-violet-300">Default Preset</Badge>
       </div>
 
       <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
@@ -223,7 +223,7 @@ function RuntimeSettingsSummary({ runtime }: { runtime?: Record<string, any> | n
           return (
             <div key={group.title} className="rounded-2xl border border-border/50 bg-card/25 p-4 shadow-lg backdrop-blur-xl">
               <div className="mb-4 flex items-start gap-3">
-                <div className="rounded-xl border border-primary/25 bg-primary/10 p-2 text-primary">
+                <div className="rounded-xl border border-primary/25 bg-primary/10 p-2 text-violet-300">
                   <Icon className="h-4 w-4" />
                 </div>
                 <div>
@@ -319,7 +319,7 @@ export default function StrategyDetailPage() {
 
       <GlassCard className="border border-border/60 bg-card/30 p-6 shadow-xl backdrop-blur-xl">
         <div className="flex flex-wrap gap-2">
-          <Badge className={visibility === "PUBLIC" ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200" : "border-primary/30 bg-primary/10 text-primary"}>
+          <Badge className={visibility === "PUBLIC" ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200" : "border-primary/30 bg-primary/10 text-violet-300"}>
             {visibility === "PUBLIC" ? (item.sourceRequestId || item.source_request_id ? "Published From My Request" : "Public Template") : "My Private Strategy"}
           </Badge>
           {[item.strategyType || item.strategy_type, item.market, item.timeframe].filter(Boolean).map((v) => (
@@ -338,7 +338,7 @@ export default function StrategyDetailPage() {
         <div className="mt-5 flex flex-wrap gap-2">
           <Badge className="border-sky-500/30 bg-sky-500/10 text-sky-200">Backtest Ready</Badge>
           {item.isDeployablePaper ? <Badge className="border-emerald-500/30 bg-emerald-500/10 text-emerald-200">Paper Ready</Badge> : null}
-          {item.isDeployableDemo ? <Badge className="border-lime-500/30 bg-lime-500/10 text-lime-200">Demo Ready</Badge> : null}
+          {item.isDeployableDemo ? <Badge className="border-emerald-500/30 bg-emerald-500/10 text-emerald-200">Demo Ready</Badge> : null}
           <Badge className={item.isLiveApproved ? "border-amber-500/30 bg-amber-500/10 text-amber-200" : "border-border/60 bg-card/40 text-muted-foreground"}>
             {item.isLiveApproved ? "Live Approved" : "Live Locked"}
           </Badge>
@@ -362,7 +362,7 @@ export default function StrategyDetailPage() {
         return docs.length ? (
           <GlassCard className="border border-border/60 bg-card/30 p-6 shadow-xl backdrop-blur-xl">
             <div className="mb-4 flex items-center gap-2">
-              <ImageIcon className="h-5 w-5 text-primary" />
+              <ImageIcon className="h-5 w-5 text-violet-300" />
               <h2 className="text-lg font-semibold text-foreground">Strategy Documentation Images</h2>
               <Badge className="border-border/60 bg-card/40 text-muted-foreground">{docs.length}</Badge>
             </div>

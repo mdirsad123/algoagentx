@@ -5,7 +5,7 @@ import logging
 import time as time_module
 from io import BytesIO
 from collections import defaultdict
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from math import ceil
 from uuid import UUID, uuid4
@@ -21,7 +21,17 @@ from sqlalchemy import String, and_, cast, desc, func, or_, select, text, update
 from sqlalchemy.orm import load_only
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ...core.dependencies import get_current_user, get_db, get_user_entitlements
+from ...core.dependencies import (
+    backtest_limits_from_features,
+    count_active_backtests,
+    count_backtests_today,
+    enforce_backtest_plan_limits,
+    get_current_user,
+    get_db,
+    get_user_entitlements,
+    require_feature,
+)
+from .strategies import VERSION_CHANGED_DETAIL, assert_strategy_backtest_access, backtest_option_meta, user_strategy_backtestable
 from ...core.logging_config import get_activity_logger
 from ...db.compat import as_uuid_or_str
 from ...db.models import (
@@ -39,7 +49,9 @@ from ...db.models import (
     Trade,
 )
 from ...schemas.backtests import BacktestCostPreviewRequest, BacktestRunRequest
+from ...services.trading.cost_settings import TRADE_COST_FIELDS, trade_cost_fields
 from ...services.backtest_service import BacktestError, BacktestService
+from ...services.instrument_eligibility import backtest_block_reason
 from ...services.credits.management import CreditManagementService
 from ...services.metrics import MetricsCalculator
 from ...services.notification_service import NotificationService
@@ -252,6 +264,9 @@ def _is_backtest_dropdown_eligible(strategy: Strategy, user_id: Any, request_sta
     if not _strategy_has_backtest_code(strategy):
         return False
     if lifecycle in BLOCKED_BACKTEST_LIFECYCLES or request_status in BLOCKED_REQUEST_STATUSES:
+        return False
+    # User-authored strategies: only while the exact current content is verified.
+    if not user_strategy_backtestable(strategy):
         return False
     if visibility == "PUBLIC":
         return lifecycle in READY_BACKTEST_LIFECYCLES or not lifecycle
@@ -780,6 +795,7 @@ def _trade_json_from_service(service_response) -> list[dict]:
             "runtime_config_snapshot": getattr(trade, "runtime_config_snapshot", None),
             "instrument_spec_snapshot": getattr(trade, "instrument_spec_snapshot", None),
             "lifecycle_events": getattr(trade, "lifecycle_events", None) or [],
+            **trade_cost_fields(trade),
             **{key: (_to_float(value, None) if key != "signal_reason" else value) for key, value in risk_values.items()},
         }
         rows.append(row)
@@ -1346,6 +1362,7 @@ async def _serialize_summary(
         "risk_percent": _to_float(overlay.get("risk_percent"), None),
         "avg_lot_size": _to_float(overlay.get("avg_lot_size"), None),
         "avg_quantity": _to_float(overlay.get("avg_quantity"), None),
+        **{key: overlay[key] for key in COST_SUMMARY_KEYS if key in overlay},
         # asyncpg expects JSON/JSONB values passed through raw text() SQL to be
         # JSON-encoded strings. Passing a Python dict here raises:
         #   dict object has no attribute encode
@@ -1358,6 +1375,7 @@ async def _serialize_summary(
         "runtime_config_snapshot": overlay.get("runtime_config_snapshot"),
         "instrument_spec_snapshot": overlay.get("instrument_spec_snapshot"),
         "runtime_summary": _runtime_summary_text(overlay.get("runtime_config_snapshot"), filter_meta.get("filter_summary")),
+        "strategy_version": overlay.get("strategy_version"),
     }
 
 
@@ -1581,6 +1599,7 @@ async def _save_backtest_payload(
                         "lifecycle_events": json.dumps(getattr(trade, "lifecycle_events", None) or []),
                     }
                     base_values.update({key: (_decimal(value) if isinstance(value, (int, float)) else value) for key, value in _trade_transparency_values(trade).items()})
+                    base_values.update({key: (None if value is None else _decimal(value)) for key, value in trade_cost_fields(trade).items()})
                     insert_trade_values = _build_trade_insert_values(
                         trade_columns_meta,
                         base_values={key: value for key, value in base_values.items() if key in trade_columns},
@@ -1840,6 +1859,13 @@ def _build_detail_export_frames(detail: dict):
         ["Total Trades", summary.get("total_trades")],
         ["Created At", summary.get("created_at")],
     ]
+    strategy_version = summary.get("strategy_version") if isinstance(summary.get("strategy_version"), dict) else None
+    if strategy_version:
+        # Reproducibility record of user-authored strategy runs (no source code).
+        summary_rows[2:2] = [
+            ["Strategy Version (content SHA-256)", strategy_version.get("content_sha256")],
+            ["Strategy Verification ID", strategy_version.get("verification_id")],
+        ]
     summary_df = pd.DataFrame(summary_rows, columns=["Metric", "Value"])
 
     performance_rows = [
@@ -2147,7 +2173,7 @@ def _build_trade_analysis_frames(detail: dict):
 
 
 
-@router.get("/{backtest_id}/export/excel")
+@router.get("/{backtest_id}/export/excel", dependencies=[Depends(require_feature("advanced_exports"))])
 async def export_backtest_excel(backtest_id: str, db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
     request_id = str(uuid4())
     try:
@@ -2182,7 +2208,7 @@ async def export_backtest_excel(backtest_id: str, db: AsyncSession = Depends(get
         ) from exc
 
 
-@router.get("/{backtest_id}/export/pdf")
+@router.get("/{backtest_id}/export/pdf", dependencies=[Depends(require_feature("advanced_exports"))])
 async def export_backtest_pdf(
     backtest_id: str,
     mode: str = Query("executive"),
@@ -2228,7 +2254,10 @@ async def get_backtest_config(
     ).scalars().all()
     request_status_by_id = await _request_status_map_for_backtest_strategies(db, strategies)
     strategies = [s for s in strategies if _is_backtest_dropdown_eligible(s, uid, request_status_by_id)]
-    instruments = (await db.execute(select(Instrument).order_by(Instrument.symbol.asc()))).scalars().all()
+    # Only instruments the Market Master marks active AND backtest-tradeable are offered.
+    instruments = (await db.execute(select(Instrument).where(
+        Instrument.is_active.is_(True), Instrument.is_tradeable_backtest.is_(True)
+    ).order_by(Instrument.symbol.asc()))).scalars().all()
     timeframes = (
         await db.execute(
             select(Timeframe.code)
@@ -2260,9 +2289,20 @@ async def get_backtest_config(
             "next_refill_at": None,
         }
 
+    try:
+        daily_backtest_count = await count_backtests_today(db, str(user_id))
+        active_backtest_count = await count_active_backtests(db, str(user_id))
+    except Exception:
+        await db.rollback()
+        daily_backtest_count = None
+        active_backtest_count = None
+
     return success_response(
         {
-            "strategies": [{"id": str(s.id), "name": s.name} for s in strategies],
+            "strategies": [
+                {"id": str(s.id), "name": s.name, **backtest_option_meta(s, uid)}
+                for s in strategies
+            ],
             "instruments": [
                 {
                     "id": i.id,
@@ -2286,8 +2326,12 @@ async def get_backtest_config(
                 "deduction_order": ["subscription", "wallet"],
             },
             "limits": {
-                "max_backtests_per_day": _to_int(entitlements.get("features", {}).get("backtests_per_day", 5)),
-                "max_date_range_days": _to_int(entitlements.get("features", {}).get("max_date_range_days", 30)),
+                **backtest_limits_from_features(entitlements.get("features", {})),
+                "daily_backtest_count": daily_backtest_count,
+                "active_backtests": active_backtest_count,
+                # Daily quota resets at 00:00 UTC; concurrent capacity frees when a job finishes.
+                "daily_resets_at": (datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).isoformat(),
+                "plan_code": str(entitlements.get("plan_code") or "FREE").upper(),
             },
         }
     )
@@ -2414,6 +2458,21 @@ async def preview_backtest_cost(
 ):
     plan_code = str(entitlements.get("plan_code") or "").upper() if entitlements else None
 
+    # Same authorization as /run, so a preview cannot probe other users' private
+    # strategies and the UI learns about an unverified version before charging.
+    strategy_meta = None
+    if payload.strategy_id:
+        strategy = await db.get(Strategy, payload.strategy_id)
+        if not strategy:
+            raise HTTPException(status_code=404, detail="Strategy not found")
+        strategy_pin = await assert_strategy_backtest_access(db, strategy, current_user)
+        strategy_meta = {
+            "id": str(strategy.id),
+            "name": strategy.name,
+            **backtest_option_meta(strategy, as_uuid_or_str(current_user["user_id"])),
+            "strategy_version": strategy_pin,
+        }
+
     advanced_filter_preview = await _advanced_filter_preview(
         db,
         instrument_id=payload.instrument_id,
@@ -2447,7 +2506,25 @@ async def preview_backtest_cost(
     total_available = int(capacity.get("total_available") or 0)
     can_run = float(total_available) >= estimate["total_cost"]
 
+    # Trading costs: same resolution and validation as Run (effective dataset price basis).
+    trading_costs = None
+    if payload.instrument_id and isinstance((payload.runtime_config or {}).get("costs"), dict):
+        cost_instrument = await db.get(Instrument, payload.instrument_id)
+        cost_check = await BacktestService.check_trading_costs(
+            db, payload.runtime_config["costs"], cost_instrument, None,
+            timeframe=payload.timeframe, start_date=payload.start_date, end_date=payload.end_date,
+        )
+        trading_costs = BacktestService.trading_costs_preview(cost_check)
+    elif payload.instrument_id:
+        # No costs requested: still report the verified dataset basis (informational only).
+        trading_costs = await BacktestService.dataset_price_basis_preview(
+            db, await db.get(Instrument, payload.instrument_id),
+            timeframe=payload.timeframe, start_date=payload.start_date, end_date=payload.end_date,
+        )
+
     warnings: list[str] = []
+    if trading_costs and not trading_costs["valid"]:
+        warnings.extend(trading_costs["errors"])
     if advanced_filter_preview is not None:
         warnings.extend([str(item) for item in advanced_filter_preview.get("warnings") or [] if str(item).strip()])
 
@@ -2507,8 +2584,9 @@ async def preview_backtest_cost(
             "total_available": int(capacity.get("total_available") or 0),
         },
         "subscription_state": capacity.get("subscription_state"),
-        "can_run": can_run and data_coverage["status"] != "error",
+        "can_run": can_run and data_coverage["status"] != "error" and not (trading_costs and not trading_costs["valid"]),
         "cost_feasible": can_run,
+        "trading_costs": trading_costs,
         "data_coverage": data_coverage,
         "advanced_filters": advanced_filter_preview or {
             "enabled": False,
@@ -2520,9 +2598,51 @@ async def preview_backtest_cost(
             "warnings": [],
         },
         "warnings": warnings,
+        # Pricing is identical for every strategy (one credit engine); this only
+        # tells the UI which strategy/version the quote was produced for.
+        "strategy": strategy_meta,
     }
 
     return success_response(response_payload)
+
+
+STRATEGY_PIN_KEY = "_strategy_pin"
+
+
+def _durable_strategy_pin(job: JobStatus) -> dict | None:
+    """Pinned strategy version stored by /run in the job row (None for legacy jobs)."""
+    try:
+        data = json.loads(job.job_data or "{}")
+    except (TypeError, ValueError):
+        return None
+    pin = data.get(STRATEGY_PIN_KEY) if isinstance(data, dict) else None
+    return pin if isinstance(pin, dict) else None
+
+
+INSUFFICIENT_CREDITS_MESSAGE = "Your backtest credits are insufficient."
+
+
+class _InsufficientBacktestCredits(Exception):
+    """Raised when the finalization charge cannot be covered."""
+
+
+def _insufficient_credits_detail(cost, capacity: dict | None) -> dict:
+    capacity = capacity or {}
+    return {
+        "code": "INSUFFICIENT_CREDITS",
+        "message": INSUFFICIENT_CREDITS_MESSAGE,
+        "needed": _to_int(cost) if cost is not None else None,
+        "balance": float(int(capacity.get("total_available") or 0)),
+        "wallet_balance": int(capacity.get("wallet_balance") or 0),
+        "included_balance": int(capacity.get("included_balance") or 0),
+        "subscription_state": capacity.get("subscription_state"),
+        "action": {
+            "plans_url": "/pricing",
+            "upgrade_url": "/pricing",
+            "topup_url": "/credits",
+            "balance_url": "/credits",
+        },
+    }
 
 
 async def _execute_backtest_sync(
@@ -2534,9 +2654,24 @@ async def _execute_backtest_sync(
     progress_callback=None,
 ):
     execution_started = time_module.perf_counter()
+    durable_pin = None
+    if execution_job_id:
+        # Worker path. Identity and the strategy version come from the durable job row
+        # written by the API, never from task arguments or the browser.
+        durable_job = await db.get(JobStatus, str(execution_job_id))
+        if durable_job is None:
+            raise HTTPException(status_code=404, detail="Queued backtest job not found")
+        if str(durable_job.user_id) != str(current_user["user_id"]):
+            raise HTTPException(status_code=403, detail="Queued backtest job does not belong to this user")
+        durable_pin = _durable_strategy_pin(durable_job)
     strategy = await db.get(Strategy, payload.strategy_id)
     if not strategy:
         raise HTTPException(status_code=404, detail="Strategy not found")
+    # Re-authorize as the job owner at execution time (ownership/visibility may have
+    # changed since the request) and re-validate the pinned verified version.
+    strategy_pin = await assert_strategy_backtest_access(db, strategy, current_user, pin=durable_pin)
+    if strategy_pin and not execution_job_id and payload.strategy_version and payload.strategy_version != strategy_pin["content_sha256"]:
+        raise HTTPException(status_code=409, detail=VERSION_CHANGED_DETAIL)
 
     instrument = await db.get(Instrument, payload.instrument_id)
     if not instrument:
@@ -2596,22 +2731,7 @@ async def _execute_backtest_sync(
     capacity = await CreditManagementService.get_credit_capacity(db, str(current_user["user_id"]), for_update=False)
     total_available = int(capacity.get("total_available") or 0)
     if total_available < _to_int(cost):
-        raise HTTPException(
-            status_code=402,
-            detail={
-                "code": "INSUFFICIENT_CREDITS",
-                "message": "Insufficient credits for backtest. Upgrade plan or top-up wallet credits to continue.",
-                "needed": _to_int(cost),
-                "balance": float(total_available),
-                "wallet_balance": int(capacity.get("wallet_balance") or 0),
-                "included_balance": int(capacity.get("included_balance") or 0),
-                "subscription_state": capacity.get("subscription_state"),
-                "action": {
-                    "upgrade_url": "/pricing",
-                    "topup_url": "/credits",
-                },
-            },
-        )
+        raise HTTPException(status_code=402, detail=_insufficient_credits_detail(cost, capacity))
     if not await _column_exists(db, "job_status", "debit_txn_id"):
         raise HTTPException(
             status_code=500,
@@ -2661,23 +2781,19 @@ async def _execute_backtest_sync(
     debit_txn = None
     included_txn = None
     consumption = None
+    charge_description = (
+        f"Backtest run: {getattr(instrument, 'symbol', payload.instrument_id)} {payload.timeframe} "
+        f"{payload.start_date.isoformat()} to {payload.end_date.isoformat()} | "
+        f"candles: {estimate.get('estimated_candles') or estimate.get('breakdown', {}).get('candle_count') or 0} | "
+        f"rule: {estimate.get('pricing_rule') or estimate.get('breakdown', {}).get('rule_set_name') or 'Credit expense rule'}"
+    )
     try:
-        consumption = await CreditManagementService.consume_credits_for_backtest(
-            db=db,
-            user_id=str(current_user["user_id"]),
-            total_cost=cost,
-            description=(
-                f"Backtest run: {getattr(instrument, 'symbol', payload.instrument_id)} {payload.timeframe} "
-                f"{payload.start_date.isoformat()} to {payload.end_date.isoformat()} | "
-                f"candles: {estimate.get('estimated_candles') or estimate.get('breakdown', {}).get('candle_count') or 0} | "
-                f"rule: {estimate.get('pricing_rule') or estimate.get('breakdown', {}).get('rule_set_name') or 'Credit expense rule'}"
-            ),
-            job_id=job_id,
-            auto_commit=False,
-        )
-
-        included_txn = consumption.get("included_transaction")
-        debit_txn = consumption.get("wallet_transaction")
+        # Credits are charged at finalization (below), not here. Charging locks the
+        # users and user_credits rows FOR UPDATE until commit; doing it before a
+        # multi-hour engine run blocked login, payment verification and every other
+        # wallet change for that user for the whole run. The charge, the saved
+        # result and the COMPLETED status still commit in one transaction, so a
+        # failed or cancelled run is never charged and needs no refund.
 
         # IMPORTANT: do not dirty/flush the JobStatus row before the long engine
         # run. Progress is published from a separate short-lived DB session. If
@@ -2706,6 +2822,7 @@ async def _execute_backtest_sync(
             progress_callback=progress_callback,
             activity_label=f"STANDARD BACKTEST job={job_id}",
             warmup_candles=BacktestService.HISTORICAL_WARMUP_CANDLES,
+            strategy_pin=strategy_pin,
         )
 
         progress_message = "Strategy execution finished. Calculating metrics."
@@ -2750,6 +2867,25 @@ async def _execute_backtest_sync(
             backtest_id,
             time_module.perf_counter() - save_started,
         )
+
+        # Charge now, atomically with the saved result. Pricing is the quote computed
+        # before the run (the same amount the user was shown). Job-scoped idempotency
+        # in consume_credits_for_backtest prevents a second charge for this job, the
+        # row locks serialise concurrent jobs, and a balance that can no longer cover
+        # the cost raises instead of going negative.
+        try:
+            consumption = await CreditManagementService.consume_credits_for_backtest(
+                db=db,
+                user_id=str(current_user["user_id"]),
+                total_cost=cost,
+                description=charge_description,
+                job_id=job_id,
+                auto_commit=False,
+            )
+        except ValueError as credit_exc:
+            raise _InsufficientBacktestCredits(str(credit_exc)) from credit_exc
+        included_txn = consumption.get("included_transaction")
+        debit_txn = consumption.get("wallet_transaction")
 
         # The long-running phase is finished, so it is now safe to update the
         # JobStatus row in this transaction without blocking progress updates.
@@ -2828,6 +2964,7 @@ async def _execute_backtest_sync(
             "avg_lot_size": result_summary.get("avg_lot_size"),
             "avg_quantity": result_summary.get("avg_quantity"),
             "professional_summary": result_summary,
+            "strategy_version": result_summary.get("strategy_version"),
             "equity_curve": equity_preview(service_response.result, JOB_EQUITY_PREVIEW_MAX_POINTS),
             "saved": True,
         }
@@ -2894,21 +3031,16 @@ async def _execute_backtest_sync(
     except BacktestError as exc:
         await db.rollback()
         raise HTTPException(status_code=400, detail=str(exc))
-    except ValueError as exc:
+    except _InsufficientBacktestCredits:
+        # Whole transaction (result + charge) rolls back: nothing is charged.
         await db.rollback()
-        raise HTTPException(
-            status_code=402,
-            detail={
-                "code": "INSUFFICIENT_CREDITS",
-                "message": str(exc) or "Insufficient credits for backtest. Upgrade plan or top-up wallet credits.",
-                "needed": _to_int(cost),
-                "balance": float((await CreditManagementService.get_credit_capacity(db, str(current_user["user_id"]), for_update=False)).get("total_available") or 0),
-                "action": {
-                    "upgrade_url": "/pricing",
-                    "topup_url": "/credits",
-                },
-            },
-        )
+        capacity = await CreditManagementService.get_credit_capacity(db, str(current_user["user_id"]), for_update=False)
+        raise HTTPException(status_code=402, detail=_insufficient_credits_detail(cost, capacity))
+    except ValueError as exc:
+        # Engine/validation ValueErrors are not credit problems (they used to be
+        # reported as "insufficient credits"). Rolled back, never charged.
+        await db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc) or "Backtest could not be executed")
     except Exception as exc:
         if current_claim.get() is not None:
             # Durable owner handles failures only after this entire transaction
@@ -2994,7 +3126,7 @@ async def _execute_backtest_sync(
         raise HTTPException(status_code=500, detail=detail)
 
 
-@router.post("/run", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/run", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_feature("backtesting"))])
 async def run_backtest(
     payload: BacktestRunRequest,
     background_tasks: BackgroundTasks,
@@ -3011,9 +3143,65 @@ async def run_backtest(
     strategy = await db.get(Strategy, payload.strategy_id)
     if not strategy:
         raise HTTPException(status_code=404, detail="Strategy not found")
+    # Authorize and pin the exact verified version now. The pin is stored server-side
+    # in the durable job; the worker re-authorizes and executes only that version.
+    strategy_pin = await assert_strategy_backtest_access(db, strategy, current_user)
+    if strategy_pin and payload.strategy_version and payload.strategy_version != strategy_pin["content_sha256"]:
+        raise HTTPException(status_code=409, detail=VERSION_CHANGED_DETAIL)
     instrument = await db.get(Instrument, payload.instrument_id)
     if not instrument:
         raise HTTPException(status_code=404, detail="Instrument not found")
+    # New runs only for instruments enabled for backtesting in Market Master.
+    # (Already-queued jobs are not re-gated here; execution logic is unchanged.)
+    blocked = backtest_block_reason(instrument)
+    if blocked:
+        raise HTTPException(status_code=409, detail=blocked)
+
+    # Plan limits (historical range, daily and concurrent backtests) are enforced server-side
+    # under a per-user transaction lock held until the job row commits (no quota bypass).
+    await enforce_backtest_plan_limits(
+        db,
+        user_id=str(current_user["user_id"]),
+        entitlements=entitlements or {},
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+    )
+
+    # Invalid trading costs (settings or a non-BID dataset price basis) can never execute:
+    # reject before anything is queued or charged, with the same message as the worker.
+    run_costs = (getattr(payload, "runtime_config", None) or {}).get("costs")
+    if isinstance(run_costs, dict):
+        cost_check = await BacktestService.check_trading_costs(
+            db, run_costs, instrument, None,
+            timeframe=payload.timeframe, start_date=payload.start_date, end_date=payload.end_date,
+        )
+        # Costs must match the current Preview exactly (409 PREVIEW_STALE) and be valid (422).
+        gate = BacktestService.preview_gate_error(run_costs, cost_check)
+        if gate is not None:
+            raise HTTPException(status_code=gate[0], detail=gate[1])
+
+    # Cheap enqueue guard: an account with no usable credits can never pay for a
+    # run, so reject before queueing. The exact cost check (actual candle count,
+    # filters) and the charge itself happen in the worker.
+    enqueue_capacity = await CreditManagementService.get_credit_capacity(db, str(current_user["user_id"]), for_update=False)
+    if int(enqueue_capacity.get("total_available") or 0) <= 0:
+        try:
+            enqueue_estimate = await _quote_backtest_cost(
+                db,
+                plan_code=str((entitlements or {}).get("plan_code") or "").upper() or None,
+                strategy_id=payload.strategy_id,
+                instrument_id=payload.instrument_id,
+                timeframe=payload.timeframe,
+                start_date=payload.start_date,
+                end_date=payload.end_date,
+                use_actual_candle_count=False,
+                advanced_filters=payload.advanced_filters,
+            )
+            enqueue_cost = enqueue_estimate.get("total_cost")
+        except Exception:
+            enqueue_cost = None  # cannot price cheaply: let the worker decide
+        if enqueue_cost is not None and _to_int(enqueue_cost) > 0:
+            raise HTTPException(status_code=402, detail=_insufficient_credits_detail(enqueue_cost, enqueue_capacity))
 
     # Keep the HTTP request lightweight. Full market-data coverage, exact candle
     # counts, advanced filters and billing are validated inside the background
@@ -3024,6 +3212,8 @@ async def run_backtest(
     plan_code = str((entitlements or {}).get("plan_code") or "").upper() or None
     job_payload = payload.model_dump(mode="json")
     job_payload["_plan_code"] = plan_code
+    if strategy_pin:
+        job_payload[STRATEGY_PIN_KEY] = strategy_pin
     job = JobStatus(
         id=job_id,
         user_id=as_uuid_or_str(current_user["user_id"]),
@@ -3091,7 +3281,45 @@ async def run_backtest(
         "message": "Backtest queued successfully. Long date ranges can run without keeping the HTTP request open.",
         "execution_mode": dispatch_mode,
         "estimated_candles": None,
+        "strategy_version": strategy_pin,
     }, "Backtest queued")
+
+
+def history_filter_clauses(
+    user_id: Any,
+    *,
+    strategy_id: str | None = None,
+    instrument_id: int | None = None,
+    timeframe: str | None = None,
+    status_filter: str | None = None,
+    start_date_from: date | None = None,
+    start_date_to: date | None = None,
+    min_profit: float | None = None,
+    max_drawdown: float | None = None,
+) -> list:
+    """WHERE clauses for the Standard history filters, always scoped to the owner.
+
+    Shared by the paginated /history listing and the full-history analytics so
+    both always describe exactly the same set of backtests.
+    """
+    filters = [cast(PerformanceMetric.user_id, String) == str(user_id)]
+    if strategy_id:
+        filters.append(PerformanceMetric.strategy_id == strategy_id)
+    if instrument_id is not None:
+        filters.append(PerformanceMetric.instrument_id == instrument_id)
+    if timeframe:
+        filters.append(PerformanceMetric.timeframe == timeframe)
+    if status_filter:
+        filters.append(func.lower(PerformanceMetric.status) == status_filter.lower())
+    if start_date_from:
+        filters.append(PerformanceMetric.start_date >= start_date_from)
+    if start_date_to:
+        filters.append(PerformanceMetric.end_date <= start_date_to)
+    if min_profit is not None:
+        filters.append(PerformanceMetric.net_profit >= min_profit)
+    if max_drawdown is not None:
+        filters.append(PerformanceMetric.max_drawdown <= max_drawdown)
+    return filters
 
 
 @router.get("/")
@@ -3119,24 +3347,17 @@ async def get_backtest_history(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
-    uid = str(current_user["user_id"])
-    filters = [cast(PerformanceMetric.user_id, String) == uid]
-    if strategy_id:
-        filters.append(PerformanceMetric.strategy_id == strategy_id)
-    if instrument_id is not None:
-        filters.append(PerformanceMetric.instrument_id == instrument_id)
-    if timeframe:
-        filters.append(PerformanceMetric.timeframe == timeframe)
-    if status_filter:
-        filters.append(func.lower(PerformanceMetric.status) == status_filter.lower())
-    if start_date_from:
-        filters.append(PerformanceMetric.start_date >= start_date_from)
-    if start_date_to:
-        filters.append(PerformanceMetric.end_date <= start_date_to)
-    if min_profit is not None:
-        filters.append(PerformanceMetric.net_profit >= min_profit)
-    if max_drawdown is not None:
-        filters.append(PerformanceMetric.max_drawdown <= max_drawdown)
+    filters = history_filter_clauses(
+        current_user["user_id"],
+        strategy_id=strategy_id,
+        instrument_id=instrument_id,
+        timeframe=timeframe,
+        status_filter=status_filter,
+        start_date_from=start_date_from,
+        start_date_to=start_date_to,
+        min_profit=min_profit,
+        max_drawdown=max_drawdown,
+    )
 
     base_stmt = (
         select(PerformanceMetric, Strategy.name.label("strategy_name"), Instrument.symbol.label("instrument_symbol"))
@@ -3318,6 +3539,15 @@ def _compute_trade_outcome_summary(trades_data: list[dict]) -> dict:
         "worst_r_multiple": min(r_values) if r_values else None,
     }
 
+# Run-level trading-cost totals written by the engine into professional_summary. They exist only
+# for runs that used the cost model; ``cost_model`` is {"enabled": False} for later cost-free runs
+# and absent for runs that predate the cost model. Copied as stored, never reconstructed.
+COST_SUMMARY_KEYS = (
+    "gross_pnl", "total_spread_cost", "total_commission_cost", "total_slippage_cost",
+    "total_costs", "avg_cost_per_trade", "costs_pct_of_gross_profit", "cost_model",
+)
+
+
 async def _professional_summary_overlay(db: AsyncSession, backtest_id: str, trades_data: list[dict]) -> dict:
     """Best-effort Phase 2F report metadata overlay for new and legacy runs."""
     overlay: dict = {}
@@ -3339,7 +3569,9 @@ async def _professional_summary_overlay(db: AsyncSession, backtest_id: str, trad
                 if instrument_spec is not None:
                     overlay["instrument_spec_snapshot"] = instrument_spec
                 if isinstance(professional_summary, dict):
-                    for key in ["asset_class", "avg_actual_risk", "avg_lot_size", "avg_quantity", "gross_profit", "gross_loss"]:
+                    if isinstance(professional_summary.get("strategy_version"), dict):
+                        overlay["strategy_version"] = professional_summary.get("strategy_version")
+                    for key in ["asset_class", "avg_actual_risk", "avg_lot_size", "avg_quantity", "gross_profit", "gross_loss", *COST_SUMMARY_KEYS]:
                         if professional_summary.get(key) is not None:
                             overlay[key] = professional_summary.get(key)
     except Exception as exc:
@@ -3517,6 +3749,7 @@ def _serialise_chart_trade(row_dict: dict) -> dict:
         "instrument_spec_snapshot": _jsonish(row_dict.get("instrument_spec_snapshot")),
         "lifecycle_events": _jsonish(row_dict.get("lifecycle_events")) or [],
         "signal_reason": row_dict.get("signal_reason"),
+        **trade_cost_fields(row_dict),
         **risk_values,
     }
 
@@ -3546,7 +3779,7 @@ async def _trade_chart_select_columns(db: AsyncSession) -> tuple[list[str], list
         "asset_class", "quantity_mode", "stop_loss", "target", "risk_points", "risk_ticks", "risk_pips",
         "reward_points", "reward_ticks", "rr_ratio", "risk_amount", "actual_risk_amount", "reward_amount",
         "expected_reward_amount", "r_multiple", "sl_mode", "position_size_mode", "runtime_config_snapshot",
-        "instrument_spec_snapshot", "lifecycle_events", "signal_reason",
+        "instrument_spec_snapshot", "lifecycle_events", "signal_reason", *TRADE_COST_FIELDS,
     ]
     return trade_columns, [column for column in wanted if column in trade_columns]
 
@@ -3807,6 +4040,7 @@ async def get_backtest_detail(
                 "stop_loss", "target", "risk_points", "risk_ticks", "risk_pips", "reward_points", "reward_ticks",
                 "rr_ratio", "risk_amount", "actual_risk_amount", "reward_amount", "expected_reward_amount", "r_multiple",
                 "sl_mode", "position_size_mode", "runtime_config_snapshot", "instrument_spec_snapshot", "lifecycle_events", "signal_reason",
+                *TRADE_COST_FIELDS,
             ]
             select_columns = [column for column in wanted if column in trade_columns]
             select_sql = ", ".join(select_columns)
@@ -3863,6 +4097,7 @@ async def get_backtest_detail(
                         "instrument_spec_snapshot": _jsonish(row_dict.get("instrument_spec_snapshot")),
                         "lifecycle_events": _jsonish(row_dict.get("lifecycle_events")) or [],
                         "signal_reason": row_dict.get("signal_reason"),
+                        **trade_cost_fields(row_dict),
                         **risk_values,
                     }
                 )

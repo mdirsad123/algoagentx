@@ -1,0 +1,14 @@
+{
+  "_comment": "Approved Support AI knowledge base. Only public product documentation and curated FAQs belong here. NEVER add support tickets, ticket attachments, user conversations or any user data. Every change must be reviewed like product copy; set approved=false to withdraw an entry without deleting it.",
+  "version": 1,
+  "faq_files": ["faq.json"],
+  "documents": [
+    {
+      "id": "guide-strategy-authoring",
+      "title": "Strategy Authoring Guide",
+      "path": "STRATEGY_AUTHORING_GUIDE.md",
+      "url": "/docs/STRATEGY_AUTHORING_GUIDE.md",
+      "approved": true
+    }
+  ]
+}

@@ -50,7 +50,7 @@ function sourceLabel(value: any) {
 
 function Metric({ label, value, highlight = false }: { label: string; value: string; highlight?: boolean }) {
   return (
-    <div className={`rounded-xl border p-4 ${highlight ? "border-lime-400/20 bg-lime-400/10" : "border-white/10 bg-white/5"}`}>
+    <div className={`rounded-xl border p-4 ${highlight ? "border-emerald-400/20 bg-emerald-400/10" : "border-white/10 bg-white/5"}`}>
       <p className="text-xs font-medium uppercase tracking-wide text-purple-300">{label}</p>
       <p className="mt-2 break-words text-lg font-bold text-white">{value}</p>
     </div>
@@ -150,20 +150,20 @@ export function OrderCalculationAuditPanel({
 
   return (
     <GlassCard className="mb-6 overflow-hidden p-0" hoverEffect={false}>
-      <div className="border-b border-white/10 bg-gradient-to-r from-cyan-500/10 via-purple-500/10 to-lime-500/10 p-6">
+      <div className="border-b border-white/10 bg-gradient-to-r from-brand-purple/15 via-brand-violet/5 to-transparent p-6">
         <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-start">
           <div>
             <div className="flex flex-wrap items-center gap-2">
-              <CheckCircle2 className="h-5 w-5 text-lime-300" />
+              <CheckCircle2 className="h-5 w-5 text-emerald-300" />
               <h2 className="text-xl font-bold text-white">{title}</h2>
             </div>
             <p className="mt-1 text-sm text-purple-200">{subtitle}</p>
           </div>
           <div className="flex flex-wrap gap-2">
-            <Badge className={validationStatus === "OK" || validationStatus === "FILLED" || validationStatus === "PLACED" ? "border-lime-400/30 bg-lime-400/20 text-lime-100" : "border-yellow-400/30 bg-yellow-400/20 text-yellow-100"}>Validation: {validationStatus}</Badge>
+            <Badge className={validationStatus === "OK" || validationStatus === "FILLED" || validationStatus === "PLACED" ? "border-emerald-400/30 bg-emerald-400/20 text-emerald-100" : "border-yellow-400/30 bg-yellow-400/20 text-yellow-100"}>Validation: {validationStatus}</Badge>
             <Badge className="border-cyan-400/30 bg-cyan-400/20 text-cyan-100">Cap Applied: {capApplied ? "Yes" : "No"}</Badge>
-            <Badge className="border-fuchsia-400/30 bg-fuchsia-400/20 text-fuchsia-100">SL: {sourceLabel(pick(entryPlan.stop_loss_source, risk.stop_loss_source))}</Badge>
-            <Badge className="border-lime-400/30 bg-lime-400/20 text-lime-100">Capital: {sourceLabel(pick(risk.effective_capital_source, audit.effective_capital_source))}</Badge>
+            <Badge className="border-purple-400/30 bg-purple-400/20 text-purple-100">SL: {sourceLabel(pick(entryPlan.stop_loss_source, risk.stop_loss_source))}</Badge>
+            <Badge className="border-emerald-400/30 bg-emerald-400/20 text-emerald-100">Capital: {sourceLabel(pick(risk.effective_capital_source, audit.effective_capital_source))}</Badge>
           </div>
         </div>
         {rejectedReason && <div className="mt-4 rounded-xl border border-red-400/30 bg-red-500/10 p-4 text-sm text-red-100">Rejected / warning reason: {String(rejectedReason)}</div>}

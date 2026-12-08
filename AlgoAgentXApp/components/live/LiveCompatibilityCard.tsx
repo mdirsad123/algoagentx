@@ -8,7 +8,7 @@ import type { LiveCompatibilityResult } from "@/types/live-trading";
 
 function badgeClass(status?: string) {
   const value = String(status || "FAIL").toUpperCase();
-  if (value === "PASS") return "border-lime-400/30 bg-lime-400/20 text-lime-100";
+  if (value === "PASS") return "border-emerald-400/30 bg-emerald-400/20 text-emerald-100";
   if (value === "WARNING") return "border-yellow-400/30 bg-yellow-400/20 text-yellow-100";
   return "border-red-400/30 bg-red-400/20 text-red-100";
 }
@@ -42,7 +42,7 @@ export function LiveCompatibilityCard({
       <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-start">
         <div>
           <div className="flex items-center gap-2">
-            <ShieldCheck className="h-5 w-5 text-lime-300" />
+            <ShieldCheck className="h-5 w-5 text-emerald-300" />
             <h2 className={`${compact ? "text-lg" : "text-2xl"} font-bold text-white`}>{title}</h2>
           </div>
           <p className="mt-1 text-sm text-purple-200">Validates strategy output, STRATEGY_SUGGESTED SL, instrument spec, runtime config, and broker capital before auto trading.</p>

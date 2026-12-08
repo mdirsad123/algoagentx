@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Optional
@@ -19,6 +21,8 @@ from ...db.models import (
 )
 from ..pricing.backtest_pricing_service import BacktestPricingService
 from ..subscriptions.lifecycle import SubscriptionLifecycleService, SubscriptionLifecycleState
+
+logger = logging.getLogger(__name__)
 
 
 class CreditManagementService:
@@ -538,6 +542,11 @@ class CreditManagementService:
                 "subscription_state": SubscriptionLifecycleState.NONE.value,
             }
 
+        # Serialise per user BEFORE reading the job's charge summary, so two
+        # finalizations of the same job (or a charge racing a refund) cannot both
+        # observe "not yet charged". Same lock order as create_transaction.
+        await CreditManagementService._lock_user(db, user_id)
+
         existing_summary = await CreditManagementService._get_backtest_job_transaction_summary(
             db,
             user_id,
@@ -638,6 +647,9 @@ class CreditManagementService:
         )
 
         remaining = await CreditManagementService.get_credit_capacity(db, user_id, for_update=False)
+        await CreditManagementService._maybe_notify_low_credits(
+            db, user_id, before=int(capacity["total_available"]), after=int(remaining["total_available"])
+        )
         return {
             "total_cost": needed,
             "included_debited": use_included,
@@ -652,6 +664,63 @@ class CreditManagementService:
             "subscription_state": remaining["subscription_state"],
             "subscription_id": remaining["subscription_id"],
         }
+
+    LOW_CREDIT_THRESHOLD_PCT = 20
+
+    @staticmethod
+    async def _low_credit_reference(db: AsyncSession, user_id: str) -> int:
+        """100% reference: the current subscription cycle allowance, else the one-time starter grant."""
+        from ...db.models import UserStarterCreditGrant
+
+        row = (
+            await db.execute(
+                select(UserSubscription.included_credits_total)
+                .where(cast(UserSubscription.user_id, String) == str(user_id))
+                .where(func.upper(UserSubscription.status).in_(("ACTIVE", "TRIAL", "TRIALING")))
+                .where(UserSubscription.end_at > func.now())
+                .order_by(UserSubscription.end_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if row and int(row) > 0:
+            return int(row)
+        grant = (
+            await db.execute(select(UserStarterCreditGrant.amount).where(cast(UserStarterCreditGrant.user_id, String) == str(user_id)))
+        ).scalar_one_or_none()
+        return int(grant or 0)
+
+    @staticmethod
+    async def _maybe_notify_low_credits(db: AsyncSession, user_id: str, *, before: int, after: int) -> None:
+        """Notify once when total available credits cross down to <= 20% of the reference.
+
+        Only a downward crossing notifies, so repeated debits below the line do not spam. Runs
+        in a savepoint: a notification problem can never affect the credit debit itself.
+        """
+        try:
+            reference = await CreditManagementService._low_credit_reference(db, user_id)
+            if reference <= 0:
+                return
+            threshold = reference * CreditManagementService.LOW_CREDIT_THRESHOLD_PCT / 100
+            if not (before > threshold >= after):
+                return
+            from ..notification_service import NotificationService
+
+            async with db.begin_nested():
+                await NotificationService.create_notification(
+                    db,
+                    str(user_id),
+                    "Credits running low",
+                    f"You have {after} credits left (20% or less of your {reference}-credit allowance). "
+                    "Top up your wallet or upgrade your plan to keep backtesting.",
+                    "LOW_CREDITS",
+                    severity="warning",
+                    entity_type="credits",
+                    action_url="/credits",
+                    metadata={"available": after, "reference": reference},
+                    send_email=False,
+                )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Low-credit notification skipped: %s", exc)
 
     @staticmethod
     async def restore_consumed_credits(

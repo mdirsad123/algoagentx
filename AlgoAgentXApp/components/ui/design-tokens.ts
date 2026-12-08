@@ -2,20 +2,23 @@
 // This file contains all design tokens used throughout the application
 
 export const colors = {
-  // Modern SaaS Primary Brand Colors
+  // AlgoAgentX brand scale (purple -> lavender). 600 = primary purple #7C3AED.
   primary: {
-    50: '#f0f7ff',
-    100: '#e0efff',
-    200: '#bae6fd',
-    300: '#7dd3fc',
-    400: '#38bdf8',
-    500: '#0ea5e9',
-    600: '#0284c7',
-    700: '#0369a1',
-    800: '#075985',
-    900: '#0c4a6e',
+    50: '#f5f3ff',
+    100: '#ede9fe',
+    200: '#ddd6fe',
+    300: '#c4b5fd',
+    400: '#a78bfa', // lavender
+    500: '#8b5cf6', // secondary purple
+    600: '#7c3aed', // primary purple
+    700: '#6d28d9',
+    800: '#5b21b6',
+    900: '#4c1d95',
   },
-  
+
+  // Highlight accent used sparingly for gradients.
+  highlight: '#c084fc',
+
   // Semantic Colors
   success: {
     50: '#f0fdf4',
@@ -29,7 +32,7 @@ export const colors = {
     800: '#166534',
     900: '#14532d',
   },
-  
+
   warning: {
     50: '#fffbeb',
     100: '#fef3c7',
@@ -42,7 +45,7 @@ export const colors = {
     800: '#92400e',
     900: '#78350f',
   },
-  
+
   danger: {
     50: '#fef2f2',
     100: '#fee2e2',
@@ -55,7 +58,7 @@ export const colors = {
     800: '#991b1b',
     900: '#7f1d1d',
   },
-  
+
   info: {
     50: '#eff6ff',
     100: '#dbeafe',
@@ -69,7 +72,7 @@ export const colors = {
     900: '#1e3a8a',
   },
 
-  // Modern SaaS Neutral Scale
+  // Navy neutral scale (surfaces) and text tones.
   neutral: {
     0: '#ffffff',
     5: '#f8fafc',
@@ -78,35 +81,54 @@ export const colors = {
     50: '#f8fafc',
     100: '#f1f5f9',
     200: '#e2e8f0',
-    300: '#cbd5e1',
-    400: '#94a3b8',
-    500: '#64748b',
-    600: '#475569',
-    700: '#334155',
-    800: '#1e293b',
-    900: '#0f172a',
+    300: '#aab3c5',
+    400: '#8490a7',
+    500: '#5d6884',
+    600: '#26304d',
+    700: '#1c2540',
+    800: '#141b30',
+    900: '#090d1b',
   },
 
-  // Dark Mode Specific Colors (Professional dark theme)
+  // Application surfaces (dark navy theme)
   dark: {
-    background: '#0b1220',        // Very dark gray, not pure black
-    surface: '#111827',           // Slightly lighter than background for cards
-    'surface-2': '#1f2937',       // Even lighter for elevated surfaces
-    border: '#374151',            // Subtle but visible borders
-    'text-primary': '#f9fafb',    // Near-white, not pure white
-    'text-secondary': '#d1d5db',  // Light gray for secondary text
-    'text-muted': '#9ca3af',      // Muted text
-    accent: '#1f2937',            // Dark accent color
+    background: '#090D1B',
+    sidebar: '#0D1224',
+    topbar: '#10162A',
+    surface: '#141B30',
+    'surface-2': '#1C2540',
+    'surface-3': '#26304D',
+    border: 'rgba(196, 181, 253, 0.12)',
+    'border-strong': 'rgba(196, 181, 253, 0.22)',
+    'text-primary': '#F8FAFC',
+    'text-secondary': '#AAB3C5',
+    'text-muted': '#8490A7',
+    accent: '#7C3AED',
   },
 
-  // Functional Colors
-  border: '#e5e7eb',
-  background: '#ffffff',
-  foreground: '#0f172a',
-  muted: '#64748b',
-  accent: '#f8fafc',
-  ring: '#2563eb',
-  input: '#e5e7eb',
+  // Functional colors
+  border: 'rgba(196, 181, 253, 0.12)',
+  background: '#090D1B',
+  foreground: '#F8FAFC',
+  muted: '#8490A7',
+  accent: '#1C2540',
+  ring: '#A78BFA',
+  input: 'rgba(196, 181, 253, 0.16)',
+};
+
+/** Ordered series palette for charts (recharts etc.). */
+export const chartColors = {
+  series: ['#A78BFA', '#38BDF8', '#34D399', '#FBBF24', '#F472B6', '#818CF8'],
+  equity: '#A78BFA',
+  equityFill: 'rgba(139, 92, 246, 0.22)',
+  drawdown: '#FB7185',
+  drawdownFill: 'rgba(244, 63, 94, 0.18)',
+  profit: '#34D399',
+  loss: '#F87171',
+  grid: 'rgba(148, 163, 184, 0.12)',
+  axis: '#8490A7',
+  tooltipBg: '#1C2540',
+  tooltipBorder: 'rgba(196, 181, 253, 0.22)',
 };
 
 export const spacing = {
@@ -139,11 +161,12 @@ export const borderRadius = {
 };
 
 export const shadows = {
-  sm: '0 1px 2px 0 rgba(0, 0, 0, 0.05)',
-  md: '0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06)',
-  lg: '0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05)',
-  xl: '0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04)',
-  '2xl': '0 25px 50px -12px rgba(0, 0, 0, 0.25)',
+  sm: '0 1px 2px 0 rgba(2, 6, 23, 0.4)',
+  md: '0 6px 16px -8px rgba(2, 6, 23, 0.6)',
+  lg: '0 12px 32px -12px rgba(2, 6, 23, 0.65)',
+  xl: '0 24px 48px -16px rgba(2, 6, 23, 0.75)',
+  '2xl': '0 32px 64px -20px rgba(2, 6, 23, 0.85)',
+  glow: '0 8px 24px -8px rgba(124, 58, 237, 0.55)',
   inner: 'inset 0 2px 4px 0 rgba(0, 0, 0, 0.06)',
   none: 'none',
 };
@@ -229,7 +252,7 @@ export const zIndex = {
 export const getSpacing = (value: keyof typeof spacing) => spacing[value];
 export const getBorderRadius = (value: keyof typeof borderRadius) => borderRadius[value];
 export const getShadow = (value: keyof typeof shadows) => shadows[value];
-export const getColor = (color: keyof typeof colors, shade: keyof typeof colors[keyof typeof colors]) => colors[color][shade];
+export const getColor = (color: 'primary' | 'success' | 'warning' | 'danger' | 'info', shade: keyof typeof colors.primary) => colors[color][shade];
 
 // CSS Custom Properties for Tailwind integration
 export const cssCustomProperties = {
@@ -291,12 +314,6 @@ export const cssCustomProperties = {
   '--neutral-700': colors.neutral[700],
   '--neutral-800': colors.neutral[800],
   '--neutral-900': colors.neutral[900],
-
-  '--border': colors.border,
-  '--background': colors.background,
-  '--foreground': colors.foreground,
-  '--muted': colors.muted,
-  '--accent': colors.accent,
-  '--ring': colors.ring,
-  '--input': colors.input,
+  // NOTE: functional theme variables (--border, --background, --ring ...) are owned by
+  // app/globals.css and must not be overridden inline here.
 };

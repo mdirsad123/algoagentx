@@ -1,11 +1,13 @@
 "use client"
 
 import { useEffect, useMemo, useState } from "react"
-import { adminApi, CreditTransaction, CreditTopupPack } from "@/lib/api/admin"
+import { adminApi, type AdminCreditRule, CreditTransaction, CreditTopupPack } from "@/lib/api/admin"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { RefreshCw } from "lucide-react"
+import { ReceiptText, RefreshCw, SlidersHorizontal } from "lucide-react"
+import { AdminWideDialog } from "@/components/admin/AdminWideDialog"
+import { CreditRulesManager, creditRuleStats } from "@/components/admin/credits/CreditRulesManager"
 import { toast } from "sonner"
 import { formatDateTimeIST } from "@/lib/timezone";
 
@@ -37,6 +39,13 @@ export default function AdminCreditsPage() {
     is_active: true,
     sort_order: 100,
   })
+
+  // Credit expense rules (formerly /admin/credit-rules): summary here, full management in a dialog.
+  const [rules, setRules] = useState<AdminCreditRule[]>([])
+  const [rulesLoading, setRulesLoading] = useState(false)
+  const [rulesOpen, setRulesOpen] = useState(false)
+  const ruleStats = useMemo(() => creditRuleStats(rules), [rules])
+  const activeRules = useMemo(() => rules.filter((r) => r.is_active).sort((a, b) => Number(a.priority) - Number(b.priority)).slice(0, 5), [rules])
 
   const pageSize = 20
   const canSubmit = useMemo(() => {
@@ -132,7 +141,31 @@ export default function AdminCreditsPage() {
     }
   }
 
-  useEffect(() => { load(0); loadPacks() }, [])
+  const loadRules = async () => {
+    try {
+      setRulesLoading(true)
+      setRules((await adminApi.getCreditRules()).items || [])
+    } catch (e: any) {
+      toast.error(e?.response?.data?.detail || "Failed to load credit rules")
+    } finally {
+      setRulesLoading(false)
+    }
+  }
+
+  useEffect(() => { load(0); loadPacks(); loadRules() }, [])
+
+  // The retired /admin/credit-rules URL redirects here with ?rules=open.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get("rules") === "open") {
+      setRulesOpen(true)
+      params.delete("rules")
+      const query = params.toString()
+      window.history.replaceState(null, "", `${window.location.pathname}${query ? `?${query}` : ""}`)
+    }
+  }, [])
+
+  const refreshAll = () => { load(skip); loadPacks(); loadRules() }
 
   const submit = async () => {
     try {
@@ -151,16 +184,32 @@ export default function AdminCreditsPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
         <div>
           <h1 className="text-3xl font-semibold text-white">Credits</h1>
-          <p className="text-sm text-purple-200">Review credit ledger and adjust balances.</p>
+          <p className="text-sm text-purple-200">Top-up packs, the credit ledger, credit expense rules and manual balance adjustments.</p>
         </div>
-        <div className="flex gap-2">
-          <Button onClick={() => load(skip)} variant="outline" className="border-white/15 bg-white/5 text-white hover:bg-white/10"><RefreshCw className="mr-2 h-4 w-4" />Refresh</Button>
-          <Button onClick={() => setModalOpen(true)} className="bg-gradient-to-r from-fuchsia-500 to-blue-500 text-white">Adjust Credits</Button>
+        <div className="flex flex-wrap gap-2">
+          <Button onClick={refreshAll} variant="outline" className="border-white/15 bg-white/5 text-white hover:bg-white/10"><RefreshCw className="mr-2 h-4 w-4" />Refresh</Button>
+          <Button onClick={() => setRulesOpen(true)} variant="outline" className="border-cyan-400/30 bg-cyan-500/10 text-cyan-100 hover:bg-cyan-500/20"><SlidersHorizontal className="mr-2 h-4 w-4" />Manage Credit Rules</Button>
+          <Button onClick={() => setModalOpen(true)} className="bg-gradient-to-r from-brand-purple to-brand-violet text-white">Adjust Credits</Button>
         </div>
       </div>
+
+      <section aria-label="Credit overview" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {[
+          ["Ledger entries", loading ? "…" : total.toLocaleString(), "All credit transactions matching the ledger filters"],
+          ["Top-up packs", packsLoading ? "…" : `${packs.filter((p) => p.is_active).length} / ${packs.length}`, "Active / total packs shown to users"],
+          ["Credit rules", rulesLoading ? "…" : `${ruleStats.active} / ${ruleStats.total}`, "Active / total expense rules"],
+          ["Custom-scope rules", rulesLoading ? "…" : ruleStats.custom.toLocaleString(), "Rules limited by market, instrument or timeframe"],
+        ].map(([label, value, hint]) => (
+          <div key={label} className="rounded-2xl border border-white/10 bg-white/5 p-4 backdrop-blur-xl">
+            <p className="text-xs font-semibold uppercase tracking-wider text-purple-100/60">{label}</p>
+            <p className="mt-1 text-2xl font-bold text-white">{value}</p>
+            <p className="mt-1 text-xs text-purple-200/60">{hint}</p>
+          </div>
+        ))}
+      </section>
 
       <div className="rounded-3xl border border-white/10 bg-white/5 p-5 backdrop-blur-xl shadow-xl">
         <div className="mb-4 flex items-center justify-between gap-3">
@@ -170,7 +219,7 @@ export default function AdminCreditsPage() {
           </div>
           <div className="flex gap-2">
             <Button onClick={loadPacks} variant="outline" className="border-white/15 bg-white/5 text-white hover:bg-white/10"><RefreshCw className="mr-2 h-4 w-4" />Reload Packs</Button>
-            <Button onClick={openCreatePack} className="bg-gradient-to-r from-emerald-500 to-cyan-500 text-white">Create Pack</Button>
+            <Button onClick={openCreatePack} className="bg-gradient-to-r from-brand-purple to-brand-violet text-white">Create Pack</Button>
           </div>
         </div>
         <div className="admin-table-scroll overflow-auto rounded-2xl border border-white/10 bg-slate-950/30">
@@ -197,7 +246,7 @@ export default function AdminCreditsPage() {
                   <td className="px-3 py-3"><Button size="sm" variant="outline" onClick={() => togglePackStatus(pack, "is_popular")} className="border-white/15 bg-white/5 text-white hover:bg-white/10">{pack.is_popular ? "Popular" : "Mark"}</Button></td>
                   <td className="px-3 py-3"><Button size="sm" variant="outline" onClick={() => togglePackStatus(pack, "is_active")} className={pack.is_active ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-200" : "border-rose-400/30 bg-rose-500/10 text-rose-200"}>{pack.is_active ? "Active" : "Inactive"}</Button></td>
                   <td className="px-3 py-3">{pack.sort_order}</td>
-                  <td className="px-3 py-3"><Button size="sm" onClick={() => openEditPack(pack)} className="bg-gradient-to-r from-fuchsia-500 to-blue-500 text-white">Edit</Button></td>
+                  <td className="px-3 py-3"><Button size="sm" onClick={() => openEditPack(pack)} className="bg-gradient-to-r from-brand-purple to-brand-violet text-white">Edit</Button></td>
                 </tr>
               ))}
             </tbody>
@@ -206,6 +255,10 @@ export default function AdminCreditsPage() {
       </div>
 
       <div className="rounded-3xl border border-white/10 bg-white/5 p-5 backdrop-blur-xl shadow-xl">
+        <div className="mb-4">
+          <h2 className="text-xl font-semibold text-white">Credit Ledger</h2>
+          <p className="text-sm text-purple-200">Every credit transaction with the balance after it.</p>
+        </div>
         <div className="mb-4 flex flex-wrap gap-3">
           <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search by user email or reason" className="max-w-sm border-white/10 bg-white/5 text-white placeholder:text-purple-200/70" />
           <select value={transactionType} onChange={(e) => setTransactionType(e.target.value)} className="rounded-xl border border-white/20 bg-white/10 px-3 py-2 text-white">
@@ -214,7 +267,7 @@ export default function AdminCreditsPage() {
             <option value="debit">debit</option>
             <option value="refund">refund</option>
           </select>
-          <Button onClick={() => load(0)} className="bg-gradient-to-r from-fuchsia-500 to-blue-500 text-white">Search</Button>
+          <Button onClick={() => load(0)} className="bg-gradient-to-r from-brand-purple to-brand-violet text-white">Search</Button>
         </div>
 
         {error ? <div className="rounded-2xl border border-rose-400/20 bg-rose-500/10 p-5 text-rose-200">{error}</div> : (
@@ -259,8 +312,50 @@ export default function AdminCreditsPage() {
         </div>
       </div>
 
+      <div className="rounded-3xl border border-white/10 bg-white/5 p-5 backdrop-blur-xl shadow-xl">
+        <div className="mb-4 flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+          <div>
+            <h2 className="flex items-center gap-2 text-xl font-semibold text-white"><ReceiptText className="h-5 w-5 text-cyan-300" />Credit Rules</h2>
+            <p className="text-sm text-purple-200">Backtest and usage credit expense rules by market, instrument, timeframe, candle count and filters.</p>
+          </div>
+          <Button onClick={() => setRulesOpen(true)} className="bg-gradient-to-r from-brand-purple to-brand-violet text-white"><SlidersHorizontal className="mr-2 h-4 w-4" />Manage Credit Rules</Button>
+        </div>
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+          {[["Total", ruleStats.total], ["Active", ruleStats.active], ["Backtest", ruleStats.backtest], ["Custom scope", ruleStats.custom]].map(([label, value]) => (
+            <div key={String(label)} className="rounded-xl border border-white/10 bg-slate-950/30 p-3"><p className="text-xs text-purple-200/70">{label}</p><p className="mt-1 text-xl font-semibold text-white">{rulesLoading ? "…" : value}</p></div>
+          ))}
+        </div>
+        <div className="mt-4 overflow-x-auto rounded-2xl border border-white/10 bg-slate-950/30">
+          <table className="w-full min-w-[640px] text-sm text-white">
+            <thead><tr className="border-b border-white/10 text-left text-purple-200"><th className="px-3 py-2">Active rule (by priority)</th><th className="px-3 py-2">Scope</th><th className="px-3 py-2">Base</th><th className="px-3 py-2">Per 1000 candles</th><th className="px-3 py-2">Min / Max</th></tr></thead>
+            <tbody>
+              {rulesLoading ? <tr><td colSpan={5} className="px-3 py-6 text-purple-200">Loading rules...</td></tr> : activeRules.length === 0 ? <tr><td colSpan={5} className="px-3 py-6 text-center text-purple-200">No active rules.</td></tr> : activeRules.map((rule) => (
+                <tr key={rule.id} className="border-b border-white/5">
+                  <td className="px-3 py-2"><div className="font-medium">{rule.name}</div><div className="text-xs text-purple-200/70">{rule.operation_type} · priority {rule.priority}</div></td>
+                  <td className="px-3 py-2">{rule.market || "Any"} · {rule.instrument_symbol || "Any instrument"} · {rule.timeframe || "Any timeframe"}</td>
+                  <td className="px-3 py-2">{rule.base_credits}</td>
+                  <td className="px-3 py-2">{rule.per_1000_candles_credits}</td>
+                  <td className="px-3 py-2">{rule.min_credits} / {rule.max_credits ?? "No cap"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {ruleStats.active > activeRules.length && <p className="mt-2 text-xs text-purple-200/70">Showing the first {activeRules.length} of {ruleStats.active} active rules. Open Manage Credit Rules for all rules.</p>}
+      </div>
+
+      <AdminWideDialog
+        open={rulesOpen}
+        onOpenChange={setRulesOpen}
+        icon={<ReceiptText className="h-5 w-5 shrink-0 text-cyan-300" />}
+        title="Manage Credit Rules"
+        description="Create, edit, activate or deactivate credit expense rules. The backend validates every rule and applies them when charging credits."
+      >
+        {rulesOpen ? <CreditRulesManager onChanged={setRules} /> : null}
+      </AdminWideDialog>
+
       <Dialog open={packModalOpen} onOpenChange={setPackModalOpen}>
-        <DialogContent className="max-h-[90vh] overflow-y-auto max-w-2xl border-purple-400/20 bg-gradient-to-br from-purple-950 to-slate-950 text-white">
+        <DialogContent className="max-h-[90vh] overflow-y-auto max-w-2xl border-purple-400/20 bg-gradient-to-br from-navy-900 to-navy-950 text-white">
           <DialogHeader><DialogTitle>{editingPack ? "Edit top-up pack" : "Create top-up pack"}</DialogTitle></DialogHeader>
           <div className="grid gap-3 md:grid-cols-2">
             <Input placeholder="Code e.g. POPULAR_500" value={packForm.code} onChange={(e) => setPackForm({ ...packForm, code: e.target.value.toUpperCase().replace(/\s+/g, "_") })} className="border-white/20 bg-white/10 text-white" />
@@ -275,13 +370,13 @@ export default function AdminCreditsPage() {
           </div>
           <DialogFooter>
             <Button variant="outline" className="border-white/15 bg-white/5 text-white hover:bg-white/10" onClick={() => setPackModalOpen(false)}>Cancel</Button>
-            <Button onClick={savePack} className="bg-gradient-to-r from-emerald-500 to-cyan-500 text-white">Save Pack</Button>
+            <Button onClick={savePack} className="bg-gradient-to-r from-brand-purple to-brand-violet text-white">Save Pack</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
       <Dialog open={modalOpen} onOpenChange={setModalOpen}>
-        <DialogContent className="max-h-[90vh] overflow-y-auto border-purple-400/20 bg-gradient-to-br from-purple-950 to-slate-950 text-white">
+        <DialogContent className="max-h-[90vh] overflow-y-auto border-purple-400/20 bg-gradient-to-br from-navy-900 to-navy-950 text-white">
           <DialogHeader><DialogTitle>Adjust credits</DialogTitle></DialogHeader>
           <div className="space-y-3">
             <select value={mode} onChange={(e) => setMode(e.target.value as any)} className="w-full rounded-xl border border-white/20 bg-white/10 px-3 py-2 text-white"><option value="add">Add credits</option><option value="deduct">Deduct credits</option></select>
@@ -291,7 +386,7 @@ export default function AdminCreditsPage() {
           </div>
           <DialogFooter>
             <Button variant="outline" className="border-white/15 bg-white/5 text-white hover:bg-white/10" onClick={() => setModalOpen(false)}>Cancel</Button>
-            <Button onClick={submit} disabled={!canSubmit} className="bg-gradient-to-r from-fuchsia-500 to-blue-500 text-white disabled:opacity-50">Save</Button>
+            <Button onClick={submit} disabled={!canSubmit} className="bg-gradient-to-r from-brand-purple to-brand-violet text-white disabled:opacity-50">Save</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

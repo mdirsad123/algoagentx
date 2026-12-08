@@ -102,7 +102,7 @@ function StatusPill({ children, tone = "neutral" }: { children: React.ReactNode;
 
 function MetricCard({ title, value, detail, icon, tone = "purple" }: { title: string; value: React.ReactNode; detail?: React.ReactNode; icon: React.ReactNode; tone?: "purple" | "green" | "blue" | "orange" | "rose" }) {
   const toneClass = {
-    purple: "from-fuchsia-500/25 to-purple-500/10 text-fuchsia-100",
+    purple: "from-purple-500/25 to-purple-500/10 text-purple-100",
     green: "from-emerald-500/25 to-teal-500/10 text-emerald-100",
     blue: "from-sky-500/25 to-indigo-500/10 text-sky-100",
     orange: "from-orange-500/25 to-amber-500/10 text-orange-100",
@@ -110,7 +110,7 @@ function MetricCard({ title, value, detail, icon, tone = "purple" }: { title: st
   }[tone]
 
   return (
-    <div className="group rounded-3xl border border-white/10 bg-white/[0.07] p-5 shadow-xl shadow-purple-950/10 backdrop-blur-xl transition hover:-translate-y-0.5 hover:bg-white/[0.1]">
+    <div className="group rounded-3xl border border-white/10 bg-white/[0.07] p-5 shadow-xl shadow-black/10 backdrop-blur-xl transition hover:-translate-y-0.5 hover:bg-white/[0.1]">
       <div className="flex items-start justify-between gap-4">
         <div>
           <div className="text-xs font-bold uppercase tracking-[0.22em] text-purple-200/80">{title}</div>
@@ -138,7 +138,7 @@ function SectionCard({ title, subtitle, children, action }: { title: string; sub
   )
 }
 
-function MiniBar({ label, value, total, tone = "bg-fuchsia-400" }: { label: string; value: number; total: number; tone?: string }) {
+function MiniBar({ label, value, total, tone = "bg-purple-400" }: { label: string; value: number; total: number; tone?: string }) {
   const pct = total > 0 ? Math.min(100, Math.round((value / total) * 100)) : 0
   return (
     <div className="space-y-2">
@@ -186,7 +186,7 @@ function QuickAction({ title, subtitle, href, icon }: { title: string; subtitle:
           <div className="font-black text-white">{title}</div>
           <div className="mt-1 text-xs text-purple-100/70">{subtitle}</div>
         </div>
-        <div className="rounded-2xl bg-fuchsia-500/20 p-3 text-fuchsia-100 transition group-hover:bg-fuchsia-500/30">{icon}</div>
+        <div className="rounded-2xl bg-purple-500/20 p-3 text-purple-100 transition group-hover:bg-purple-500/30">{icon}</div>
       </div>
     </Link>
   )
@@ -283,7 +283,7 @@ export default function AdminDashboardPage() {
 
   return (
     <div className="space-y-8">
-      <div className="rounded-3xl border border-white/10 bg-gradient-to-br from-purple-500/25 via-fuchsia-500/10 to-emerald-500/10 p-6 shadow-2xl shadow-purple-950/20 backdrop-blur-xl">
+      <div className="rounded-3xl border border-white/10 bg-gradient-to-br from-brand-purple/25 via-brand-violet/10 to-transparent p-6 shadow-2xl shadow-black/20 backdrop-blur-xl">
         <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <div className="mb-3 inline-flex rounded-full border border-emerald-300/20 bg-emerald-400/10 px-3 py-1 text-xs font-bold text-emerald-100">Admin command center</div>
@@ -365,7 +365,7 @@ export default function AdminDashboardPage() {
           <QuickAction title="Manage Strategies" subtitle="IDE and publishing" href="/admin/strategies" icon={<ShieldCheck className="h-5 w-5" />} />
           <QuickAction title="Broker Accounts" subtitle="User broker health" href="/admin/brokers" icon={<Wifi className="h-5 w-5" />} />
           <QuickAction title="Live Trading Admin" subtitle="Deployments/orders" href="/admin/live-trading" icon={<Rocket className="h-5 w-5" />} />
-          <QuickAction title="Live Settings" subtitle="Global controls" href="/admin/live-settings" icon={<Server className="h-5 w-5" />} />
+          <QuickAction title="Live Settings" subtitle="Global controls" href="/admin/live-trading?settings=open" icon={<Server className="h-5 w-5" />} />
           <QuickAction title="Market Data" subtitle="Candles and imports" href="/admin/market-data" icon={<Database className="h-5 w-5" />} />
         </div>
       </section>

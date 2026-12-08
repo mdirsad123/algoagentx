@@ -72,7 +72,7 @@ function NoRows({ label }: { label: string }) {
 }
 
 function StatusBadge({ value }: { value?: string }) {
-  const color = value === "RUNNING" ? "border-lime-400/30 bg-lime-400/20 text-lime-100" : value === "PAUSED" ? "border-yellow-400/30 bg-yellow-400/20 text-yellow-100" : value === "ERROR" ? "border-red-400/30 bg-red-400/20 text-red-100" : "border-purple-300/30 bg-purple-400/20 text-purple-100";
+  const color = value === "RUNNING" ? "border-emerald-400/30 bg-emerald-400/20 text-emerald-100" : value === "PAUSED" ? "border-yellow-400/30 bg-yellow-400/20 text-yellow-100" : value === "ERROR" ? "border-red-400/30 bg-red-400/20 text-red-100" : "border-purple-300/30 bg-purple-400/20 text-purple-100";
   return <Badge className={color}>{value || "—"}</Badge>;
 }
 
@@ -134,7 +134,7 @@ function ReadinessIcon({ status }: { status?: string }) {
 }
 
 function readinessTheme(status?: string) {
-  if (status === "READY") return { title: "Ready for auto trading", badge: "border-lime-400/30 bg-lime-400/20 text-lime-100", panel: "border-lime-400/20 bg-lime-400/10" };
+  if (status === "READY") return { title: "Ready for auto trading", badge: "border-emerald-400/30 bg-emerald-400/20 text-emerald-100", panel: "border-emerald-400/20 bg-emerald-400/10" };
   if (status === "WARNING") return { title: "Almost ready", badge: "border-yellow-400/30 bg-yellow-400/20 text-yellow-100", panel: "border-yellow-400/20 bg-yellow-400/10" };
   return { title: "Not ready yet", badge: "border-red-400/30 bg-red-400/20 text-red-100", panel: "border-red-400/20 bg-red-400/10" };
 }
@@ -150,7 +150,7 @@ function LiveFlowPanel() {
   return (
     <GlassCard className="mb-6 p-6" hoverEffect={false}>
       <div className="mb-4 flex items-center gap-2">
-        <Activity className="h-5 w-5 text-lime-300" />
+        <Activity className="h-5 w-5 text-emerald-300" />
         <div>
           <h2 className="text-xl font-bold text-white">How Live Trading Works</h2>
           <p className="text-sm text-purple-200">Simple beginner view of what AlgoAgentX does when live automation is enabled.</p>
@@ -159,7 +159,7 @@ function LiveFlowPanel() {
       <div className="grid grid-cols-1 gap-3 md:grid-cols-5">
         {steps.map((step, index) => (
           <div key={step} className="rounded-xl border border-white/10 bg-white/5 p-4 text-sm text-purple-100">
-            <div className="mb-2 flex h-7 w-7 items-center justify-center rounded-full bg-lime-400/20 text-sm font-bold text-lime-100">{index + 1}</div>
+            <div className="mb-2 flex h-7 w-7 items-center justify-center rounded-full bg-emerald-400/20 text-sm font-bold text-emerald-100">{index + 1}</div>
             {step}
           </div>
         ))}
@@ -228,7 +228,7 @@ function LivePipelineCard({ latency, health, healthError, provider }: { latency:
     !health.reconcile_worker_enabled && "LIVE_RECONCILE_WORKER_ENABLED",
     isCTrader && !health.persistent_ctrader_enabled && "CTRADER_PERSISTENT_CONNECTION_ENABLED",
   ].filter(Boolean) as string[] : [];
-  const statusClass = (value?: string) => value === "HEALTHY" || value === "CONNECTED" ? "text-lime-200" : value === "DISABLED" ? "text-yellow-200" : value === "CHECKING" ? "text-purple-200" : value ? "text-amber-200" : "text-red-200";
+  const statusClass = (value?: string) => value === "HEALTHY" || value === "CONNECTED" ? "text-emerald-200" : value === "DISABLED" ? "text-yellow-200" : value === "CHECKING" ? "text-purple-200" : value ? "text-amber-200" : "text-red-200";
 
   return (
     <GlassCard className="mb-6 p-6" hoverEffect={false}>
@@ -237,7 +237,7 @@ function LivePipelineCard({ latency, health, healthError, provider }: { latency:
           <div className="flex items-center gap-2"><Activity className="h-5 w-5 text-cyan-300" /><h2 className="text-xl font-bold text-white">Connection & End-to-End Latency</h2></div>
           <p className="mt-1 text-sm text-purple-200">Observer-only diagnostics. The browser is not part of the candle → strategy → order path.</p>
         </div>
-        <Badge className={(eventMode || legacyMode) ? "border-lime-400/30 bg-lime-400/20 text-lime-100" : !health ? "border-purple-400/30 bg-purple-400/20 text-purple-100" : "border-yellow-400/30 bg-yellow-400/20 text-yellow-100"}>
+        <Badge className={(eventMode || legacyMode) ? "border-emerald-400/30 bg-emerald-400/20 text-emerald-100" : !health ? "border-purple-400/30 bg-purple-400/20 text-purple-100" : "border-yellow-400/30 bg-yellow-400/20 text-yellow-100"}>
           {legacyMode ? "LEGACY POLLING RUNNER ACTIVE" : eventMode ? "EVENT PIPELINE ACTIVE" : !health ? "HEALTH CHECK PENDING" : disabledFlags.length && isCTrader ? "EVENT PIPELINE DISABLED" : "RUNNER STARTING / DEGRADED"}
         </Badge>
       </div>
@@ -307,7 +307,7 @@ function ReadinessChecklist({ readiness, onRunFullDryTest, dryTestDisabled }: { 
       <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-start">
         <div>
           <div className="mb-2 flex items-center gap-2">
-            <ShieldCheck className="h-6 w-6 text-lime-300" />
+            <ShieldCheck className="h-6 w-6 text-emerald-300" />
             <h2 className="text-2xl font-bold text-white">Live Engine Status</h2>
           </div>
           <p className="text-sm text-purple-100">{readiness?.summary || theme.title}</p>
@@ -329,7 +329,7 @@ function ReadinessChecklist({ readiness, onRunFullDryTest, dryTestDisabled }: { 
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <p className="font-semibold text-white">{check.label}</p>
-                    <Badge className={check.status === "PASS" ? "border-lime-400/30 bg-lime-400/20 text-lime-100" : check.status === "WARNING" ? "border-yellow-400/30 bg-yellow-400/20 text-yellow-100" : "border-red-400/30 bg-red-400/20 text-red-100"}>{check.status}</Badge>
+                    <Badge className={check.status === "PASS" ? "border-emerald-400/30 bg-emerald-400/20 text-emerald-100" : check.status === "WARNING" ? "border-yellow-400/30 bg-yellow-400/20 text-yellow-100" : "border-red-400/30 bg-red-400/20 text-red-100"}>{check.status}</Badge>
                   </div>
                   <p className="mt-1 text-sm text-purple-200">{check.message}</p>
                   {check.action_label && check.action_href && (
@@ -806,8 +806,8 @@ export default function LiveDeploymentDetailPage() {
           <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-start">
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-xl font-bold text-lime-300">Funded Account Guard</h2>
-                <Badge className="border-lime-400/30 bg-lime-400/20 text-lime-100">FUNDED</Badge>
+                <h2 className="text-xl font-bold text-white">Funded Account Guard</h2>
+                <Badge className="border-emerald-400/30 bg-emerald-400/20 text-emerald-100">FUNDED</Badge>
                 <StatusBadge value={summary.funded.guard?.status || "NOT_INITIALIZED"} />
               </div>
               <p className="mt-1 text-sm text-purple-200">Server-side prop-account protection using fresh broker balance/equity. Standard strategy logic remains unchanged.</p>
@@ -839,7 +839,7 @@ export default function LiveDeploymentDetailPage() {
       <GlassCard className="mb-6 p-6" hoverEffect={false}>
         <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-start">
           <div>
-            <h2 className="text-xl font-bold text-lime-300">Strategy Runner</h2>
+            <h2 className="text-xl font-bold text-white">Strategy Runner</h2>
             <p className="mt-1 max-w-2xl text-sm text-purple-200">Runs the selected strategy on the latest closed broker candles. Auto Trade only places orders after the live engine status and risk checks pass.</p>
           </div>
           <div className="flex max-w-3xl flex-wrap justify-end gap-2 rounded-2xl border border-white/10 bg-slate-950/20 p-2">
@@ -870,8 +870,8 @@ export default function LiveDeploymentDetailPage() {
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <StatusBadge value={summary.deployment?.status || deployment.status} />
           <Badge className="border-cyan-400/30 bg-cyan-400/20 text-cyan-100">{mode}</Badge>
-          {summary.funded && <Badge className="border-lime-400/30 bg-lime-400/20 text-lime-100">FUNDED</Badge>}
-          <Badge className={summary.deployment?.auto_runner_enabled ? "border-lime-400/30 bg-lime-400/20 text-lime-100" : "border-yellow-400/30 bg-yellow-400/20 text-yellow-100"}>Auto Runner {summary.deployment?.auto_runner_enabled ? "ON" : "OFF"}</Badge>
+          {summary.funded && <Badge className="border-emerald-400/30 bg-emerald-400/20 text-emerald-100">FUNDED</Badge>}
+          <Badge className={summary.deployment?.auto_runner_enabled ? "border-emerald-400/30 bg-emerald-400/20 text-emerald-100" : "border-yellow-400/30 bg-yellow-400/20 text-yellow-100"}>Auto Runner {summary.deployment?.auto_runner_enabled ? "ON" : "OFF"}</Badge>
           <span className="text-sm text-purple-200">Last signal: {date(summary.deployment?.last_signal_at || deployment.last_signal_at)}</span>
         </div>
         <p className="mt-3 rounded-xl border border-cyan-400/20 bg-cyan-500/10 p-3 text-xs text-cyan-100">cTrader deployments use the event stream; TradeLocker, MT5 and Upstox use a separate broker polling/strategy worker. Polling and broker candle availability introduce measurable timing variance.</p>
@@ -896,7 +896,7 @@ export default function LiveDeploymentDetailPage() {
 
       <GlassCard className="mb-6 p-6" hoverEffect={false}>
         <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-center">
-          <div><h2 className="text-xl font-bold text-lime-300">Broker Summary</h2><p className="mt-1 text-sm text-purple-200">DEMO and approved LIVE deployments use a connected broker account. Broker Sync reads positions/orders; it does not place new orders.</p><p className="mt-1 text-xs text-lime-200">Broker Auto-Sync: {(summary?.deployment?.live_sync_enabled || summary?.deployment?.auto_runner_enabled) ? "ON" : "OFF"} · every {summary?.deployment?.live_sync_interval_seconds ?? 10}s · last sync {date(summary?.deployment?.last_broker_sync_at)}</p><p className="mt-1 text-xs text-purple-300">{pnlSourceLabel}</p></div>
+          <div><h2 className="text-xl font-bold text-white">Broker Summary</h2><p className="mt-1 text-sm text-purple-200">DEMO and approved LIVE deployments use a connected broker account. Broker Sync reads positions/orders; it does not place new orders.</p><p className="mt-1 text-xs text-emerald-200">Broker Auto-Sync: {(summary?.deployment?.live_sync_enabled || summary?.deployment?.auto_runner_enabled) ? "ON" : "OFF"} · every {summary?.deployment?.live_sync_interval_seconds ?? 10}s · last sync {date(summary?.deployment?.last_broker_sync_at)}</p><p className="mt-1 text-xs text-purple-300">{pnlSourceLabel}</p></div>
           <div className="flex flex-wrap gap-2">
             {!broker && connectedMt5Broker && <Button disabled={brokerBusy} onClick={attachConnectedBroker} className="gap-2 bg-emerald-500 text-slate-950 hover:bg-emerald-400"><Link2 className="h-4 w-4" />Attach Broker</Button>}
             <Button disabled={brokerBusy || !deployment.broker_account_id} onClick={() => refreshBroker()} className="gap-2 bg-blue-500 text-white hover:bg-blue-400"><RefreshCw className="h-4 w-4" />Refresh Broker</Button>
@@ -906,7 +906,7 @@ export default function LiveDeploymentDetailPage() {
         {!broker ? (
           <div className="mt-4 space-y-3">
             <NoRows label="No broker account connected to this deployment. DEMO/LIVE execution requires an approved connected broker." />
-            {connectedMt5Broker ? <p className="text-sm text-lime-200">Connected broker found: {connectedMt5Broker.account_label}. Click Attach Broker to link it to this deployment.</p> : <p className="text-sm text-yellow-100">No connected broker found. Go to Brokers and click Test Connection first.</p>}
+            {connectedMt5Broker ? <p className="text-sm text-emerald-200">Connected broker found: {connectedMt5Broker.account_label}. Click Attach Broker to link it to this deployment.</p> : <p className="text-sm text-yellow-100">No connected broker found. Go to Brokers and click Test Connection first.</p>}
           </div>
         ) : (
           <>
@@ -935,7 +935,7 @@ export default function LiveDeploymentDetailPage() {
             <h2 className="text-xl font-bold text-white">Open Positions</h2>
             <p className="mt-1 text-sm text-purple-200">Broker positions are monitored through broker SL/TP and AlgoAgentX syncs updates for visibility.</p>
           </div>
-          <Badge className="border-lime-400/30 bg-lime-400/20 text-lime-100">{metrics?.broker_synced ? `${brokerProviderLabel} synced` : "DB view"}</Badge>
+          <Badge className="border-emerald-400/30 bg-emerald-400/20 text-emerald-100">{metrics?.broker_synced ? `${brokerProviderLabel} synced` : "DB view"}</Badge>
         </div>
         {openPositions.length === 0 ? <NoRows label="No open positions" /> : <div className="responsive-table-wrapper overflow-x-auto"><table className="w-full min-w-[860px] text-left text-sm"><thead className="text-purple-200"><tr><th>Symbol</th><th>Side</th><th>Qty</th><th>Avg Entry</th><th>Current</th><th>SL</th><th>Target</th><th>Partial At</th><th>Partial %</th><th>Partial Status</th><th>Runner</th><th>Unrealized PnL</th><th>Status</th><th>Managed By</th><th>Opened At</th></tr></thead><tbody className="divide-y divide-white/10">{openPositions.map((p) => <tr key={p.id} className="text-purple-50"><td className="py-3">{p.symbol}</td><td>{p.side}</td><td>{num(p.qty)}</td><td>{num(p.avg_entry_price)}</td><td>{num(p.current_price)}</td><td>{num(p.stop_loss)}</td><td>{num(p.target)}</td><td>{p.partial_exit_enabled ? `${num(p.partial_exit_at_r)}R` : "—"}</td><td>{p.partial_exit_enabled ? `${(Number(p.partial_exit_percent || 0) * 100).toFixed(0)}%` : "—"}</td><td>{p.partial_status || "DISABLED"}</td><td>{num(p.planned_runner_size)}</td><td>{formatMoney(p.unrealized_pnl, currency)}</td><td>{p.status}</td><td>{p.managed_by || "Broker SL/TP Sync"}</td><td>{openedAtDisplay(p)}</td></tr>)}</tbody></table></div>}
       </GlassCard>
@@ -978,7 +978,7 @@ export default function LiveDeploymentDetailPage() {
                   <h2 className="text-xl font-bold text-white">Dry Test Details</h2>
                   <p className="text-sm text-purple-200">Final simulated action: <span className="font-semibold text-cyan-100">{fullDryTest.final_action}</span></p>
                 </div>
-                <Badge className={fullDryTest.success ? "border-lime-400/30 bg-lime-400/20 text-lime-100" : "border-red-400/30 bg-red-400/20 text-red-100"}>{fullDryTest.success ? "PASSED" : "REJECTED"}</Badge>
+                <Badge className={fullDryTest.success ? "border-emerald-400/30 bg-emerald-400/20 text-emerald-100" : "border-red-400/30 bg-red-400/20 text-red-100"}>{fullDryTest.success ? "PASSED" : "REJECTED"}</Badge>
               </div>
               <div className="grid grid-cols-1 gap-2 lg:grid-cols-2">
                 {(fullDryTest.steps || []).map((step, index) => (
@@ -986,7 +986,7 @@ export default function LiveDeploymentDetailPage() {
                     <div className="flex items-center gap-2">
                       <ReadinessIcon status={step.status === "PASS" ? "PASS" : step.status === "WARNING" ? "WARNING" : "FAIL"} />
                       <span className="font-semibold text-white">{index + 1}. {step.name}</span>
-                      <Badge className={step.status === "PASS" ? "border-lime-400/30 bg-lime-400/20 text-lime-100" : step.status === "WARNING" ? "border-yellow-400/30 bg-yellow-400/20 text-yellow-100" : "border-red-400/30 bg-red-400/20 text-red-100"}>{step.status}</Badge>
+                      <Badge className={step.status === "PASS" ? "border-emerald-400/30 bg-emerald-400/20 text-emerald-100" : step.status === "WARNING" ? "border-yellow-400/30 bg-yellow-400/20 text-yellow-100" : "border-red-400/30 bg-red-400/20 text-red-100"}>{step.status}</Badge>
                     </div>
                     <p className="mt-1 text-purple-200">{step.message}</p>
                   </div>
@@ -998,7 +998,7 @@ export default function LiveDeploymentDetailPage() {
           <GlassCard className="mb-6 p-6" hoverEffect={false}>
             <div className="flex min-w-0 flex-col justify-between gap-3 lg:flex-row lg:items-center">
               <div className="min-w-0">
-                <h2 className="text-xl font-bold text-lime-300">Market Data Snapshot</h2>
+                <h2 className="text-xl font-bold text-white">Market Data Snapshot</h2>
                 <p className="mt-1 text-sm text-purple-200">Latest closed candles stored from the connected broker for the live strategy runner. No chart and no fake data.</p>
               </div>
               <Button disabled={candleBusy || !["DEMO", "LIVE"].includes(mode) || !broker || broker.status !== "CONNECTED"} onClick={refreshCandles} className="gap-2 bg-cyan-500 text-slate-950 hover:bg-cyan-400"><RefreshCw className="h-4 w-4" /> Refresh Candles</Button>

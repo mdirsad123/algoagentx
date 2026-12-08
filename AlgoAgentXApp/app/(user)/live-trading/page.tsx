@@ -43,12 +43,12 @@ type LiveAccessStatus = {
 
 const extractGateDetail = (error: any): LiveAccessStatus | null => {
   const detail = error?.response?.data?.detail;
-  if (detail && typeof detail === "object" && detail.code === "SUBSCRIPTION_REQUIRED") {
+  if (detail && typeof detail === "object" && ["SUBSCRIPTION_REQUIRED", "UPGRADE_REQUIRED"].includes(String(detail.code || ""))) {
     return {
       allowed: false,
       requires_subscription: true,
       code: detail.code,
-      message: detail.message || "Active subscription required to deploy live strategies.",
+      message: detail.message || (detail.code === "UPGRADE_REQUIRED" ? "Live Trading is available on the Pro plan and above." : "Active subscription required to deploy live strategies."),
       recommended_coupon: detail.recommended_coupon || null,
     };
   }
@@ -64,7 +64,7 @@ const errorMessage = (error: any, fallback: string) => {
 
 function StatusBadge({ status }: { status: string }) {
   const map: Record<string, string> = {
-    RUNNING: "border-lime-400/30 bg-lime-400/20 text-lime-100",
+    RUNNING: "border-emerald-400/30 bg-emerald-400/20 text-emerald-100",
     PAUSED: "border-yellow-400/30 bg-yellow-400/20 text-yellow-100",
     STOPPED: "border-slate-400/30 bg-slate-400/20 text-slate-100",
     ERROR: "border-red-400/30 bg-red-400/20 text-red-100",
@@ -186,16 +186,16 @@ export default function LiveTradingPage() {
         title="Live Trading"
         subtitle="Monitor DEMO and approved LIVE broker deployments."
         actions={accessStatus?.allowed === false ? (
-          <Button onClick={() => setShowSubscribeModal(true)} className="gap-2 border-0 bg-gradient-to-r from-fuchsia-500 to-blue-500 text-white hover:from-fuchsia-400 hover:to-blue-400"><Plus className="h-4 w-4" />New Deployment</Button>
+          <Button onClick={() => setShowSubscribeModal(true)} className="gap-2 border-0 bg-gradient-to-r from-brand-purple to-brand-violet text-white hover:brightness-110"><Plus className="h-4 w-4" />New Deployment</Button>
         ) : (
-          <Link href="/live-trading/new"><Button className="gap-2 border-0 bg-gradient-to-r from-lime-400 to-emerald-500 text-slate-950 hover:from-lime-300 hover:to-emerald-400"><Plus className="h-4 w-4" />New Deployment</Button></Link>
+          <Link href="/live-trading/new"><Button className="gap-2 border-0 bg-gradient-to-r from-brand-purple to-brand-violet text-white hover:brightness-110"><Plus className="h-4 w-4" />New Deployment</Button></Link>
         )}
       />
 
-      <GlassCard className={`mb-6 rounded-3xl border p-5 ${accessStatus?.allowed === false ? "border-amber-300/25 bg-amber-400/10" : "border-lime-300/20 bg-lime-400/10"}`} hoverEffect={false}>
+      <GlassCard className={`mb-6 rounded-3xl border p-5 ${accessStatus?.allowed === false ? "border-amber-300/25 bg-amber-400/10" : "border-emerald-300/20 bg-emerald-400/10"}`} hoverEffect={false}>
         <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
           <div className="flex items-start gap-3">
-            {accessStatus?.allowed === false ? <ShieldAlert className="mt-1 h-5 w-5 text-amber-200" /> : <ShieldCheck className="mt-1 h-5 w-5 text-lime-200" />}
+            {accessStatus?.allowed === false ? <ShieldAlert className="mt-1 h-5 w-5 text-amber-200" /> : <ShieldCheck className="mt-1 h-5 w-5 text-emerald-200" />}
             <div>
               <h3 className="font-semibold text-white">{accessStatus?.allowed === false ? "Subscription required for deployment" : "Live trading access enabled"}</h3>
               <p className="mt-1 text-sm text-purple-100/75">
@@ -205,12 +205,12 @@ export default function LiveTradingPage() {
               </p>
             </div>
           </div>
-          {accessStatus?.allowed === false && <Button onClick={() => router.push("/pricing")} className="rounded-xl bg-gradient-to-r from-fuchsia-500 to-blue-500 text-white">View Plans</Button>}
+          {accessStatus?.allowed === false && <Button onClick={() => router.push("/pricing")} className="rounded-xl bg-gradient-to-r from-brand-purple to-brand-violet text-white">View Plans</Button>}
         </div>
       </GlassCard>
 
       <div className="mb-6 grid grid-cols-1 gap-4 md:grid-cols-5">
-        <GlassCard className="p-5"><p className="text-sm text-purple-200">Running deployments</p><p className="mt-2 text-3xl font-bold text-lime-300">{summary.running}</p></GlassCard>
+        <GlassCard className="p-5"><p className="text-sm text-purple-200">Running deployments</p><p className="mt-2 text-3xl font-bold text-emerald-300">{summary.running}</p></GlassCard>
         <GlassCard className="p-5"><p className="text-sm text-purple-200">Open positions</p><p className="mt-2 text-3xl font-bold text-white">{summary.openPositions}</p></GlassCard>
         <GlassCard className="p-5"><p className="text-sm text-purple-200">Today PnL</p><p className="mt-2 text-3xl font-bold text-white">{formatMoney(summary.todayPnl, summary.currency)}</p></GlassCard>
         <GlassCard className="p-5"><p className="text-sm text-purple-200">Signals today</p><p className="mt-2 text-3xl font-bold text-white">{summary.todaySignals}</p></GlassCard>
@@ -229,7 +229,7 @@ export default function LiveTradingPage() {
                 key={value}
                 type="button"
                 onClick={() => setDeploymentFilter(value)}
-                className={`rounded-xl px-4 py-2 text-sm font-medium transition ${deploymentFilter === value ? "bg-lime-400 text-slate-950 shadow-lg shadow-lime-950/20" : "text-purple-100 hover:bg-white/10 hover:text-white"}`}
+                className={`rounded-xl px-4 py-2 text-sm font-medium transition ${deploymentFilter === value ? "bg-brand-purple text-white shadow-lg shadow-emerald-950/20" : "text-purple-100 hover:bg-white/10 hover:text-white"}`}
               >
                 {label} <span className="ml-1 opacity-70">({filterCounts[value]})</span>
               </button>
@@ -251,13 +251,13 @@ export default function LiveTradingPage() {
                   <td className="px-4 py-4">{strategyName(deployment.strategy_id)}</td>
                   <td className="px-4 py-4">{deployment.instrument}</td>
                   <td className="px-4 py-4">{deployment.timeframe}</td>
-                  <td className="px-4 py-4"><div className="flex flex-wrap items-center gap-1.5"><Badge className={deployment.mode === "PAPER" ? "border-amber-400/30 bg-amber-400/20 text-amber-100" : "border-cyan-400/30 bg-cyan-400/20 text-cyan-100"}>{deployment.mode === "PAPER" ? "PAPER Deprecated" : deployment.mode}</Badge>{deployment.account_policy_type === "FUNDED" ? <Badge className="border-lime-400/30 bg-lime-400/20 text-lime-100">FUNDED</Badge> : <Badge className="border-slate-400/30 bg-slate-400/15 text-slate-100">STANDARD</Badge>}</div>{deployment.account_policy_type === "FUNDED" && <div className="mt-1 text-[11px] text-lime-200">{sm?.funded?.guard?.status || "Guard pending"}{deployment.funded_phase_number ? ` · Phase ${deployment.funded_phase_number}` : ""}</div>}</td>
+                  <td className="px-4 py-4"><div className="flex flex-wrap items-center gap-1.5"><Badge className={deployment.mode === "PAPER" ? "border-amber-400/30 bg-amber-400/20 text-amber-100" : "border-cyan-400/30 bg-cyan-400/20 text-cyan-100"}>{deployment.mode === "PAPER" ? "PAPER Deprecated" : deployment.mode}</Badge>{deployment.account_policy_type === "FUNDED" ? <Badge className="border-emerald-400/30 bg-emerald-400/20 text-emerald-100">FUNDED</Badge> : <Badge className="border-slate-400/30 bg-slate-400/15 text-slate-100">STANDARD</Badge>}</div>{deployment.account_policy_type === "FUNDED" && <div className="mt-1 text-[11px] text-emerald-200">{sm?.funded?.guard?.status || "Guard pending"}{deployment.funded_phase_number ? ` · Phase ${deployment.funded_phase_number}` : ""}</div>}</td>
                   <td className="px-4 py-4"><StatusBadge status={deployment.status} /></td>
                   <td className="px-4 py-4">{sm?.broker ? `${sm.broker.account_label || "Broker"} (${sm.broker.status || "—"})` : "—"}</td>
                   <td className="px-4 py-4">{formatMoney(sm?.metrics?.today_pnl, rowCurrency)}</td>
-                  <td className="px-4 py-4"><Badge title={`Next scheduled run: ${date(deployment.next_run_at)}`} className={deployment.auto_runner_enabled ? "border-lime-400/30 bg-lime-400/20 text-lime-100" : "border-slate-400/30 bg-slate-400/20 text-slate-100"}>{deployment.auto_runner_enabled ? "ON" : "OFF"}</Badge><div className="mt-1 text-xs text-purple-300">{date(deployment.last_processed_candle_time)}</div></td>
+                  <td className="px-4 py-4"><Badge title={`Next scheduled run: ${date(deployment.next_run_at)}`} className={deployment.auto_runner_enabled ? "border-emerald-400/30 bg-emerald-400/20 text-emerald-100" : "border-slate-400/30 bg-slate-400/20 text-slate-100"}>{deployment.auto_runner_enabled ? "ON" : "OFF"}</Badge><div className="mt-1 text-xs text-purple-300">{date(deployment.last_processed_candle_time)}</div></td>
                   <td className="px-4 py-4">{date(deployment.last_signal_at)}</td>
-                  <td className="w-[420px] min-w-[420px] px-4 py-4"><div className="flex flex-nowrap items-center justify-end gap-2 whitespace-nowrap"><Button size="sm" disabled={busyId === deployment.id || deployment.mode === "PAPER"} onClick={() => runAction(deployment.id, "start")} className="h-8 gap-1 px-3 bg-lime-500 text-slate-950 hover:bg-lime-400"><Play className="h-3.5 w-3.5" />Start</Button><Button size="sm" disabled={busyId === deployment.id} onClick={() => runAction(deployment.id, "pause")} className="h-8 gap-1 px-3 bg-yellow-500 text-slate-950 hover:bg-yellow-400"><Pause className="h-3.5 w-3.5" />Pause</Button><Button size="sm" disabled={busyId === deployment.id} onClick={() => runAction(deployment.id, "stop")} variant="outline" className="h-8 gap-1 px-3 border-red-400/30 bg-red-500/10 text-red-100 hover:bg-red-500/20"><Square className="h-3.5 w-3.5" />Stop</Button><Link href={`/live-trading/${deployment.id}`}><Button size="sm" variant="outline" className="h-8 gap-1 px-3 border-white/10 bg-white/5 text-white hover:bg-white/10"><Eye className="h-3.5 w-3.5" />View</Button></Link>{deleteAllowed && <Button size="sm" disabled={busyId === deployment.id} onClick={() => setDeleteTarget(deployment)} variant="outline" className="h-8 gap-1 px-3 border-red-400/30 bg-red-500/10 text-red-100 hover:bg-red-500/20"><Trash2 className="h-3.5 w-3.5" />Delete</Button>}</div></td>
+                  <td className="w-[420px] min-w-[420px] px-4 py-4"><div className="flex flex-nowrap items-center justify-end gap-2 whitespace-nowrap"><Button size="sm" disabled={busyId === deployment.id || deployment.mode === "PAPER"} onClick={() => runAction(deployment.id, "start")} className="h-8 gap-1 px-3 bg-brand-purple text-white hover:bg-brand-violet"><Play className="h-3.5 w-3.5" />Start</Button><Button size="sm" disabled={busyId === deployment.id} onClick={() => runAction(deployment.id, "pause")} className="h-8 gap-1 px-3 bg-yellow-500 text-slate-950 hover:bg-yellow-400"><Pause className="h-3.5 w-3.5" />Pause</Button><Button size="sm" disabled={busyId === deployment.id} onClick={() => runAction(deployment.id, "stop")} variant="outline" className="h-8 gap-1 px-3 border-red-400/30 bg-red-500/10 text-red-100 hover:bg-red-500/20"><Square className="h-3.5 w-3.5" />Stop</Button><Link href={`/live-trading/${deployment.id}`}><Button size="sm" variant="outline" className="h-8 gap-1 px-3 border-white/10 bg-white/5 text-white hover:bg-white/10"><Eye className="h-3.5 w-3.5" />View</Button></Link>{deleteAllowed && <Button size="sm" disabled={busyId === deployment.id} onClick={() => setDeleteTarget(deployment)} variant="outline" className="h-8 gap-1 px-3 border-red-400/30 bg-red-500/10 text-red-100 hover:bg-red-500/20"><Trash2 className="h-3.5 w-3.5" />Delete</Button>}</div></td>
                 </tr>;
               })}</tbody>
             </table>
@@ -269,7 +269,7 @@ export default function LiveTradingPage() {
 
       {deleteTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-3xl border border-red-400/20 bg-gradient-to-br from-slate-950 via-purple-950 to-slate-900 p-6 shadow-2xl shadow-red-950/30">
+          <div className="w-full max-w-md rounded-3xl border border-red-400/20 bg-gradient-to-br from-navy-950 via-navy-900 to-navy-950 p-6 shadow-2xl shadow-red-950/30">
             <div className="flex items-start gap-3">
               <div className="rounded-2xl bg-red-500/20 p-3 text-red-100"><AlertTriangle className="h-6 w-6" /></div>
               <div>
@@ -287,9 +287,9 @@ export default function LiveTradingPage() {
 
       {showSubscribeModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-lg rounded-3xl border border-white/10 bg-gradient-to-br from-slate-950 via-purple-950 to-slate-900 p-6 shadow-2xl shadow-fuchsia-950/40">
+          <div className="w-full max-w-lg rounded-3xl border border-white/10 bg-gradient-to-br from-navy-950 via-navy-900 to-navy-950 p-6 shadow-2xl shadow-black/40">
             <div className="flex items-start gap-3">
-              <div className="rounded-2xl bg-fuchsia-500/20 p-3 text-fuchsia-100"><ShieldAlert className="h-6 w-6" /></div>
+              <div className="rounded-2xl bg-purple-500/20 p-3 text-purple-100"><ShieldAlert className="h-6 w-6" /></div>
               <div>
                 <h2 className="text-2xl font-bold text-white">Subscription required</h2>
                 <p className="mt-2 text-sm leading-6 text-purple-100/80">
@@ -301,9 +301,9 @@ export default function LiveTradingPage() {
             <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:justify-end">
               <Button variant="outline" onClick={() => setShowSubscribeModal(false)} className="border-white/10 bg-white/5 text-white hover:bg-white/10">Cancel</Button>
               {accessStatus?.recommended_coupon && (
-                <Button onClick={() => router.push(`/billing/checkout?type=subscription&plan=PRO&period=MONTHLY&coupon=${encodeURIComponent(accessStatus.recommended_coupon || "")}`)} className="bg-gradient-to-r from-lime-400 to-emerald-500 text-slate-950">Apply Coupon</Button>
+                <Button onClick={() => router.push(`/billing/checkout?type=subscription&plan=PRO&period=MONTHLY&coupon=${encodeURIComponent(accessStatus.recommended_coupon || "")}`)} className="bg-gradient-to-r from-brand-purple to-brand-violet text-slate-950">Apply Coupon</Button>
               )}
-              <Button onClick={() => router.push("/pricing")} className="bg-gradient-to-r from-fuchsia-500 to-blue-500 text-white">View Plans</Button>
+              <Button onClick={() => router.push("/pricing")} className="bg-gradient-to-r from-brand-purple to-brand-violet text-white">View Plans</Button>
             </div>
           </div>
         </div>

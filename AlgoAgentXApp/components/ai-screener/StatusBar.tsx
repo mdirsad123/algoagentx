@@ -130,7 +130,7 @@ export function StatusBar({ onRefresh }: StatusBarProps) {
             <button
               onClick={fetchStatus}
               disabled={loading}
-              className="text-sm text-primary hover:text-primary/80 disabled:opacity-50"
+              className="text-sm text-violet-300 hover:text-violet-300/80 disabled:opacity-50"
             >
               {loading ? 'Refreshing...' : 'Refresh Now'}
             </button>

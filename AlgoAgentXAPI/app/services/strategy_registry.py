@@ -85,6 +85,14 @@ def resolve_strategy(strategy_id: str | None, strategy_name: str | None, db_para
     source_code = str(db_params.get("source_code") or "").strip()
     engine_mode = str(db_params.get("engine_mode") or "").strip().upper()
 
+    # User-authored (untrusted) code must never be loaded in-process: live trading,
+    # admin sandbox and previews all resolve through here. Backtests use the isolated
+    # sandbox path in BacktestService._get_strategy_details instead.
+    if engine_mode == "USER_SANDBOX":
+        raise ValueError(
+            f"'{strategy_name or strategy_id}' is a user-authored strategy; it runs only in the isolated backtest sandbox."
+        )
+
     # DB-attached source code is authoritative. Admin-created, duplicated, and
     # versioned strategies must execute the exact code stored on that Strategy
     # row in both backtest and live trading. Never silently fall back to a

@@ -199,7 +199,7 @@ class AnnouncementsFetcher:
     
     async def fetch_all_exchanges(self, symbol: str, limit: int = 10) -> List[Dict[str, Any]]:
         """Fetch announcements from all exchanges"""
-        if not settings.AI_SCREENER_ENABLED:
+        if not settings.ai_screener_enabled:
             logger.info("AI Screener is disabled")
             return []
         

@@ -97,7 +97,7 @@ export function AdminTable<T>({
         </div>
       </div>
 
-      <div className="admin-table-scroll rounded-2xl border border-white/10 bg-white/[0.04] shadow-xl shadow-purple-950/20 backdrop-blur-xl">
+      <div className="admin-table-scroll rounded-2xl border border-white/10 bg-white/[0.04] shadow-xl shadow-black/20 backdrop-blur-xl">
         <Table className="admin-data-table">
           <TableHeader>
             <TableRow>

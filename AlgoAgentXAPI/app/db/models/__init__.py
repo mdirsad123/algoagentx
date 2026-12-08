@@ -1,8 +1,11 @@
 from .users import User
+from .user_feature_access import UserFeatureAccess, UserFeatureAccessAudit, FeatureAccessGlobalSetting, FeatureAccessGlobalAudit
+from .user_starter_credit_grants import UserStarterCreditGrant
 from .password_reset_tokens import PasswordResetToken
 from .admin_login_otp import AdminLoginOtp
+from .email_verification_tokens import EmailVerificationToken
 from .instruments import AssetClass, Timeframe, Instrument
-from .strategies import Strategy, StrategyRuntimePreset, StrategyAsset
+from .strategies import Strategy, StrategyRuntimePreset, StrategyAsset, StrategyVerification
 from .live_strategy_registry import LiveStrategyRevision, LiveStrategyRuntime, LiveStrategyCheckpoint
 from .market_data import MarketData
 from .market_data_sync import MarketDataSyncConfig, MarketDataFeedCandle, MarketDataSyncRun, MarketDataSyncBatch, MarketDataCanonicalProvenance
@@ -22,7 +25,19 @@ from .strategy_requests import StrategyRequest, StrategyRequestAttachment
 from .screener_news import ScreenerNews
 from .screener_announcements import ScreenerAnnouncements
 from .screener_runs import ScreenerRuns
-from .support_tickets import SupportTicket, SupportTicketMessage, SupportTicketAttachment, SupportTicketReply
+from .support_tickets import SupportTicket, SupportTicketMessage, SupportTicketAttachment, SupportTicketReply, SupportTicketInternalNote, SupportTicketEvent
+from .support_ai import SupportAIConversation, SupportAIMessage
+from .ai_usage import AIUsageLog, AIUsageStatus
+from .admin_copilot import AdminAISettings, AdminCopilotUsage, CopilotUsageStatus
+from .knowledge_base import (
+    AdminAuditLog,
+    AIQualityFeedback,
+    AIReviewItem,
+    KnowledgeArticle,
+    KnowledgeArticleVersion,
+    KnowledgeGapSuggestion,
+)
+from .backtest_ai_analysis import BacktestAIAnalysis, BacktestAIAnalysisStatus
 from .backtest_pricing_rule_sets import BacktestPricingRuleSet
 from .billing_orders import BillingOrder
 from .billing_webhook_events import BillingWebhookEvent
@@ -73,14 +88,21 @@ from .alerts import PriceAlert, AlertEvent, NotificationDelivery, UserNotificati
 
 __all__ = [
     "User",
+    "UserFeatureAccess",
+    "UserFeatureAccessAudit",
+    "FeatureAccessGlobalSetting",
+    "FeatureAccessGlobalAudit",
+    "UserStarterCreditGrant",
     "PasswordResetToken",
     "AdminLoginOtp",
+    "EmailVerificationToken",
     "AssetClass",
     "Timeframe",
     "Instrument",
     "Strategy",
     "StrategyRuntimePreset",
     "StrategyAsset",
+    "StrategyVerification",
     "LiveStrategyRevision",
     "LiveStrategyRuntime",
     "LiveStrategyCheckpoint",
@@ -107,6 +129,23 @@ __all__ = [
     "SupportTicketMessage",
     "SupportTicketAttachment",
     "SupportTicketReply",
+    "SupportTicketInternalNote",
+    "SupportTicketEvent",
+    "SupportAIConversation",
+    "SupportAIMessage",
+    "AIUsageLog",
+    "AdminAISettings",
+    "AdminCopilotUsage",
+    "CopilotUsageStatus",
+    "AdminAuditLog",
+    "AIQualityFeedback",
+    "AIReviewItem",
+    "KnowledgeArticle",
+    "KnowledgeArticleVersion",
+    "KnowledgeGapSuggestion",
+    "AIUsageStatus",
+    "BacktestAIAnalysis",
+    "BacktestAIAnalysisStatus",
     "BacktestPricingRuleSet",
     "BillingOrder",
     "BillingWebhookEvent",

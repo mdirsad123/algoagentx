@@ -39,9 +39,10 @@ const getCookieValue = (name: string): string | undefined => {
   return match ? decodeURIComponent(match[1]) : undefined;
 };
 
+// The session cookie is HttpOnly; the CSRF cookie (or cached profile) shows a session exists.
 const hasAuthToken = (): boolean => {
   if (typeof window === "undefined") return false;
-  return Boolean(localStorage.getItem("access_token") || getCookieValue("accessToken"));
+  return Boolean(getCookieValue("aax_csrf") || sessionStorage.getItem("aax_csrf_token") || localStorage.getItem("currentUser"));
 };
 
 export const UserProvider: React.FC<UserProviderProps> = ({ children }) => {

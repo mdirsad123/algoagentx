@@ -14,6 +14,17 @@ export interface BillingPublicSettings {
     card: boolean;
     crypto: boolean;
   };
+  /** Single admin-configured custom top-up formula: credits = floor(USD x credits_per_usd). */
+  custom_topup?: { enabled: boolean; credits_per_usd: number; min_usd: number; max_usd: number };
+}
+
+export interface PlanChangeInfo {
+  type: "new" | "renewal" | "upgrade" | "downgrade";
+  allowed: boolean;
+  current_plan?: string;
+  current_billing_period?: string;
+  current_period_end?: string | null;
+  message?: string;
 }
 
 export interface CheckoutPreviewRequest {
@@ -21,6 +32,8 @@ export interface CheckoutPreviewRequest {
   plan_code?: string;
   billing_period?: string;
   credit_amount?: number;
+  /** Custom wallet top-up amount in USD (max 2 decimals); credits are computed server-side. */
+  custom_amount_usd?: string;
   pack_code?: string;
   coupon_code?: string | null;
   payment_method: PaymentMethod;
@@ -79,7 +92,9 @@ export interface CheckoutPreviewResponse {
     included_credits: number;
     price_usd: number;
     features?: Record<string, any>;
+    plan_change?: PlanChangeInfo;
   } | null;
+  custom_topup?: boolean;
   base_currency: "USD";
   subtotal_usd: number;
   coupon_code?: string | null;

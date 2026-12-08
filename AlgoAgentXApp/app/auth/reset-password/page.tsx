@@ -2,13 +2,14 @@
 
 import React, { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import Image from 'next/image'
 import { Eye, EyeOff, Lock } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import axiosInstance from '@/lib/axios'
 import { useToast } from '@/components/shared/toast'
 import AuthShell from '@/components/auth/AuthShell'
+import { AlgoAgentXIcon } from '@/components/branding/AlgoAgentXLogo'
+import { newPasswordSchema } from '@/lib/auth/password-policy'
 
 export default function ResetPasswordPage() {
   const router = useRouter()
@@ -25,6 +26,8 @@ export default function ResetPasswordPage() {
   useEffect(() => {
     const searchParams = new URLSearchParams(window.location.search)
     setToken(searchParams.get('token') || '')
+    // Keep the one-time token out of browser history and Referer headers.
+    window.history.replaceState(null, '', window.location.pathname)
   }, [])
 
   const submit = async (event: React.FormEvent) => {
@@ -32,7 +35,8 @@ export default function ResetPasswordPage() {
     setError('')
 
     if (!token) return setError('Reset token is missing or invalid.')
-    if (password.length < 8) return setError('Password must be at least 8 characters.')
+    const policy = newPasswordSchema.safeParse(password)
+    if (!policy.success) return setError(policy.error.issues[0]?.message || 'Password does not meet the requirements.')
     if (password !== confirm) return setError('Passwords do not match.')
 
     setLoading(true)
@@ -53,35 +57,29 @@ export default function ResetPasswordPage() {
   }
 
   const inputClass =
-    'h-12 w-full rounded-xl border-white/15 bg-white/10 pl-11 pr-12 text-white placeholder:text-purple-200/60'
+    'h-12 w-full rounded-xl border-white/[0.12] bg-navy-950/60 pl-11 pr-12 text-white placeholder:text-ink-muted'
 
   return (
     <AuthShell>
-      <div className="min-h-screen w-full flex items-center justify-center p-5 bg-gradient-to-br from-slate-950 via-purple-950 to-slate-950">
-        <div className="w-full max-w-md rounded-3xl border border-white/15 bg-white/10 p-6 sm:p-8 shadow-2xl backdrop-blur-2xl">
+      <div className="min-h-screen w-full flex items-center justify-center p-5 aax-auth-bg">
+        <div className="w-full max-w-md rounded-3xl border border-white/[0.08] bg-navy-800/90 p-6 shadow-elevated backdrop-blur-xl sm:p-8">
           <div className="mb-7 text-center">
-            <Image
-              src="/images/algoagentx_icon.jpeg"
-              alt="AlgoAgentX"
-              width={82}
-              height={82}
-              className="mx-auto mb-4 rounded-xl"
-            />
+            <AlgoAgentXIcon alt="AlgoAgentX" size={82} className="mx-auto mb-4 rounded-xl" />
 
-            <h1 className="text-2xl font-bold gradient-text">Reset Password</h1>
-            <p className="mt-2 text-sm text-purple-100">
+            <h1 className="text-2xl font-bold text-white">Reset Password</h1>
+            <p className="mt-2 text-sm text-ink-secondary">
               Create a new secure password for your account.
             </p>
           </div>
 
           <form onSubmit={submit} className="space-y-5">
             <div>
-              <label className="mb-2 block text-sm font-semibold text-purple-100">
+              <label className="mb-2 block text-sm font-medium text-slate-200">
                 New Password
               </label>
 
               <div className="relative">
-                <Lock className="absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-purple-200/80" />
+                <Lock className="absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
 
                 <Input
                   type={showPassword ? 'text' : 'password'}
@@ -94,7 +92,7 @@ export default function ResetPasswordPage() {
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
-                  className="absolute right-4 top-1/2 -translate-y-1/2 text-purple-200"
+                  className="absolute right-4 top-1/2 -translate-y-1/2 text-violet-300"
                 >
                   {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
                 </button>
@@ -102,12 +100,12 @@ export default function ResetPasswordPage() {
             </div>
 
             <div>
-              <label className="mb-2 block text-sm font-semibold text-purple-100">
+              <label className="mb-2 block text-sm font-medium text-slate-200">
                 Confirm Password
               </label>
 
               <div className="relative">
-                <Lock className="absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-purple-200/80" />
+                <Lock className="absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
 
                 <Input
                   type={showConfirm ? 'text' : 'password'}
@@ -120,7 +118,7 @@ export default function ResetPasswordPage() {
                 <button
                   type="button"
                   onClick={() => setShowConfirm(!showConfirm)}
-                  className="absolute right-4 top-1/2 -translate-y-1/2 text-purple-200"
+                  className="absolute right-4 top-1/2 -translate-y-1/2 text-violet-300"
                 >
                   {showConfirm ? <EyeOff size={18} /> : <Eye size={18} />}
                 </button>
@@ -135,7 +133,7 @@ export default function ResetPasswordPage() {
 
             <Button
               disabled={loading}
-              className="h-12 w-full rounded-xl bg-gradient-to-r from-fuchsia-500 to-purple-500 font-semibold text-white"
+              className="h-12 w-full rounded-xl bg-gradient-to-r from-brand-purple to-brand-violet font-semibold text-white shadow-glow hover:brightness-110"
             >
               {loading ? 'Resetting…' : 'Reset Password'}
             </Button>
@@ -143,7 +141,7 @@ export default function ResetPasswordPage() {
 
           <a
             href="/auth/login"
-            className="mt-6 block text-center text-sm font-semibold text-purple-200 hover:text-white"
+            className="mt-6 block text-center text-sm font-semibold text-violet-300 hover:text-white"
           >
             Back to Login
           </a>

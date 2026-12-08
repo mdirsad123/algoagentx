@@ -4,50 +4,34 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { usePathname, useRouter } from 'next/navigation'
 import { LoadingSkeleton } from '@/components/ui/loading-skeleton'
 import { clearAuthSession } from '@/lib/auth/session'
+import axiosInstance from '@/lib/axios'
 
 type Props = {
   children: React.ReactNode
   requireAdmin?: boolean
 }
 
-function getCookie(name: string): string | null {
-  if (typeof document === 'undefined') return null
-  const m = document.cookie.match(new RegExp('(?:^|; )' + name + '=([^;]+)'))
-  return m ? decodeURIComponent(m[1]) : null
+type VerifiedSession = { role: 'admin' | 'user' }
+
+// One server check shared by gates mounted in the same page load (re-checked after 30 s).
+let cached: { at: number; promise: Promise<VerifiedSession | null> } | null = null
+
+function verifySession(): Promise<VerifiedSession | null> {
+  const now = Date.now()
+  if (cached && now - cached.at < 30_000) return cached.promise
+  const promise = axiosInstance
+    .get('/api/v1/auth/me')
+    .then((res) => ({ role: res.data?.user?.role === 'admin' ? 'admin' : 'user' }) as VerifiedSession)
+    .catch(() => null)
+  cached = { at: now, promise }
+  return promise
 }
 
-function getToken(): string | null {
-  return getCookie('accessToken') || (typeof window !== 'undefined' ? localStorage.getItem('access_token') : null)
-}
-
-function decodeJwtPayload(token: string): Record<string, any> | null {
-  try {
-    const part = token.split('.')[1]
-    if (!part) return null
-    const normalized = part.replace(/-/g, '+').replace(/_/g, '/')
-    const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), '=')
-    return JSON.parse(window.atob(padded))
-  } catch {
-    return null
-  }
-}
-
-function isTokenExpired(token: string): boolean {
-  const payload = decodeJwtPayload(token)
-  if (!payload?.exp) return false
-  return Number(payload.exp) * 1000 <= Date.now() + 5000
-}
-
-function getStoredRole(): string {
-  const storedUser = typeof window !== 'undefined' ? localStorage.getItem('currentUser') : null
-  if (storedUser) {
-    try {
-      return String(JSON.parse(storedUser)?.role || '').toLowerCase()
-    } catch {}
-  }
-  return String(getCookie('loggedinuserroleid') || getCookie('loggedinuserrole') || '').toLowerCase()
-}
-
+/**
+ * Client-side route gate. Roles come from the API (`/auth/me`), never from cookies or
+ * localStorage, so editing those cannot unlock the admin workspace. The API enforces
+ * authorization on every request regardless.
+ */
 export default function AuthGate({ children, requireAdmin = false }: Props) {
   const router = useRouter()
   const pathname = usePathname()
@@ -60,42 +44,45 @@ export default function AuthGate({ children, requireAdmin = false }: Props) {
   }, [pathname, requireAdmin])
 
   useEffect(() => {
-    const token = getToken()
-    if (!token || isTokenExpired(token)) {
-      clearAuthSession()
-      router.replace(loginRedirect)
-      return
+    let cancelled = false
+    // The session cookie is HttpOnly, so only the API can say whether it is valid.
+    verifySession().then((session) => {
+      if (cancelled) return
+      if (!session) {
+        cached = null
+        clearAuthSession()
+        router.replace(loginRedirect)
+        return
+      }
+      const isAdmin = session.role === 'admin'
+
+      if (requireAdmin && !isAdmin) {
+        router.replace('/dashboard')
+        return
+      }
+      if (!requireAdmin && isAdmin && pathname && !pathname.startsWith('/admin')) {
+        router.replace('/admin/dashboard')
+        return
+      }
+      if (requireAdmin && pathname && !pathname.startsWith('/admin') && pathname !== '/auth/admin-login') {
+        router.replace('/admin/dashboard')
+        return
+      }
+      setReady(true)
+    })
+    return () => {
+      cancelled = true
     }
-
-    const role = getStoredRole()
-    const isAdmin = role === 'admin' || role === '1'
-
-    if (requireAdmin && !isAdmin) {
-      router.replace('/dashboard')
-      return
-    }
-
-    if (!requireAdmin && isAdmin && pathname && !pathname.startsWith('/admin')) {
-      router.replace('/admin/dashboard')
-      return
-    }
-
-    if (requireAdmin && pathname && !pathname.startsWith('/admin') && pathname !== '/auth/admin-login') {
-      router.replace('/admin/dashboard')
-      return
-    }
-
-    setReady(true)
   }, [loginRedirect, pathname, requireAdmin, router])
 
   if (!ready) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-gradient-to-br from-[#120826] via-[#4a178f] to-[#1a2448]">
+      <div className="aax-app-bg flex min-h-screen items-center justify-center">
         <div className="space-y-4 text-center">
           <LoadingSkeleton className="mx-auto h-12 w-48 rounded" />
           <LoadingSkeleton className="mx-auto h-4 w-64 rounded" />
           <div className="flex justify-center">
-            <LoadingSkeleton className="h-8 w-8 rounded-full animate-spin border-2 border-gray-300 border-t-purple-600" />
+            <LoadingSkeleton className="h-8 w-8 rounded-full animate-spin border-2 border-white/15 border-t-brand-violet" />
           </div>
         </div>
       </div>

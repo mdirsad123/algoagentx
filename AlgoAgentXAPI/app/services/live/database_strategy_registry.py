@@ -147,6 +147,9 @@ async def bind_deployment(db: AsyncSession, deployment_id: UUID, *, runtime_conf
     parameters = row["parameters"] or {}
     if not isinstance(parameters, dict):
         raise IncrementalContractError("Database strategy parameters must be an object")
+    if str(parameters.get("engine_mode") or "").upper() == "USER_SANDBOX":
+        # User-authored code is untrusted and is never loaded by live workers.
+        raise IncrementalContractError("User-authored strategies cannot be deployed to live trading")
     source = parameters.get("source_code")
     digest = source_digest(source)
     version = str(parameters.get("strategy_version") or parameters.get("version")

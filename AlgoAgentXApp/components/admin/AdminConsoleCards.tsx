@@ -3,7 +3,7 @@ import { cn } from "@/lib/utils";
 
 export function AdminSectionCard({ children, className = "" }: { children: React.ReactNode; className?: string }) {
   return (
-    <section className={cn("rounded-2xl border border-white/10 bg-white/[0.045] p-4 shadow-xl shadow-purple-950/20 backdrop-blur-xl sm:p-5", className)}>
+    <section className={cn("rounded-2xl border border-white/10 bg-white/[0.045] p-4 shadow-xl shadow-black/20 backdrop-blur-xl sm:p-5", className)}>
       {children}
     </section>
   );

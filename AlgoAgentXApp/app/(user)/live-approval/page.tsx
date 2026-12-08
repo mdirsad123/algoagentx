@@ -17,7 +17,7 @@ const date = (value?: string | null) => formatDateTimeIST(value);
 const errorMessage = (error: any, fallback: string) => typeof error?.response?.data?.detail === "string" ? error.response.data.detail : error?.response?.data?.detail?.message || error?.message || fallback;
 const statusTone = (status?: string | null) => {
   const value = String(status || "").toUpperCase();
-  if (value === "APPROVED" || value === "CONNECTED") return "bg-lime-500/20 text-lime-100 border-lime-400/30";
+  if (value === "APPROVED" || value === "CONNECTED") return "bg-emerald-500/20 text-emerald-100 border-emerald-400/30";
   if (value === "PENDING") return "bg-amber-500/20 text-amber-100 border-amber-400/30";
   if (value === "REJECTED" || value === "REVOKED" || value === "ERROR" || value === "DISCONNECTED") return "bg-red-500/20 text-red-100 border-red-400/30";
   return "bg-white/10 text-purple-100 border-white/10";
@@ -106,7 +106,7 @@ export default function LiveApprovalPage() {
         <div className="space-y-5">
           <GlassCard className="p-6" hoverEffect={false}>
             <div className="flex items-start gap-3">
-              <div className="rounded-2xl bg-lime-400/15 p-3 text-lime-200"><ShieldCheck className="h-6 w-6" /></div>
+              <div className="rounded-2xl bg-emerald-400/15 p-3 text-emerald-200"><ShieldCheck className="h-6 w-6" /></div>
               <div>
                 <h2 className="text-xl font-bold text-white">Approval requirement</h2>
                 <p className="mt-2 text-sm leading-6 text-purple-100/80">Approval unlocks DEMO or LIVE broker deployments depending on broker account mode. LIVE execution requires stricter admin approval, broker connection verification, risk limits, and risk disclaimer acceptance.</p>
@@ -115,12 +115,12 @@ export default function LiveApprovalPage() {
             <div className="mt-5 grid grid-cols-1 gap-3 text-sm md:grid-cols-3 xl:grid-cols-1">
               <div className="rounded-xl border border-white/10 bg-white/5 p-3"><div className="text-purple-300">PAPER</div><div className="font-semibold text-white">No approval needed</div></div>
               <div className="rounded-xl border border-cyan-400/20 bg-cyan-400/10 p-3"><div className="text-cyan-200">DEMO</div><div className="font-semibold text-white">Approved connected demo broker</div></div>
-              <div className="rounded-xl border border-lime-400/20 bg-lime-400/10 p-3"><div className="text-lime-200">LIVE</div><div className="font-semibold text-white">Approved connected live broker</div></div>
+              <div className="rounded-xl border border-emerald-400/20 bg-emerald-400/10 p-3"><div className="text-emerald-200">LIVE</div><div className="font-semibold text-white">Approved connected live broker</div></div>
             </div>
           </GlassCard>
 
           <GlassCard className="p-6" hoverEffect={false}>
-            <div className="mb-4 flex items-center gap-3"><WalletCards className="h-5 w-5 text-lime-300" /><h2 className="text-xl font-bold text-white">Broker account selector</h2></div>
+            <div className="mb-4 flex items-center gap-3"><WalletCards className="h-5 w-5 text-emerald-300" /><h2 className="text-xl font-bold text-white">Broker account selector</h2></div>
             <label className="space-y-2 text-sm text-purple-100">
               <span>Connected broker account</span>
               <select value={brokerId} onChange={(e) => setBrokerId(e.target.value)} className="w-full rounded-xl border border-white/10 bg-purple-950 px-3 py-3 text-white outline-none">
@@ -131,7 +131,7 @@ export default function LiveApprovalPage() {
             {!loading && connectedBrokers.length === 0 && <p className="mt-3 rounded-xl border border-amber-400/25 bg-amber-400/10 p-3 text-sm text-amber-100">Connect broker first. Disconnected brokers cannot be submitted for approval.</p>}
             {selectedBroker && <div className="mt-3 flex flex-wrap gap-2"><Badge className={statusTone(selectedBroker.mode)}>{selectedBroker.mode}</Badge><Badge className={statusTone(selectedBroker.status)}>{selectedBroker.status}</Badge>{existingForBroker?.status && <Badge className={statusTone(existingForBroker.status)}>{existingForBroker.status}</Badge>}</div>}
             {existingForBroker?.status === "PENDING" && <p className="mt-3 rounded-xl border border-amber-400/25 bg-amber-400/10 p-3 text-sm text-amber-100">Approval already pending for this broker.</p>}
-            {existingForBroker?.status === "APPROVED" && <p className="mt-3 rounded-xl border border-lime-400/25 bg-lime-400/10 p-3 text-sm text-lime-100">This broker is already approved for deployment.</p>}
+            {existingForBroker?.status === "APPROVED" && <p className="mt-3 rounded-xl border border-emerald-400/25 bg-emerald-400/10 p-3 text-sm text-emerald-100">This broker is already approved for deployment.</p>}
           </GlassCard>
         </div>
 
@@ -146,11 +146,11 @@ export default function LiveApprovalPage() {
           </div>
           <label className="mt-5 flex items-start gap-3 rounded-xl border border-white/10 bg-white/5 p-4 text-sm text-purple-100"><input className="mt-1" type="checkbox" checked={accepted} onChange={(e) => setAccepted(e.target.checked)} /><span>I accept the broker execution risk disclaimer and understand losses can occur in DEMO or LIVE broker mode.</span></label>
           <div className="mt-5 flex flex-wrap items-center gap-3">
-            <Button disabled={submitDisabled} onClick={submit} className="bg-lime-500 text-slate-950 hover:bg-lime-400">{busy ? "Submitting..." : "Submit Approval Request"}</Button>
-            <Link href="/live-trading/new" className="text-sm font-semibold text-lime-200 underline">Back to deployment form</Link>
+            <Button disabled={submitDisabled} onClick={submit} className="bg-brand-purple text-white hover:bg-brand-violet">{busy ? "Submitting..." : "Submit Approval Request"}</Button>
+            <Link href="/live-trading/new" className="text-sm font-semibold text-emerald-200 underline">Back to deployment form</Link>
           </div>
           {existingForBroker?.status === "PENDING" && <p className="mt-3 flex gap-2 text-sm text-amber-100"><AlertTriangle className="h-4 w-4" />Submit is disabled because approval is already pending for this broker.</p>}
-          {existingForBroker?.status === "APPROVED" && <p className="mt-3 flex gap-2 text-sm text-lime-100"><CheckCircle2 className="h-4 w-4" />Submit is disabled because this broker is already approved.</p>}
+          {existingForBroker?.status === "APPROVED" && <p className="mt-3 flex gap-2 text-sm text-emerald-100"><CheckCircle2 className="h-4 w-4" />Submit is disabled because this broker is already approved.</p>}
         </GlassCard>
       </div>
 

@@ -54,6 +54,13 @@ class SupportTicketAdminUpdate(BaseModel):
 
 class SupportTicketAssign(BaseModel):
     admin_id: Optional[UUID] = None
+    unassign: bool = False
+
+
+class SupportTicketInternalNoteCreate(BaseModel):
+    """Admin-only private note; never shown to the customer."""
+
+    body: str = Field(..., min_length=1, max_length=5000)
 
 
 class SupportTicketAttachmentOut(BaseModel):

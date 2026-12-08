@@ -13,7 +13,8 @@ from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ...core.dependencies import get_current_user, get_db
+from ...core.dependencies import get_current_user, get_db, require_feature
+from ...services.feature_access import FEATURE_BROKERS
 from ...db.models import BrokerAccount, LiveOrder, LivePosition, LivePositionManagementState, MT5Agent, MT5AgentCommand, PriceAlert
 from ...schemas.mt5_agent import MT5AgentCommandOut, MT5AgentCommandResultIn, MT5AgentHeartbeatIn, MT5AgentOrderResultIn, MT5AgentOut, MT5AgentRegisterIn, MT5AgentRegisterOut
 from ...schemas.alerts import MT5QuoteBatchIn
@@ -68,7 +69,7 @@ async def _agent_from_token(db: AsyncSession, token: str) -> MT5Agent:
     return row
 
 
-@router.post("/register", status_code=status.HTTP_201_CREATED)
+@router.post("/register", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_feature(FEATURE_BROKERS))])
 async def register_mt5_agent(payload: MT5AgentRegisterIn, db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
     account = await get_broker_account_or_404(db, payload.broker_account_id, current_user)
     if str(account.broker_code or account.broker_name or "").upper() != "MT5":
@@ -93,7 +94,7 @@ async def register_mt5_agent(payload: MT5AgentRegisterIn, db: AsyncSession = Dep
     return success_response(MT5AgentRegisterOut(agent=MT5AgentOut.model_validate(agent), agent_token=token, message="Copy this token now. It is shown only once.").model_dump(mode="json"), "MT5 Agent token generated")
 
 
-@router.get("/broker-account/{broker_account_id}/status")
+@router.get("/broker-account/{broker_account_id}/status", dependencies=[Depends(require_feature(FEATURE_BROKERS))])
 async def get_agent_status(broker_account_id: UUID, db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
     account = await get_broker_account_or_404(db, broker_account_id, current_user)
     row = (await db.execute(select(MT5Agent).where(MT5Agent.broker_account_id == account.id).order_by(MT5Agent.last_heartbeat_at.desc().nullslast(), MT5Agent.created_at.desc()))).scalars().first()

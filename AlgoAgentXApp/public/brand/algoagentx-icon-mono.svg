@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" color="#1e1b4b" role="img" aria-label="AlgoAgentX">
+  <g stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M23 19v4M31 19v4M23 51v4M35 51v4M11 31h4M11 43h4M43 38h4M43 45h4" stroke-width="3"/>
+    <rect x="16" y="24" width="26" height="26" rx="6" stroke-width="3.25"/>
+    <path d="M21.5 43.5l6-7 5 3.5 7.5-9L52 16" stroke-width="4"/>
+  </g>
+  <circle cx="52" cy="16" r="4.5" fill="currentColor"/>
+</svg>

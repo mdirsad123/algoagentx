@@ -3,17 +3,25 @@
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { ArrowLeft, BarChart3, Download, FileSpreadsheet, FileText, Loader2, Play, SlidersHorizontal, X } from "lucide-react";
+import { ArrowLeft, BarChart3, CalendarDays, Download, FileSpreadsheet, FileText, Loader2, Play, SlidersHorizontal, X } from "lucide-react";
 import { Area, AreaChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { useToast } from "@/components/shared/toast";
+import { AIAnalysisButton } from "@/components/backtest-report/ai-analysis/AIAnalysisButton";
+import { AIAnalysisPanel } from "@/components/backtest-report/ai-analysis/AIAnalysisPanel";
+import { AIUpgradeModal } from "@/components/backtest-report/ai-analysis/AIUpgradeModal";
+import { useBacktestAIAnalysis } from "@/components/backtest-report/ai-analysis/useBacktestAIAnalysis";
+import DailyPnlMonthCalendar, { type DailyPnlCalendarDay } from "@/components/backtest-report/DailyPnlMonthCalendar";
+import { compactMoney } from "@/components/backtest-history/calendar-utils";
 import { backtestsApi, type BacktestDetailResponse, type TradeChartContextResponse } from "@/lib/api/backtests";
 import { formatCurrency as formatMoney, formatNumber as formatDisplayNumber } from "@/lib/formatters";
 import { dateKeyIST, formatChartDateTimeIST, formatDateIST, formatDateTimeIST, parseApiDateTime } from "@/lib/timezone";
 import { parseApiError, formatErrorMessage } from "@/lib/api/error";
+import { CostBreakdownPanel } from "@/components/backtest-history/CostReport";
+import { COST_UNAVAILABLE_MESSAGE, TRADE_COST_CSV_HEADERS, costNumber, costStatusMessage, runCostStatus, runtimeCostsSnapshot, tradeCostCsvValues, tradeHasCosts } from "@/lib/backtest/costReport";
 
 type TradeRow = BacktestDetailResponse["trades"][number];
 
@@ -154,7 +162,7 @@ const EquityTooltip = ({ active, payload, currencySymbol }: { active?: boolean; 
   return (
     <div className="rounded-xl border border-border/50 bg-background/95 px-3 py-2 text-xs shadow-xl backdrop-blur">
       <p className="font-semibold text-foreground">{point.label}</p>
-      <p className="mt-1 text-primary">Equity: {formatCurrency(point.equity, currencySymbol)}</p>
+      <p className="mt-1 text-violet-300">Equity: {formatCurrency(point.equity, currencySymbol)}</p>
       {point.pnl !== null && <p className={point.pnl >= 0 ? "text-emerald-300" : "text-rose-300"}>PnL: {formatCurrency(point.pnl, currencySymbol)}</p>}
     </div>
   );
@@ -466,7 +474,7 @@ function TradeVerificationChart({ context, currencySymbol }: { context: TradeCha
     return (
       <div className="flex h-[340px] items-center justify-center rounded-2xl border border-border/40 bg-background/25 p-6 text-center text-sm text-muted-foreground md:h-[420px] xl:h-[460px]">
         <div>
-          <BarChart3 className="mx-auto mb-3 h-10 w-10 text-primary" />
+          <BarChart3 className="mx-auto mb-3 h-10 w-10 text-violet-300" />
           <p className="font-semibold text-foreground">No candle data found for this trade window.</p>
           <p className="mt-1">Please ensure market data exists for this instrument/timeframe.</p>
         </div>
@@ -475,7 +483,7 @@ function TradeVerificationChart({ context, currencySymbol }: { context: TradeCha
   }
 
   return (
-    <div className="self-start rounded-2xl border border-border/40 bg-[#12071f]/80 p-3 shadow-inner">
+    <div className="self-start rounded-2xl border border-border/40 bg-navy-800/80 p-3 shadow-inner">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2">
         <div className="flex flex-wrap items-center gap-3 text-xs font-semibold text-muted-foreground">
           {legendItems.map(([label, tone]) => (
@@ -490,8 +498,8 @@ function TradeVerificationChart({ context, currencySymbol }: { context: TradeCha
       <svg id="trade-verification-chart-svg" viewBox={`0 0 ${width} ${height}`} className="block h-[340px] w-full md:h-[420px] xl:h-[500px]" role="img" aria-label="Trade candlestick verification chart">
         <defs>
           <linearGradient id="chartBg" x1="0" x2="1" y1="0" y2="1">
-            <stop offset="0%" stopColor="#1e0b34" />
-            <stop offset="100%" stopColor="#37145f" />
+            <stop offset="0%" stopColor="#10162A" />
+            <stop offset="100%" stopColor="#1C2540" />
           </linearGradient>
           <linearGradient id="rewardZone" x1="0" x2="1" y1="0" y2="0">
             <stop offset="0%" stopColor="rgba(52,211,153,0.16)" />
@@ -551,7 +559,7 @@ function TradeVerificationChart({ context, currencySymbol }: { context: TradeCha
           return (
             <g key={line.key}>
               <line x1={padding} x2={width - padding} y1={y} y2={y} stroke={line.color} strokeWidth="1.9" strokeDasharray={line.key === "ENTRY" ? "0" : "8 6"} opacity="0.92" />
-              <rect x={labelX} y={y - 13} width={labelWidth} height="22" rx="11" fill="#160921" opacity="0.88" stroke={line.color} strokeWidth="1" />
+              <rect x={labelX} y={y - 13} width={labelWidth} height="22" rx="11" fill="#0D1224" opacity="0.88" stroke={line.color} strokeWidth="1" />
               <text x={labelX + 10} y={y + 4} fill={line.color} fontSize="11" fontWeight="700">{line.label} {formatNumber(line.value, 2)}</text>
             </g>
           );
@@ -580,7 +588,7 @@ function TradeVerificationChart({ context, currencySymbol }: { context: TradeCha
             <g>
               <line x1={x} x2={x} y1={padding} y2={height - padding} stroke={color} strokeDasharray="3 5" opacity="0.45" />
               <rect x={x - 7} y={y - 7} width="14" height="14" rx="3" fill={color} stroke="#ffffff" strokeWidth="2" />
-              <rect x={labelX} y={labelY - 16} width="70" height="22" rx="11" fill="#160921" stroke={color} strokeWidth="1" />
+              <rect x={labelX} y={labelY - 16} width="70" height="22" rx="11" fill="#0D1224" stroke={color} strokeWidth="1" />
               <text x={labelX + 10} y={labelY} fill={color} fontSize="11" fontWeight="700">{label}</text>
             </g>
           );
@@ -611,6 +619,25 @@ export default function BacktestReportPage() {
   const [chartLoading, setChartLoading] = useState(false);
   const [chartContext, setChartContext] = useState<TradeChartContextResponse | null>(null);
   const [chartError, setChartError] = useState<string | null>(null);
+  // AI analysis: loading reads the saved state only; the model is called only from an explicit click.
+  const aiAnalysis = useBacktestAIAnalysis(backtestId);
+  const [aiPanelOpen, setAiPanelOpen] = useState(false);
+  const [aiConfirmRegenerate, setAiConfirmRegenerate] = useState(false);
+  const [aiUpgradeOpen, setAiUpgradeOpen] = useState(false);
+
+  const openAiPanel = () => {
+    setAiPanelOpen(true);
+    window.requestAnimationFrame(() =>
+      document.getElementById("backtest-ai-analysis")?.scrollIntoView({ behavior: "smooth", block: "start" }),
+    );
+  };
+
+  const runAiAnalysis = async (options: { regenerate?: boolean } = {}) => {
+    openAiPanel();
+    setAiConfirmRegenerate(false);
+    const record = await aiAnalysis.generate(options);
+    if (record) showToast(record.cached ? "Showing your saved AI analysis." : "AI analysis is ready.", "success");
+  };
 
   useEffect(() => {
     if (!backtestId) return;
@@ -662,7 +689,7 @@ export default function BacktestReportPage() {
   };
 
   const downloadChartSnapshot = () => {
-    const svg = document.getElementById("trade-verification-chart-svg") as SVGSVGElement | null;
+    const svg = document.querySelector<SVGSVGElement>("#trade-verification-chart-svg");
     if (!svg || !chartContext?.candles?.length) {
       showToast("Chart snapshot is available after candles load.", "error");
       return;
@@ -684,7 +711,7 @@ export default function BacktestReportPage() {
           showToast("Unable to create chart snapshot.", "error");
           return;
         }
-        ctx.fillStyle = "#12071f";
+        ctx.fillStyle = "#090D1B";
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
         URL.revokeObjectURL(url);
@@ -711,6 +738,8 @@ export default function BacktestReportPage() {
   const shortBacktestId = shortenId(backtestId || summary?.id || "backtest").replace(/[^a-zA-Z0-9-]/g, "");
   const firstTrade = detail?.trades?.[0];
   const runtimeSnapshot = asRecord(summary?.runtime_config_snapshot) || asRecord(firstTrade?.runtime_config_snapshot);
+  const runtimeCosts = runtimeCostsSnapshot(runtimeSnapshot);
+  const tradesHaveCosts = Boolean(detail?.trades?.some((trade) => tradeHasCosts(trade)));
   const instrumentSnapshot = asRecord(summary?.instrument_spec_snapshot) || asRecord(firstTrade?.instrument_spec_snapshot);
   const riskSnapshot = getNestedRecord(runtimeSnapshot, "risk");
   const slTpSnapshot = getNestedRecord(runtimeSnapshot, "sl_tp");
@@ -865,6 +894,18 @@ export default function BacktestReportPage() {
     };
   }, [pnlCalendarRows]);
 
+  const calendarDays = useMemo<DailyPnlCalendarDay[]>(() => {
+    // Merge rows that resolve to the same day so each calendar cell shows one total.
+    const byDay = new Map<string, DailyPnlCalendarDay>();
+    pnlCalendarRows.forEach((row) => {
+      const key = /^\d{4}-\d{2}-\d{2}$/.test(row.date) ? row.date : row.key;
+      const existing = byDay.get(key);
+      if (existing) existing.pnl += row.pnl;
+      else byDay.set(key, { key, pnl: row.pnl, trades: row.tradeCount, wins: row.winCount, losses: row.lossCount });
+    });
+    return Array.from(byDay.values());
+  }, [pnlCalendarRows]);
+
   const exportTradesCsv = () => {
     if (exporting || !backtestId) return;
     if (!detail?.trades?.length) {
@@ -875,7 +916,7 @@ export default function BacktestReportPage() {
       setExporting("csv");
       downloadCsv(
         `backtest-${shortBacktestId}-trades.csv`,
-        ["Entry Time (IST)", "Exit Time (IST)", "Side", "Account Currency", "Quantity Mode", "Lot Size", "Quantity", "Entry Price", "Exit Price", "Stop Loss", "Target / TP", "Risk Amount", "Actual Risk Amount", "Risk Points", "Risk Ticks/Pips", "Reward Points", "Expected Reward Amount", "RR Ratio", "SL Mode", "Position Size Mode", "R Multiple", "PnL", "Final Capital", "Exit Reason", "Signal Reason", "Lifecycle Events"],
+        ["Entry Time (IST)", "Exit Time (IST)", "Side", "Account Currency", "Quantity Mode", "Lot Size", "Quantity", "Entry Price", "Exit Price", "Stop Loss", "Target / TP", "Risk Amount", "Actual Risk Amount", "Risk Points", "Risk Ticks/Pips", "Reward Points", "Expected Reward Amount", "RR Ratio", "SL Mode", "Position Size Mode", "R Multiple", ...TRADE_COST_CSV_HEADERS, "Net PnL", "Final Capital", "Exit Reason", "Signal Reason", "Lifecycle Events"],
         detail.trades.map((trade) => [
           trade.entry_time || "",
           trade.exit_time || "",
@@ -898,6 +939,7 @@ export default function BacktestReportPage() {
           trade.sl_mode || summary?.sl_mode || "",
           trade.position_size_mode || summary?.position_size_mode || "",
           trade.r_multiple ?? "",
+          ...tradeCostCsvValues(trade),
           trade.pnl ?? "",
           numericOrNull((trade as any).final_capital_after_trade) ?? numericOrNull((trade as any).running_capital) ?? numericOrNull((trade as any).capital_after_trade) ?? "",
           trade.exit_reason || trade.exit_type || "",
@@ -1002,6 +1044,17 @@ export default function BacktestReportPage() {
               </Button>
               <span className="px-1 text-[10px] leading-none text-muted-foreground">Choose PDF type</span>
             </div>
+            <AIAnalysisButton
+              controller={aiAnalysis}
+              panelOpen={aiPanelOpen}
+              onOpen={openAiPanel}
+              onGenerate={() => void runAiAnalysis()}
+              onUpgrade={() => setAiUpgradeOpen(true)}
+              onRequestRegenerate={() => {
+                openAiPanel();
+                setAiConfirmRegenerate(true);
+              }}
+            />
           </div>
         }
       />
@@ -1064,10 +1117,27 @@ export default function BacktestReportPage() {
         </div>
       ) : null}
 
+      <AIUpgradeModal open={aiUpgradeOpen} onOpenChange={setAiUpgradeOpen} state={aiAnalysis.state} />
+
+      {aiPanelOpen ? (
+        <AIAnalysisPanel
+          controller={aiAnalysis}
+          currencySymbol={reportCurrencySymbol}
+          confirmingRegenerate={aiConfirmRegenerate}
+          onConfirmingRegenerateChange={setAiConfirmRegenerate}
+          onGenerate={(options) => void runAiAnalysis(options)}
+          onUpgrade={() => setAiUpgradeOpen(true)}
+          onClose={() => {
+            setAiPanelOpen(false);
+            setAiConfirmRegenerate(false);
+          }}
+        />
+      ) : null}
+
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
         {[
           {
-            label: "PnL",
+            label: "Net PnL",
             value: formatCurrency(safeNumber(summary.net_profit, 0), reportCurrencySymbol),
             tone: safeNumber(summary.net_profit, 0) >= 0 ? "text-emerald-300" : "text-rose-300",
           },
@@ -1094,6 +1164,47 @@ export default function BacktestReportPage() {
         ))}
       </section>
 
+      <Card className="rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
+        <CardHeader className="pb-3">
+          <CardTitle>Trading Costs</CardTitle>
+          <CardDescription>Spread, commission and slippage recorded for this run, with the cost settings and price basis it ran with.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <CostBreakdownPanel summary={summary} currencySymbol={reportCurrencySymbol} runtimeCosts={runtimeCosts} netPnl={costNumber(summary.net_profit)} />
+        </CardContent>
+      </Card>
+
+      <Card className="rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
+        <CardHeader className="pb-3">
+          <CardTitle className="flex items-center gap-2"><CalendarDays className="h-5 w-5 text-violet-300" />PnL Calendar</CardTitle>
+          <CardDescription>Daily closed-trade net outcomes (after any trading costs) for this backtest, with trade count and win/loss per day.</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {pnlCalendarRows.length ? (
+            <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3 xl:grid-cols-6">
+              {[
+                ["Total Days", formatNumber(pnlCalendarStats.totalDays, 0), "text-foreground"],
+                ["Green Days", formatNumber(pnlCalendarStats.greenDays, 0), "text-emerald-300"],
+                ["Red Days", formatNumber(pnlCalendarStats.redDays, 0), "text-rose-300"],
+                ["Best Day", pnlCalendarStats.bestDay ? `${formatCurrency(pnlCalendarStats.bestDay.pnl, reportCurrencySymbol)} · ${formatDateOnly(pnlCalendarStats.bestDay.date)}` : "—", "text-emerald-300"],
+                ["Worst Day", pnlCalendarStats.worstDay ? `${formatCurrency(pnlCalendarStats.worstDay.pnl, reportCurrencySymbol)} · ${formatDateOnly(pnlCalendarStats.worstDay.date)}` : "—", "text-rose-300"],
+                ["Total Daily PnL", formatCurrency(pnlCalendarStats.totalDailyPnl, reportCurrencySymbol), pnlCalendarStats.totalDailyPnl >= 0 ? "text-emerald-300" : "text-rose-300"],
+              ].map(([label, value, tone]) => (
+                <div key={label} className="rounded-xl border border-border/40 bg-background/20 p-3">
+                  <p className="text-muted-foreground">{label}</p>
+                  <p className={`mt-1 break-words font-semibold ${tone}`}>{value}</p>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          <DailyPnlMonthCalendar
+            days={calendarDays}
+            formatMoney={(value) => formatCurrency(value, reportCurrencySymbol)}
+            formatCompact={(value) => compactMoney(value, reportCurrencySymbol || "₹", reportCurrencySymbol === "$" ? "USD" : "INR")}
+          />
+        </CardContent>
+      </Card>
+
       <section className="grid grid-cols-1 gap-4 xl:grid-cols-3">
         <Card className="rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
           <CardHeader className="pb-3">
@@ -1104,6 +1215,13 @@ export default function BacktestReportPage() {
             {[
               ["Backtest ID", shortenId(summary.id), summary.id],
               ["Strategy", summary.strategy_name || "—"],
+              ...(summary.strategy_version?.content_sha256
+                ? [[
+                    "Strategy Version",
+                    `Verified ${summary.strategy_version.content_sha256.slice(0, 10)}`,
+                    `Content ${summary.strategy_version.content_sha256} · verification ${summary.strategy_version.verification_id}`,
+                  ]]
+                : []),
               ["Instrument", summary.instrument_symbol || "—"],
               ["Timeframe", summary.timeframe || "—"],
               ["Date Range", `${formatDateOnly(summary.start_date)} → ${formatDateOnly(summary.end_date)}`],
@@ -1181,7 +1299,7 @@ export default function BacktestReportPage() {
           </Button>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="rounded-xl border border-primary/30 bg-background/30 p-4 text-sm font-medium text-primary">
+          <div className="rounded-xl border border-primary/30 bg-background/30 p-4 text-sm font-medium text-violet-300">
             {runtimeSummary}
           </div>
           {runtimeSnapshot ? (
@@ -1202,10 +1320,10 @@ export default function BacktestReportPage() {
 
       <section className="grid grid-cols-1 gap-4 xl:grid-cols-2">
         <Card className="rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
-          <CardHeader><CardTitle>Equity Curve</CardTitle><CardDescription>All range · {chartEquityRows.length} plotted / {equityRows.length} points captured.</CardDescription></CardHeader>
+          <CardHeader><CardTitle>Equity Curve</CardTitle><CardDescription>Net of trading costs · all range · {chartEquityRows.length} plotted / {equityRows.length} points captured.</CardDescription></CardHeader>
           <CardContent className="h-80">
             <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={chartEquityRows}><CartesianGrid strokeDasharray="3 3" opacity={0.15} /><XAxis dataKey="label" interval="preserveStartEnd" minTickGap={32} tick={{ fill: "hsl(var(--muted-foreground))", fontSize: 11 }} /><YAxis tickFormatter={(value) => formatAxisCurrency(Number(value), reportCurrencySymbol)} width={64} tick={{ fill: "hsl(var(--muted-foreground))", fontSize: 11 }} /><Tooltip content={<EquityTooltip currencySymbol={reportCurrencySymbol} />} /><Line type="monotone" dataKey="equity" stroke="#b7ff39" strokeWidth={2} dot={false} /></LineChart>
+              <LineChart data={chartEquityRows}><CartesianGrid strokeDasharray="3 3" opacity={0.15} /><XAxis dataKey="label" interval="preserveStartEnd" minTickGap={32} tick={{ fill: "hsl(var(--muted-foreground))", fontSize: 11 }} /><YAxis tickFormatter={(value) => formatAxisCurrency(Number(value), reportCurrencySymbol)} width={64} tick={{ fill: "hsl(var(--muted-foreground))", fontSize: 11 }} /><Tooltip content={<EquityTooltip currencySymbol={reportCurrencySymbol} />} /><Line type="monotone" dataKey="equity" stroke="#A78BFA" strokeWidth={2} dot={false} /></LineChart>
             </ResponsiveContainer>
           </CardContent>
         </Card>
@@ -1219,8 +1337,8 @@ export default function BacktestReportPage() {
         </Card>
       </section>
 
-      <section className="grid grid-cols-1 gap-4 xl:grid-cols-3">
-        <Card className="rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl xl:col-span-2">
+      <section>
+        <Card className="rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
           <CardHeader>
             <CardTitle>Trade List</CardTitle>
             <CardDescription>{detail.trades.length} trades captured. Use View for risk details or Chart for visual verification.</CardDescription>
@@ -1243,7 +1361,7 @@ export default function BacktestReportPage() {
             </div>
 
             <div className="responsive-table-wrapper max-h-[560px] overflow-auto rounded-lg border border-border/40">
-              <table className="min-w-[1220px] w-full text-sm">
+              <table className={`${tradesHaveCosts ? "min-w-[1500px]" : "min-w-[1220px]"} w-full text-sm`}>
                 <thead className="sticky top-0 z-10 bg-card/95 text-left text-xs uppercase tracking-wide text-muted-foreground backdrop-blur-xl">
                   <tr>
                     <th className="px-3 py-3">Entry Time (IST)</th>
@@ -1254,7 +1372,14 @@ export default function BacktestReportPage() {
                     <th className="px-3 py-3">Exit</th>
                     <th className="px-3 py-3">SL</th>
                     <th className="px-3 py-3">TP</th>
-                    <th className="px-3 py-3">PnL</th>
+                    {tradesHaveCosts ? (
+                      <>
+                        <th className="px-3 py-3">Fill Entry</th>
+                        <th className="px-3 py-3">Gross PnL</th>
+                        <th className="px-3 py-3">Costs</th>
+                      </>
+                    ) : null}
+                    <th className="px-3 py-3">Net PnL</th>
                     <th className="px-3 py-3">Final Capital</th>
                     <th className="px-3 py-3">R</th>
                     <th className="px-3 py-3">Exit Reason</th>
@@ -1279,11 +1404,25 @@ export default function BacktestReportPage() {
                         <td className="px-3 py-3">
                           <span className={`rounded-full border px-2.5 py-1 text-xs font-semibold ${side === "SHORT" ? "border-rose-500/30 bg-rose-500/10 text-rose-200" : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"}`}>{side}</span>
                         </td>
-                        <td className="px-3 py-3 font-semibold text-primary">{displaySize}</td>
+                        <td className="px-3 py-3 font-semibold text-violet-300">{displaySize}</td>
                         <td className="px-3 py-3 text-foreground">{formatNumber(safeNumber(trade.entry_price, NaN), 2)}</td>
                         <td className="px-3 py-3 text-foreground">{formatNumber(safeNumber(trade.exit_price, NaN), 2)}</td>
                         <td className="px-3 py-3 text-rose-200">{formatNumber(safeNumber(trade.stop_loss, NaN), 2)}</td>
                         <td className="px-3 py-3 text-emerald-200">{formatNumber(safeNumber(trade.target, NaN), 2)}</td>
+                        {tradesHaveCosts ? (
+                          <>
+                            <td className="px-3 py-3 text-foreground" title={costNumber(trade.intended_entry_price) === null ? undefined : `Intended entry ${formatNumber(Number(trade.intended_entry_price), 5)}`}>
+                              {costNumber(trade.fill_entry_price) === null ? "—" : formatNumber(Number(trade.fill_entry_price), 5)}
+                            </td>
+                            <td className="px-3 py-3 text-foreground">{costNumber(trade.gross_pnl) === null ? "—" : formatCurrency(Number(trade.gross_pnl), tradeCurrency)}</td>
+                            <td
+                              className="px-3 py-3 text-amber-200"
+                              title={tradeHasCosts(trade) ? `Spread ${formatCurrency(safeNumber(trade.spread_cost, NaN), tradeCurrency)} · Commission ${formatCurrency(safeNumber(trade.commission_cost, NaN), tradeCurrency)} · Slippage ${formatCurrency(safeNumber(trade.slippage_cost, NaN), tradeCurrency)}` : undefined}
+                            >
+                              {costNumber(trade.total_cost) === null ? "—" : `−${formatCurrency(Number(trade.total_cost), tradeCurrency)}`}
+                            </td>
+                          </>
+                        ) : null}
                         <td className={`px-3 py-3 font-semibold ${safeNumber(trade.pnl, 0) >= 0 ? "text-emerald-300" : "text-rose-300"}`}>{formatCurrency(safeNumber(trade.pnl, NaN), tradeCurrency)}</td>
                         <td className="px-3 py-3 font-semibold text-sky-200">{finalCapitalAfterTrade === null ? "—" : formatCurrency(finalCapitalAfterTrade, tradeCurrency)}</td>
                         <td className={`px-3 py-3 font-semibold ${safeNumber(trade.r_multiple, 0) >= 0 ? "text-emerald-300" : "text-rose-300"}`}>{formatRMultiple(safeNumber(trade.r_multiple, NaN))}</td>
@@ -1319,72 +1458,11 @@ export default function BacktestReportPage() {
                       </tr>
                     );
                   }) : (
-                    <tr><td className="px-3 py-8 text-center text-muted-foreground" colSpan={13}>No trade rows are available for this run.</td></tr>
+                    <tr><td className="px-3 py-8 text-center text-muted-foreground" colSpan={tradesHaveCosts ? 16 : 13}>No trade rows are available for this run.</td></tr>
                   )}
                 </tbody>
               </table>
             </div>
-          </CardContent>
-        </Card>
-
-        <Card className="rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
-          <CardHeader className="pb-3">
-            <CardTitle>PnL Calendar</CardTitle>
-            <CardDescription>Daily closed-trade outcomes with win/loss counts and day-level stats.</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            {pnlCalendarRows.length ? (
-              <>
-                <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
-                  {[
-                    ["Total Days", formatNumber(pnlCalendarStats.totalDays, 0), "text-foreground"],
-                    ["Green Days", formatNumber(pnlCalendarStats.greenDays, 0), "text-emerald-300"],
-                    ["Red Days", formatNumber(pnlCalendarStats.redDays, 0), "text-rose-300"],
-                    ["Best Day", pnlCalendarStats.bestDay ? formatCurrency(pnlCalendarStats.bestDay.pnl, reportCurrencySymbol) : "—", "text-emerald-300"],
-                    ["Worst Day", pnlCalendarStats.worstDay ? formatCurrency(pnlCalendarStats.worstDay.pnl, reportCurrencySymbol) : "—", "text-rose-300"],
-                    ["Total Daily PnL", formatCurrency(pnlCalendarStats.totalDailyPnl, reportCurrencySymbol), pnlCalendarStats.totalDailyPnl >= 0 ? "text-emerald-300" : "text-rose-300"],
-                  ].map(([label, value, tone]) => (
-                    <div key={label} className="rounded-xl border border-border/40 bg-background/20 p-3">
-                      <p className="text-muted-foreground">{label}</p>
-                      <p className={`mt-1 break-words font-semibold ${tone}`}>{value}</p>
-                    </div>
-                  ))}
-                </div>
-
-                <div className="max-h-[520px] overflow-auto rounded-xl border border-border/40 p-2">
-                  {pnlCalendarRows.map((row) => {
-                    const isGreen = row.pnl > 0;
-                    const isRed = row.pnl < 0;
-                    const tone = isGreen
-                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
-                      : isRed
-                        ? "border-rose-500/30 bg-rose-500/10 text-rose-200"
-                        : "border-border/40 bg-background/25 text-muted-foreground";
-                    return (
-                      <div key={`${row.key}-${row.date}`} className={`mb-2 rounded-xl border px-3 py-3 text-sm last:mb-0 ${tone}`}>
-                        <div className="flex items-start justify-between gap-3">
-                          <div>
-                            <p className="font-semibold text-foreground">{formatDateOnly(row.date)}</p>
-                            <p className="mt-1 text-xs opacity-80">
-                              {formatNumber(row.tradeCount, 0)} trades · W/L {formatNumber(row.winCount, 0)}/{formatNumber(row.lossCount, 0)}
-                              {row.breakevenCount ? ` · BE ${formatNumber(row.breakevenCount, 0)}` : ""}
-                            </p>
-                          </div>
-                          <p className={`whitespace-nowrap text-right font-bold ${isGreen ? "text-emerald-300" : isRed ? "text-rose-300" : "text-muted-foreground"}`}>
-                            {formatCurrency(row.pnl, reportCurrencySymbol)}
-                          </p>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </>
-            ) : (
-              <div className="rounded-xl border border-dashed border-border/50 bg-background/20 px-4 py-10 text-center">
-                <p className="font-semibold text-foreground">No daily PnL data available</p>
-                <p className="mt-1 text-sm text-muted-foreground">This report does not include pnl_calendar rows yet, so daily stats cannot be shown.</p>
-              </div>
-            )}
           </CardContent>
         </Card>
       </section>
@@ -1403,7 +1481,7 @@ export default function BacktestReportPage() {
             </div>
 
             <div className="mt-6 space-y-5">
-              <div className="rounded-xl border border-primary/30 bg-primary/10 p-4 text-sm font-medium text-primary">
+              <div className="rounded-xl border border-primary/30 bg-primary/10 p-4 text-sm font-medium text-violet-300">
                 {runtimeSummary}
               </div>
 
@@ -1437,7 +1515,7 @@ export default function BacktestReportPage() {
                 <CardContent>
                   {advancedFiltersEnabled ? (
                     <div className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">
-                      <div className="rounded-xl border border-primary/30 bg-primary/10 p-3 sm:col-span-2"><p className="text-xs text-muted-foreground">Summary</p><p className="mt-1 font-medium text-primary">{formatFilterSummary(summary)}</p></div>
+                      <div className="rounded-xl border border-primary/30 bg-primary/10 p-3 sm:col-span-2"><p className="text-xs text-muted-foreground">Summary</p><p className="mt-1 font-medium text-violet-300">{formatFilterSummary(summary)}</p></div>
                       <div className="rounded-xl border border-border/40 bg-background/20 p-3"><p className="text-xs text-muted-foreground">Days</p><p className="mt-1 text-foreground">{advancedFilterDays.length ? advancedFilterDays.map((day) => humanize(String(day))).join(", ") : "All days"}</p></div>
                       <div className="rounded-xl border border-border/40 bg-background/20 p-3"><p className="text-xs text-muted-foreground">Session</p><p className="mt-1 text-foreground">{humanize(String(advancedFilters?.session || "ALL"))}</p></div>
                       <div className="rounded-xl border border-border/40 bg-background/20 p-3"><p className="text-xs text-muted-foreground">Custom Time Window</p><p className="mt-1 text-foreground">{advancedFilters?.custom_start_time && advancedFilters?.custom_end_time ? `${advancedFilters.custom_start_time} → ${advancedFilters.custom_end_time}` : "Not used"}</p></div>
@@ -1489,7 +1567,7 @@ export default function BacktestReportPage() {
                   <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4 xl:grid-cols-8">
                     {[
                       ["Side", String(chartTrade.side || "—").toUpperCase(), String(chartTrade.side || "").toUpperCase() === "SHORT" ? "text-rose-200" : "text-emerald-200"],
-                      ["Size", displaySize, "text-primary"],
+                      ["Size", displaySize, "text-violet-300"],
                       ["Entry", formatNumber(safeNumber(chartTrade.entry_price, NaN), 2), "text-foreground"],
                       ["Exit", formatNumber(safeNumber(chartTrade.exit_price, NaN), 2), "text-foreground"],
                       ["SL", formatNumber(safeNumber(chartTrade.stop_loss, NaN), 2), "text-rose-200"],
@@ -1594,7 +1672,7 @@ export default function BacktestReportPage() {
                       ["Size", displaySize],
                       ["Entry", formatNumber(safeNumber(selectedTrade.entry_price, NaN), 2)],
                       ["Exit", formatNumber(safeNumber(selectedTrade.exit_price, NaN), 2)],
-                      ["PnL", formatCurrency(safeNumber(selectedTrade.pnl, NaN), selectedTrade.currency_symbol || reportCurrencySymbol), safeNumber(selectedTrade.pnl, 0) >= 0 ? "text-emerald-300" : "text-rose-300"],
+                      ["Net PnL", formatCurrency(safeNumber(selectedTrade.pnl, NaN), selectedTrade.currency_symbol || reportCurrencySymbol), safeNumber(selectedTrade.pnl, 0) >= 0 ? "text-emerald-300" : "text-rose-300"],
                       ["R", formatRMultiple(safeNumber(selectedTrade.r_multiple, NaN)), safeNumber(selectedTrade.r_multiple, 0) >= 0 ? "text-emerald-300" : "text-rose-300"],
                     ].map(([label, value, tone]) => (
                       <div key={label} className="rounded-xl border border-border/40 bg-background/25 p-3">
@@ -1603,6 +1681,43 @@ export default function BacktestReportPage() {
                       </div>
                     ));
                   })()}
+                </CardContent>
+              </Card>
+
+              <Card className="rounded-xl border border-border/50 bg-card/30" data-testid="trade-costs-card">
+                <CardHeader className="pb-3">
+                  <CardTitle className="text-base">Costs &amp; Fills</CardTitle>
+                  <CardDescription>Intended vs filled prices and the trading costs deducted from this trade.</CardDescription>
+                </CardHeader>
+                <CardContent className="text-sm">
+                  {tradeHasCosts(selectedTrade) ? (
+                    <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                      {(() => {
+                        const currency = selectedTrade.currency_symbol || reportCurrencySymbol;
+                        const price = (value: unknown) => (costNumber(value) === null ? "—" : formatNumber(Number(value), 5));
+                        const money = (value: unknown) => (costNumber(value) === null ? "—" : formatCurrency(Number(value), currency));
+                        return [
+                          ["Intended Entry", price(selectedTrade.intended_entry_price)],
+                          ["Fill Entry", price(selectedTrade.fill_entry_price)],
+                          ["Intended Exit", price(selectedTrade.intended_exit_price)],
+                          ["Fill Exit", price(selectedTrade.fill_exit_price)],
+                          ["Gross PnL", money(selectedTrade.gross_pnl)],
+                          ["Spread", money(selectedTrade.spread_cost)],
+                          ["Commission", money(selectedTrade.commission_cost)],
+                          ["Slippage", money(selectedTrade.slippage_cost)],
+                          ["Total Costs", money(selectedTrade.total_cost)],
+                          ["Net PnL", money(selectedTrade.pnl)],
+                        ].map(([label, value]) => (
+                          <div key={label} className="flex items-start justify-between gap-3 rounded-lg border border-border/30 bg-background/20 px-3 py-2">
+                            <span className="text-muted-foreground">{label}</span>
+                            <span className="text-right font-medium text-foreground">{value}</span>
+                          </div>
+                        ));
+                      })()}
+                    </div>
+                  ) : (
+                    <p className="text-muted-foreground">{costStatusMessage(runCostStatus(summary, runtimeCosts)) || COST_UNAVAILABLE_MESSAGE}</p>
+                  )}
                 </CardContent>
               </Card>
 

@@ -51,6 +51,18 @@ celery_app.conf.update(
             "schedule": crontab(hour=2, minute=0),
             "args": (30, 100),  # Keep 30 days, batch size 100
         },
+
+        # Support AI conversations: purge after SUPPORT_AI_RETENTION_DAYS idle - daily 03:15 UTC
+        "support-ai-retention-purge": {
+            "task": "app.tasks.support_ai_retention_purge_task",
+            "schedule": crontab(hour=3, minute=15),
+        },
+
+        # Admin Copilot usage rows (content-free): purge after ADMIN_COPILOT_USAGE_RETENTION_DAYS - daily 03:25 UTC
+        "admin-copilot-usage-purge": {
+            "task": "app.tasks.admin_copilot_usage_purge_task",
+            "schedule": crontab(hour=3, minute=25),
+        },
         
         # AI Screener scheduled runs - every 30 minutes
         "ai-screener-news-refresh-scheduled": {

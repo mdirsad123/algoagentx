@@ -180,6 +180,17 @@ class FundedBacktestTrade(Base):
     calculated_quantity = Column(MONEY, nullable=True)
     pnl = Column(MONEY, nullable=True)
     r_multiple = Column(PCT, nullable=True)
+    # Trading-cost breakdown at the funded lot size; NULL when the run had no costs. pnl is net.
+    gross_pnl = Column(MONEY, nullable=True)
+    spread_cost = Column(MONEY, nullable=True)
+    commission_cost = Column(MONEY, nullable=True)
+    slippage_cost = Column(MONEY, nullable=True)
+    total_cost = Column(MONEY, nullable=True)
+    # Intended vs executed prices from this funded simulation's own cost model; NULL without costs.
+    intended_entry_price = Column(MONEY, nullable=True)
+    fill_entry_price = Column(MONEY, nullable=True)
+    intended_exit_price = Column(MONEY, nullable=True)
+    fill_exit_price = Column(MONEY, nullable=True)
     balance_after_trade = Column(MONEY, nullable=True)
     equity_after_trade = Column(MONEY, nullable=True)
     daily_pnl_after_trade = Column(MONEY, nullable=True)

@@ -33,14 +33,14 @@ function Empty({ text }: { text: string }) {
 }
 
 function StatusBadge({ value }: { value?: string }) {
-  const color = value === "RUNNING" ? "border-lime-400/30 bg-lime-400/20 text-lime-100" : value === "PAUSED" ? "border-yellow-400/30 bg-yellow-400/20 text-yellow-100" : value === "ERROR" ? "border-red-400/30 bg-red-400/20 text-red-100" : "border-purple-300/30 bg-purple-400/20 text-purple-100";
+  const color = value === "RUNNING" ? "border-emerald-400/30 bg-emerald-400/20 text-emerald-100" : value === "PAUSED" ? "border-yellow-400/30 bg-yellow-400/20 text-yellow-100" : value === "ERROR" ? "border-red-400/30 bg-red-400/20 text-red-100" : "border-purple-300/30 bg-purple-400/20 text-purple-100";
   return <Badge className={color}>{value || "—"}</Badge>;
 }
 
 function InfoCard({ title, rows }: { title: string; rows: { label: string; value: ReactNode }[] }) {
   return (
     <GlassCard className="p-6" hoverEffect={false}>
-      <h2 className="mb-4 text-xl font-bold text-lime-300">{title}</h2>
+      <h2 className="mb-4 text-xl font-bold text-white">{title}</h2>
       <div className="space-y-2 text-sm text-purple-100">
         {rows.map((row) => <div key={row.label} className="flex justify-between gap-4 border-b border-white/5 pb-2"><span className="text-purple-300">{row.label}</span><span className="text-right font-medium text-white">{row.value || "—"}</span></div>)}
       </div>
@@ -176,10 +176,10 @@ export default function AdminLiveTradingDetailPage() {
             <p className="text-sm text-purple-200">Last signal: {date(d.last_signal_at)} • Last heartbeat: {date(d.last_heartbeat_at)} • Last broker sync: {date(d.last_broker_sync_at)}</p>
           </div>
           <div className="grid min-w-[320px] grid-cols-1 gap-2 md:grid-cols-2">
-            <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Admin action reason" className="rounded-lg border border-white/10 bg-white/10 px-3 py-2 text-sm text-white placeholder:text-purple-300 outline-none focus:border-lime-300 md:col-span-2" />
+            <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Admin action reason" className="rounded-lg border border-white/10 bg-white/10 px-3 py-2 text-sm text-white placeholder:text-purple-300 outline-none focus:border-emerald-300 md:col-span-2" />
             <Button disabled={busy} onClick={() => runAction("force-pause")} className="gap-2 bg-yellow-500 text-slate-950 hover:bg-yellow-400"><Pause className="h-4 w-4" />Force Pause</Button>
             <Button disabled={busy} onClick={() => runAction("force-stop")} variant="outline" className="gap-2 border-red-400/30 bg-red-500/10 text-red-100 hover:bg-red-500/20"><Square className="h-4 w-4" />Force Stop</Button>
-            <Button disabled={busy} onClick={() => runAction("enable-auto-trade")} className="gap-2 bg-lime-500 text-slate-950 hover:bg-lime-400"><Power className="h-4 w-4" />Enable Auto</Button>
+            <Button disabled={busy} onClick={() => runAction("enable-auto-trade")} className="gap-2 bg-brand-purple text-white hover:bg-brand-violet"><Power className="h-4 w-4" />Enable Auto</Button>
             <Button disabled={busy} onClick={() => runAction("disable-auto-trade")} variant="outline" className="gap-2 border-orange-400/30 bg-orange-500/10 text-orange-100 hover:bg-orange-500/20"><ShieldAlert className="h-4 w-4" />Disable Auto</Button>
           </div>
         </div>
@@ -190,11 +190,11 @@ export default function AdminLiveTradingDetailPage() {
       <GlassCard className="mb-6 p-6" hoverEffect={false}>
         <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-center">
           <div>
-            <h2 className="text-xl font-bold text-lime-300">Admin Strategy Runner</h2>
+            <h2 className="text-xl font-bold text-white">Admin Strategy Runner</h2>
             <p className="mt-1 text-sm text-purple-200">Run the deployment strategy once on latest closed live_market_candles. No tick execution and no live mode.</p>
           </div>
           <div className="flex flex-wrap gap-2">
-            <Button disabled={runnerBusy || d.status !== "RUNNING"} onClick={() => runStrategy(true)} className="gap-2 bg-lime-500 text-slate-950 hover:bg-lime-400"><Play className="h-4 w-4" />Run Strategy Once</Button>
+            <Button disabled={runnerBusy || d.status !== "RUNNING"} onClick={() => runStrategy(true)} className="gap-2 bg-brand-purple text-white hover:bg-brand-violet"><Play className="h-4 w-4" />Run Strategy Once</Button>
             <Button disabled={runnerBusy || d.status !== "RUNNING"} onClick={() => runStrategy(false)} variant="outline" className="gap-2 border-cyan-400/30 bg-cyan-500/10 text-cyan-100 hover:bg-cyan-500/20"><RefreshCw className="h-4 w-4" />Dry Run Strategy</Button>
           </div>
         </div>
@@ -222,14 +222,14 @@ export default function AdminLiveTradingDetailPage() {
       <GlassCard className="mb-6 p-6" hoverEffect={false}>
         <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-center">
           <div>
-            <h2 className="text-xl font-bold text-lime-300">Live Sync Control</h2>
+            <h2 className="text-xl font-bold text-white">Live Sync Control</h2>
             <p className="mt-1 text-sm text-purple-200">Admin control for automatic broker order/position reconciliation. Manual sync remains available.</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <select value={liveSyncInterval} onChange={(e) => setLiveSyncInterval(e.target.value)} className="rounded-lg border border-white/10 bg-purple-950 px-3 py-2 text-sm text-white">
               {[5,10,15,30,60].map((v) => <option key={v} value={v}>{v} sec</option>)}
             </select>
-            <Button disabled={busy || !d.broker_account_id} onClick={() => liveSyncAction("enable")} className="bg-lime-500 text-slate-950 hover:bg-lime-400">Enable Sync</Button>
+            <Button disabled={busy || !d.broker_account_id} onClick={() => liveSyncAction("enable")} className="bg-brand-purple text-white hover:bg-brand-violet">Enable Sync</Button>
             <Button disabled={busy || !d.broker_account_id} onClick={() => liveSyncAction("disable")} variant="outline" className="border-yellow-400/30 bg-yellow-500/10 text-yellow-100 hover:bg-yellow-500/20">Disable Sync</Button>
             <Button disabled={busy || !d.broker_account_id} onClick={() => liveSyncAction("save")} variant="outline" className="border-white/10 bg-white/5 text-white hover:bg-white/10">Save Interval</Button>
             <Button disabled={busy || !d.broker_account_id} onClick={syncBroker} className="gap-2 bg-emerald-500 text-slate-950 hover:bg-emerald-400"><RefreshCw className="h-4 w-4" />Force Manual Sync</Button>

@@ -38,15 +38,19 @@ import {
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { parseApiError, formatErrorMessage } from "@/lib/api/error";
 import { formatCurrency as formatMoney, formatNumber as formatDisplayNumber, currencySymbolForCode } from "@/lib/formatters";
-import { formatDateTimeIST } from "@/lib/timezone";
+import { dateKeyIST, formatDateTimeIST } from "@/lib/timezone";
 import {
   backtestsApi,
   type BacktestDetailResponse,
+  type BacktestHistoryFilterQuery,
+  type BacktestHistoryAnalyticsResponse,
   type BacktestHistoryItem,
   type BacktestHistoryPagination,
   type InstrumentOption,
   type StrategyOption,
 } from "@/lib/api/backtests";
+import { HistoryCostCell } from "@/components/backtest-history/CostReport";
+import { RUN_COST_CSV_HEADERS, TRADE_COST_CSV_HEADERS, runCostCsvValues, runtimeCostsSnapshot, tradeCostCsvValues } from "@/lib/backtest/costReport";
 
 type FilterState = {
   strategy_id: string;
@@ -74,6 +78,8 @@ const EMPTY_FILTERS: FilterState = {
   min_profit: "",
   max_drawdown: "",
 };
+
+const isCompletedRun = (item: BacktestHistoryItem) => String(item.status || "").toLowerCase() === "completed";
 
 const toDateInput = (date: Date) => date.toISOString().slice(0, 10);
 
@@ -198,6 +204,21 @@ const normalizeDrawdownForApi = (value: string): number | undefined => {
   return absolute > 1 ? absolute / 100 : absolute;
 };
 
+/** Applied history filters in API form; shared by the archive and full-history stats. */
+const toFilterQuery = (filters: FilterState): BacktestHistoryFilterQuery => {
+  const minProfit = filters.min_profit.trim().length ? Number(filters.min_profit) : NaN;
+  return {
+    strategy_id: filters.strategy_id || undefined,
+    instrument_id: filters.instrument_id ? Number(filters.instrument_id) : undefined,
+    timeframe: filters.timeframe || undefined,
+    status: filters.status || undefined,
+    start_date_from: filters.start_date_from || undefined,
+    start_date_to: filters.start_date_to || undefined,
+    min_profit: Number.isFinite(minProfit) ? minProfit : undefined,
+    max_drawdown: normalizeDrawdownForApi(filters.max_drawdown),
+  };
+};
+
 const toCsvSafe = (value: unknown): string => {
   if (value === null || value === undefined) return "";
   const text = String(value);
@@ -230,6 +251,32 @@ const downloadBlob = (filename: string, blob: Blob) => {
   URL.revokeObjectURL(url);
 };
 
+/**
+ * Full filtered-history statistics (Standard runs only). The analytics endpoint also returns a
+ * calendar; the History page no longer shows it, so the calendar window is pinned to one day
+ * to keep that part of the response minimal.
+ */
+function useStandardHistoryStats(filterQuery: BacktestHistoryFilterQuery) {
+  const [analytics, setAnalytics] = useState<BacktestHistoryAnalyticsResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let current = true;
+    const today = dateKeyIST(new Date());
+    setLoading(true);
+    backtestsApi
+      .getHistoryAnalytics({ ...filterQuery, calendar_from: today, calendar_to: today })
+      .then((data) => current && setAnalytics(data ?? null))
+      .catch(() => current && setAnalytics(null))
+      .finally(() => current && setLoading(false));
+    return () => {
+      current = false;
+    };
+  }, [filterQuery]);
+
+  return { analytics, loading };
+}
+
 export default function StandardBacktestHistoryWorkspace() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -256,6 +303,9 @@ export default function StandardBacktestHistoryWorkspace() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detail, setDetail] = useState<BacktestDetailResponse | null>(null);
+
+  const filterQuery = useMemo(() => toFilterQuery(appliedFilters), [appliedFilters]);
+  const { analytics, loading: analyticsLoading } = useStandardHistoryStats(filterQuery);
 
   const activeFilterCount = useMemo(
     () =>
@@ -327,19 +377,7 @@ export default function StandardBacktestHistoryWorkspace() {
     setError(null);
 
     try {
-      const minProfit = filters.min_profit.trim().length ? Number(filters.min_profit) : NaN;
-      const query = {
-        page,
-        page_size: PAGE_SIZE,
-        strategy_id: filters.strategy_id || undefined,
-        instrument_id: filters.instrument_id ? Number(filters.instrument_id) : undefined,
-        timeframe: filters.timeframe || undefined,
-        status: filters.status || undefined,
-        start_date_from: filters.start_date_from || undefined,
-        start_date_to: filters.start_date_to || undefined,
-        min_profit: Number.isFinite(minProfit) ? minProfit : undefined,
-        max_drawdown: normalizeDrawdownForApi(filters.max_drawdown),
-      };
+      const query = { page, page_size: PAGE_SIZE, ...toFilterQuery(filters) };
 
       const response = await backtestsApi.getHistory(query);
       setRows(Array.isArray(response.backtests) ? response.backtests : []);
@@ -433,6 +471,7 @@ export default function StandardBacktestHistoryWorkspace() {
         "Total Trades",
         "Status",
         "Created At",
+        ...RUN_COST_CSV_HEADERS,
       ],
       [
         [
@@ -449,6 +488,7 @@ export default function StandardBacktestHistoryWorkspace() {
           item.total_trades ?? "",
           item.status || "",
           item.created_at || "",
+          ...runCostCsvValues(item, runtimeCostsSnapshot(item.runtime_config_snapshot)),
         ],
       ],
     );
@@ -463,7 +503,7 @@ export default function StandardBacktestHistoryWorkspace() {
 
     downloadCsv(
       `backtest-trades-${selectedRun.id}.csv`,
-      ["Entry Time (IST)", "Exit Time (IST)", "Side", "Quantity", "Entry Price", "Exit Price", "Stop Loss", "Target / TP", "Risk Points", "Reward Points", "RR Ratio", "Risk Amount", "Reward Amount", "R Multiple", "PnL", "Exit Type", "Signal Reason"],
+      ["Entry Time (IST)", "Exit Time (IST)", "Side", "Quantity", "Entry Price", "Exit Price", "Stop Loss", "Target / TP", "Risk Points", "Reward Points", "RR Ratio", "Risk Amount", "Reward Amount", "R Multiple", "PnL", "Exit Type", "Signal Reason", ...TRADE_COST_CSV_HEADERS],
       detail.trades.map((trade) => [
         trade.entry_time || "",
         trade.exit_time || "",
@@ -482,6 +522,7 @@ export default function StandardBacktestHistoryWorkspace() {
         trade.pnl ?? "",
         trade.exit_type || "",
         trade.signal_reason || "",
+        ...tradeCostCsvValues(trade),
       ]),
     );
   };
@@ -505,43 +546,22 @@ export default function StandardBacktestHistoryWorkspace() {
   }, [searchParams, rows, detailOpen]);
 
   const summaryStats = useMemo(() => {
-    const profitableRuns = rows.filter((item) => safeNumber(item.net_profit, 0) > 0).length;
-    const returnSeries = rows
-      .map((item) => computeReturnPercent(item))
-      .filter((value): value is number => value !== null && Number.isFinite(value));
-    const drawdownSeries = rows
-      .map((item) => item.max_drawdown)
-      .filter((value): value is number => value !== null && value !== undefined && Number.isFinite(Number(value)));
-
-    const avgReturn =
-      returnSeries.length > 0
-        ? returnSeries.reduce((sum, value) => sum + value, 0) / returnSeries.length
-        : null;
-
-    const avgDrawdown =
-      drawdownSeries.length > 0
-        ? drawdownSeries.reduce((sum, value) => sum + value, 0) / drawdownSeries.length
-        : null;
-
-    const profitByCurrency = rows.reduce<Record<string, { symbol: string; total: number }>>((acc, item) => {
-      const code = item.account_currency || "INR";
-      const symbol = item.currency_symbol || currencySymbolForCode(code);
-      acc[code] = acc[code] || { symbol, total: 0 };
-      acc[code].total += safeNumber(item.net_profit, 0);
-      return acc;
-    }, {});
-    const currencyGroups = Object.values(profitByCurrency);
-    const totalProfit = currencyGroups.length === 1 ? currencyGroups[0].total : 0;
-
+    const history = analytics?.history;
+    const currencyGroups = (history?.by_currency ?? []).map((group) => ({
+      code: group.currency,
+      symbol: group.currency_symbol || currencySymbolForCode(group.currency),
+      total: group.net_profit,
+    }));
     return {
-      totalRuns: pagination?.total_count ?? rows.length,
-      profitableRuns,
-      avgReturn,
-      avgDrawdown,
-      totalProfit,
+      totalRuns: history?.total_runs ?? pagination?.total_count ?? null,
+      completedRuns: history?.completed_runs ?? null,
+      profitableRuns: history?.profitable_runs ?? null,
+      avgReturn: history?.avg_return_pct ?? null,
+      avgDrawdown: history?.avg_drawdown ?? null,
+      totalProfit: currencyGroups.length === 1 ? currencyGroups[0].total : 0,
       currencyGroups,
     };
-  }, [pagination?.total_count, rows]);
+  }, [analytics, pagination?.total_count]);
 
   const detailSummary = detail?.summary;
   const detailReturn = detailSummary
@@ -554,48 +574,60 @@ export default function StandardBacktestHistoryWorkspace() {
     : null;
 
   return (
-    <div className="space-y-6">
-      <section className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-5">
-        <Card className="h-full min-h-[116px] rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
-          <CardHeader className="pb-2">
+    <div className="space-y-4">
+      <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5" aria-label="Full filtered history statistics">
+        <Card className="h-full rounded-xl border border-border/50 bg-card/30 shadow-lg backdrop-blur-xl">
+          <CardHeader className="p-4 pb-1">
             <CardDescription>Total Runs</CardDescription>
-            <CardTitle className="text-2xl text-foreground">{formatNumber(summaryStats.totalRuns, 0)}</CardTitle>
+            <CardTitle className={`text-xl ${analyticsLoading ? "animate-pulse" : ""} text-foreground`}>{formatNumber(summaryStats.totalRuns, 0)}</CardTitle>
           </CardHeader>
-          <CardContent className="pt-0 text-xs text-muted-foreground">Across current filter scope</CardContent>
+          <CardContent className="px-4 pb-3 pt-0 text-xs text-muted-foreground">{summaryStats.completedRuns !== null ? `${formatNumber(summaryStats.completedRuns, 0)} completed · all filtered runs` : "All filtered runs"}</CardContent>
         </Card>
 
-        <Card className="h-full min-h-[116px] rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
-          <CardHeader className="pb-2">
+        <Card className="h-full rounded-xl border border-border/50 bg-card/30 shadow-lg backdrop-blur-xl">
+          <CardHeader className="p-4 pb-1">
             <CardDescription>Profitable Runs</CardDescription>
-            <CardTitle className="text-2xl text-emerald-300">{formatNumber(summaryStats.profitableRuns, 0)}</CardTitle>
+            <CardTitle className={`text-xl ${analyticsLoading ? "animate-pulse" : ""} text-emerald-300`}>{formatNumber(summaryStats.profitableRuns, 0)}</CardTitle>
           </CardHeader>
-          <CardContent className="pt-0 text-xs text-muted-foreground">Calculated on visible results</CardContent>
+          <CardContent className="px-4 pb-3 pt-0 text-xs text-muted-foreground">Completed runs, full filtered history</CardContent>
         </Card>
 
-        <Card className="h-full min-h-[116px] rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
-          <CardHeader className="pb-2">
+        <Card className="h-full rounded-xl border border-border/50 bg-card/30 shadow-lg backdrop-blur-xl">
+          <CardHeader className="p-4 pb-1">
             <CardDescription>Avg Return</CardDescription>
-            <CardTitle className="text-2xl text-foreground">{formatPercentAuto(summaryStats.avgReturn)}</CardTitle>
+            <CardTitle className={`text-xl ${analyticsLoading ? "animate-pulse" : ""} text-foreground`}>{formatPercentAuto(summaryStats.avgReturn)}</CardTitle>
           </CardHeader>
-          <CardContent className="pt-0 text-xs text-muted-foreground">Visible result set average</CardContent>
+          <CardContent className="px-4 pb-3 pt-0 text-xs text-muted-foreground">Completed runs, full filtered history</CardContent>
         </Card>
 
-        <Card className="h-full min-h-[116px] rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
-          <CardHeader className="pb-2">
+        <Card className="h-full rounded-xl border border-border/50 bg-card/30 shadow-lg backdrop-blur-xl">
+          <CardHeader className="p-4 pb-1">
             <CardDescription>Avg Drawdown</CardDescription>
-            <CardTitle className="text-2xl text-foreground">{formatPercentAuto(summaryStats.avgDrawdown)}</CardTitle>
+            <CardTitle className={`text-xl ${analyticsLoading ? "animate-pulse" : ""} text-foreground`}>{formatPercentAuto(summaryStats.avgDrawdown)}</CardTitle>
           </CardHeader>
-          <CardContent className="pt-0 text-xs text-muted-foreground">Lower is better</CardContent>
+          <CardContent className="px-4 pb-3 pt-0 text-xs text-muted-foreground">Completed runs · lower is better</CardContent>
         </Card>
 
-        <Card className="h-full min-h-[116px] rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
-          <CardHeader className="pb-2">
+        <Card className="h-full rounded-xl border border-border/50 bg-card/30 shadow-lg backdrop-blur-xl">
+          <CardHeader className="p-4 pb-1">
             <CardDescription>Total PnL</CardDescription>
-            <CardTitle className={`text-2xl ${summaryStats.totalProfit >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
-              {summaryStats.currencyGroups.length === 1 ? formatCurrency(summaryStats.totalProfit, summaryStats.currencyGroups[0].symbol) : "Mixed"}
-            </CardTitle>
+            {summaryStats.currencyGroups.length > 1 ? (
+              <div className={`space-y-0.5 ${analyticsLoading ? "animate-pulse" : ""}`}>
+                {summaryStats.currencyGroups.map((group) => (
+                  <CardTitle key={group.code} className={`text-lg ${group.total >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
+                    {formatCurrency(group.total, group.symbol)} <span className="text-xs font-normal text-muted-foreground">{group.code}</span>
+                  </CardTitle>
+                ))}
+              </div>
+            ) : (
+              <CardTitle className={`text-xl ${analyticsLoading ? "animate-pulse" : ""} ${summaryStats.totalProfit >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
+                {summaryStats.currencyGroups.length === 1 ? formatCurrency(summaryStats.totalProfit, summaryStats.currencyGroups[0].symbol) : "—"}
+              </CardTitle>
+            )}
           </CardHeader>
-          <CardContent className="pt-0 text-xs text-muted-foreground">{summaryStats.currencyGroups.length > 1 ? summaryStats.currencyGroups.map((g) => `${g.symbol}${formatNumber(Math.abs(g.total), 2)}`).join(" · ") : "Sum of visible runs"}</CardContent>
+          <CardContent className="px-4 pb-3 pt-0 text-xs text-muted-foreground">
+            {summaryStats.currencyGroups.length > 1 ? "Per currency · never combined" : "Completed runs, full filtered history"}
+          </CardContent>
         </Card>
       </section>
 
@@ -604,7 +636,7 @@ export default function StandardBacktestHistoryWorkspace() {
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
             <div>
               <CardTitle className="flex items-center gap-2 text-foreground">
-                <Filter className="h-5 w-5 text-primary" />
+                <Filter className="h-5 w-5 text-violet-300" />
                 Quick Filters
               </CardTitle>
               <CardDescription>Instant date presets for faster analysis.</CardDescription>
@@ -615,7 +647,7 @@ export default function StandardBacktestHistoryWorkspace() {
                 variant="outline"
                 onClick={() => applyQuickRange("today")}
                 className={`rounded-xl border-border/60 bg-card/20 text-foreground hover:bg-card/40 ${
-                  quickRange === "today" ? "border-primary/50 bg-primary/15 text-primary" : ""
+                  quickRange === "today" ? "border-primary/50 bg-primary/15 text-violet-300" : ""
                 }`}
               >
                 Today
@@ -624,7 +656,7 @@ export default function StandardBacktestHistoryWorkspace() {
                 variant="outline"
                 onClick={() => applyQuickRange("last7")}
                 className={`rounded-xl border-border/60 bg-card/20 text-foreground hover:bg-card/40 ${
-                  quickRange === "last7" ? "border-primary/50 bg-primary/15 text-primary" : ""
+                  quickRange === "last7" ? "border-primary/50 bg-primary/15 text-violet-300" : ""
                 }`}
               >
                 Last 7 Days
@@ -633,7 +665,7 @@ export default function StandardBacktestHistoryWorkspace() {
                 variant="outline"
                 onClick={() => applyQuickRange("last30")}
                 className={`rounded-xl border-border/60 bg-card/20 text-foreground hover:bg-card/40 ${
-                  quickRange === "last30" ? "border-primary/50 bg-primary/15 text-primary" : ""
+                  quickRange === "last30" ? "border-primary/50 bg-primary/15 text-violet-300" : ""
                 }`}
               >
                 Last 30 Days
@@ -642,7 +674,7 @@ export default function StandardBacktestHistoryWorkspace() {
                 variant="outline"
                 onClick={() => setAdvancedOpen((prev) => !prev)}
                 className={`rounded-xl border-border/60 bg-card/20 text-foreground hover:bg-card/40 ${
-                  advancedOpen ? "border-primary/50 bg-primary/15 text-primary" : ""
+                  advancedOpen ? "border-primary/50 bg-primary/15 text-violet-300" : ""
                 }`}
               >
                 <SlidersHorizontal className="mr-2 h-4 w-4" />
@@ -925,13 +957,14 @@ export default function StandardBacktestHistoryWorkspace() {
           ) : (
             <>
               <div className="responsive-table-wrapper hidden overflow-x-auto md:block">
-                <Table className="min-w-[1040px]">
+                <Table className="min-w-[1160px]">
                   <TableHeader>
                     <TableRow className="border-border/50 hover:bg-transparent">
                       <TableHead className="w-[220px]">Strategy</TableHead>
                       <TableHead>Instrument</TableHead>
                       <TableHead>Timeframe</TableHead>
-                      <TableHead className="text-right">PnL</TableHead>
+                      <TableHead className="text-right">Net PnL</TableHead>
+                      <TableHead className="text-right">Gross / Costs</TableHead>
                       <TableHead className="text-right">Return %</TableHead>
                       <TableHead className="text-right">Win Rate</TableHead>
                       <TableHead className="text-right">Drawdown</TableHead>
@@ -946,7 +979,7 @@ export default function StandardBacktestHistoryWorkspace() {
                     {loading
                       ? Array.from({ length: 6 }).map((_, idx) => (
                           <TableRow key={`skeleton-${idx}`} className="border-border/30 hover:bg-transparent">
-                            <TableCell colSpan={11} className="py-4">
+                            <TableCell colSpan={12} className="py-4">
                               <div className="h-6 animate-pulse rounded-lg bg-card/40" />
                             </TableCell>
                           </TableRow>
@@ -963,6 +996,14 @@ export default function StandardBacktestHistoryWorkspace() {
                               <TableCell className="max-w-[220px]">
                                 <div className="truncate font-medium" title={item.strategy_name || ""}>{item.strategy_name || "—"}</div>
                                 <div className="mt-1 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+                                  {item.strategy_version?.content_sha256 ? (
+                                    <span
+                                      title={`Verified strategy version ${item.strategy_version.content_sha256}`}
+                                      className="rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2 py-0.5 text-emerald-200"
+                                    >
+                                      v {item.strategy_version.content_sha256.slice(0, 10)}
+                                    </span>
+                                  ) : null}
                                   <span title="Initial capital" className="rounded-full border border-border/40 bg-card/20 px-2 py-0.5">
                                     Cap {formatCurrency(item.initial_capital, rowCurrencySymbol(item))}
                                   </span>
@@ -974,7 +1015,7 @@ export default function StandardBacktestHistoryWorkspace() {
                                   <span title={formatRuntimeSummary(item)} className="rounded-full border border-violet-400/40 bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-100">
                                     Runtime
                                   </span>
-                                  <span title={formatFilterSummary(item)} className="rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
+                                  <span title={formatFilterSummary(item)} className="rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-violet-300">
                                     Filters
                                   </span>
                                 </div>
@@ -983,6 +1024,9 @@ export default function StandardBacktestHistoryWorkspace() {
                               <TableCell>{item.timeframe || "—"}</TableCell>
                               <TableCell className={`text-right font-medium ${pnl >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
                                 {formatCurrency(item.net_profit, rowCurrencySymbol(item))}
+                              </TableCell>
+                              <TableCell className="text-right">
+                                <HistoryCostCell summary={item} currencySymbol={rowCurrencySymbol(item)} completed={isCompletedRun(item)} runtimeCosts={runtimeCostsSnapshot(item.runtime_config_snapshot)} />
                               </TableCell>
                               <TableCell className={`text-right ${safeNumber(returnPct, 0) >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
                                 {formatPercentAuto(returnPct)}
@@ -1059,7 +1103,7 @@ export default function StandardBacktestHistoryWorkspace() {
                           <p className="font-medium text-foreground">{formatPercentAuto(item.max_drawdown)}</p>
                         </div>
                         <div className="rounded-lg border border-border/40 bg-card/20 p-2">
-                          <p className="text-muted-foreground">PnL</p>
+                          <p className="text-muted-foreground">Net PnL</p>
                           <p className={`font-medium ${pnl >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
                             {formatCurrency(item.net_profit, rowCurrencySymbol(item))}
                           </p>
@@ -1074,6 +1118,10 @@ export default function StandardBacktestHistoryWorkspace() {
                           <p className="text-muted-foreground">Win Rate</p>
                           <p className="font-medium text-foreground">{formatPercentAuto(item.win_rate)}</p>
                         </div>
+                        <div className="col-span-2 flex items-center justify-between rounded-lg border border-border/40 bg-card/20 p-2">
+                          <p className="text-muted-foreground">Gross / Costs</p>
+                          <HistoryCostCell summary={item} currencySymbol={rowCurrencySymbol(item)} completed={isCompletedRun(item)} runtimeCosts={runtimeCostsSnapshot(item.runtime_config_snapshot)} />
+                        </div>
                       </div>
 
                       <div className="mt-3 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
@@ -1085,7 +1133,7 @@ export default function StandardBacktestHistoryWorkspace() {
                         <span className="font-semibold">Runtime Settings:</span> {formatRuntimeSummary(item)}
                       </div>
 
-                      <div className="mt-3 rounded-lg border border-primary/30 bg-primary/10 px-3 py-2 text-xs text-primary">
+                      <div className="mt-3 rounded-lg border border-primary/30 bg-primary/10 px-3 py-2 text-xs text-violet-300">
                         <span className="font-semibold">Advanced Filters:</span> {formatFilterSummary(item)}
                       </div>
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
@@ -15,6 +15,7 @@ import {
   Loader2,
   Play,
   RefreshCcw,
+  ShieldCheck,
   SlidersHorizontal,
   Wallet,
   X,
@@ -32,7 +33,9 @@ import { Label } from "@/components/ui/label";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
@@ -48,12 +51,21 @@ import {
   type InstrumentOption,
   type RuntimePresetOption,
   type StrategyOption,
+  type StrategySource,
+  type BacktestConfigResponse,
 } from "@/lib/api/backtests";
 import { formatChartDateTimeIST, formatDateIST, formatDateTimeIST } from "@/lib/timezone";
+import { DATE_PRESETS, resolveDatePreset, type DatePresetKey } from "@/lib/backtest/datePresets";
+import { INITIAL_TRADING_COSTS, PREVIEW_STALE_CODE, evaluateTradingCosts, withPreviewFingerprint, type TradingCostsState } from "@/lib/backtest/tradingCosts";
+import { TradingCostsResult, TradingCostsSection, tradingCostsSummaryLabel } from "@/components/backtest-workspace/TradingCostsSection";
 
+
+// Exact wording required by product for every insufficient-credit case (pre-check,
+// 402 from the API, or a worker that could not charge at finalization).
+const INSUFFICIENT_CREDITS_MESSAGE = "Your backtest credits are insufficient.";
 
 const BACKTEST_READY_STATUSES = new Set(["PUBLISHED", "DEPLOYED", "BACKTEST_READY", "LIVE_APPROVED", "PRIVATE_DEPLOYED", "PRIVATE"]);
-const BACKTEST_BLOCKED_STATUSES = new Set(["UNDER_DEVELOPMENT", "DRAFT", "WORKSPACE_CREATED", "NEEDS_CLARIFICATION", "SUBMITTED", "UNDER_REVIEW", "REJECTED", "ARCHIVED", "CANCELLED", "PENDING"]);
+const BACKTEST_BLOCKED_STATUSES = new Set(["UNDER_DEVELOPMENT", "DRAFT", "WORKSPACE_CREATED", "NEEDS_CLARIFICATION", "SUBMITTED", "UNDER_REVIEW", "REJECTED", "ARCHIVED", "CANCELLED", "PENDING", "VERIFICATION_PENDING", "VERIFICATION_RUNNING", "VERIFICATION_FAILED"]);
 
 const isBacktestEligibleStrategyOption = (strategy: StrategyOption): boolean => {
   const lifecycle = String(strategy.lifecycleStatus || strategy.lifecycle_status || strategy.status || "").toUpperCase();
@@ -70,6 +82,28 @@ const isBacktestEligibleStrategyOption = (strategy: StrategyOption): boolean => 
   if (visibility === "PRIVATE") return BACKTEST_READY_STATUSES.has(lifecycle);
   return BACKTEST_READY_STATUSES.has(lifecycle) || !lifecycle;
 };
+
+// Picker groups. The server classifies every strategy (strategySource); the visibility
+// fallback only covers an older API that does not send it yet.
+const STRATEGY_SOURCE_ORDER: StrategySource[] = ["MINE", "PRIVATE", "COMMUNITY", "TEMPLATE"];
+const STRATEGY_SOURCE_LABEL: Record<StrategySource, string> = {
+  MINE: "My Strategies",
+  PRIVATE: "My Assigned Strategies",
+  COMMUNITY: "Community · published by other users",
+  TEMPLATE: "Platform Templates",
+};
+const CREATION_METHOD_LABEL: Record<string, string> = {
+  INDICATOR_BUILDER: "Indicator Builder",
+  PYTHON_EDITOR: "Python",
+  PYTHON_UPLOAD: "Python upload",
+};
+
+const strategySourceOf = (strategy: StrategyOption): StrategySource => {
+  if (strategy.strategySource && STRATEGY_SOURCE_LABEL[strategy.strategySource]) return strategy.strategySource;
+  return String(strategy.visibility || "").toUpperCase() === "PUBLIC" ? "TEMPLATE" : "PRIVATE";
+};
+
+const shortVersion = (sha?: string | null): string => (sha ? sha.slice(0, 10) : "");
 
 const FIELD_HELP: Record<string, string> = {
   "Initial Capital": "Starting capital used for this backtest. It affects risk sizing, equity curve, and drawdown calculations. Example: 100,000. Keep it close to the account size you want to simulate.",
@@ -333,6 +367,39 @@ const META_PARAMETER_KEYS = new Set([
 
 const toDateInput = (value: Date) => value.toISOString().slice(0, 10);
 
+const SectionCard = ({
+  step,
+  title,
+  description,
+  aside,
+  children,
+}: {
+  step: number;
+  title: string;
+  description?: string;
+  aside?: ReactNode;
+  children: ReactNode;
+}) => (
+  <Card className="min-w-0 rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
+    <CardHeader className="pb-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex min-w-0 items-start gap-3">
+          <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-primary/40 bg-primary/15 text-xs font-semibold text-violet-200">{step}</span>
+          <div className="min-w-0">
+            <CardTitle className="text-base text-foreground">{title}</CardTitle>
+            {description ? <CardDescription className="text-xs text-muted-foreground">{description}</CardDescription> : null}
+          </div>
+        </div>
+        {aside}
+      </div>
+    </CardHeader>
+    <CardContent className="space-y-4">{children}</CardContent>
+  </Card>
+);
+
+const FieldError = ({ message }: { message?: string | null }) =>
+  message ? <p className="text-[11px] text-rose-300" role="alert">{message}</p> : null;
+
 const safeNumber = (value: unknown, fallback = 0): number => {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
@@ -450,7 +517,7 @@ const EquityPreviewTooltip = ({ active, payload, currencySymbol }: { active?: bo
   return (
     <div className="rounded-xl border border-border/50 bg-background/95 px-3 py-2 text-xs shadow-xl backdrop-blur">
       <p className="font-semibold text-foreground">{point.label}</p>
-      <p className="mt-1 text-primary">Equity: {formatCurrency(point.equity, currencySymbol || "₹")}</p>
+      <p className="mt-1 text-violet-300">Equity: {formatCurrency(point.equity, currencySymbol || "₹")}</p>
       {point.pnl !== null && <p className={point.pnl >= 0 ? "text-emerald-300" : "text-rose-300"}>PnL: {formatCurrency(point.pnl, currencySymbol || "₹")}</p>}
     </div>
   );
@@ -523,12 +590,13 @@ export default function StandardBacktestWorkspace() {
 
   const [initialLoading, setInitialLoading] = useState(true);
   const [initialError, setInitialError] = useState<string | null>(null);
+  const [deepLinkNotice, setDeepLinkNotice] = useState<string | null>(null);
 
   const [strategies, setStrategies] = useState<StrategyOption[]>([]);
   const [instruments, setInstruments] = useState<InstrumentOption[]>([]);
   const [timeframes, setTimeframes] = useState<string[]>([]);
 
-  const [limits, setLimits] = useState<{ max_backtests_per_day?: number; max_date_range_days?: number } | null>(null);
+  const [limits, setLimits] = useState<NonNullable<BacktestConfigResponse["limits"]> | null>(null);
   const [creditSnapshot, setCreditSnapshot] = useState<{
     totalAvailable: number;
     walletBalance: number;
@@ -550,8 +618,12 @@ export default function StandardBacktestWorkspace() {
   });
   const [endDate, setEndDate] = useState<string>(() => toDateInput(new Date()));
 
-  const [parameterValues, setParameterValues] = useState<Record<string, string>>({});
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [tradingCosts, setTradingCosts] = useState<TradingCostsState>(INITIAL_TRADING_COSTS);
+  const [submitAttempted, setSubmitAttempted] = useState(false);
+  const [activeDatePreset, setActiveDatePreset] = useState<DatePresetKey | null>(null);
+  const [coverageCache, setCoverageCache] = useState<Record<string, { start: string; end: string } | null>>({});
+  const [coverageLoading, setCoverageLoading] = useState(false);
+  const [datePresetNotice, setDatePresetNotice] = useState<string | null>(null);
   const [runtimeSettingsOpen, setRuntimeSettingsOpen] = useState(false);
   const [runtimeTab, setRuntimeTab] = useState<RuntimeTab>("risk");
   const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfig>(() => cloneRuntimeConfig(SYSTEM_RUNTIME_DEFAULTS));
@@ -599,6 +671,17 @@ export default function StandardBacktestWorkspace() {
   const selectedStrategy = useMemo(
     () => strategies.find((strategy) => strategy.id === selectedStrategyId) || null,
     [strategies, selectedStrategyId],
+  );
+
+  const strategyGroups = useMemo(
+    () =>
+      STRATEGY_SOURCE_ORDER.map((source) => ({
+        source,
+        items: strategies
+          .filter((strategy) => strategySourceOf(strategy) === source)
+          .sort((a, b) => a.name.localeCompare(b.name)),
+      })).filter((group) => group.items.length > 0),
+    [strategies],
   );
 
   const selectedInstrument = useMemo(
@@ -671,13 +754,12 @@ export default function StandardBacktestWorkspace() {
     setSelectedDays((prev) => (prev.includes(day) ? prev.filter((item) => item !== day) : [...prev, day]));
   }, []);
 
+  // Cost overrides belong to one instrument: start from its defaults again on change.
   useEffect(() => {
-    const nextValues: Record<string, string> = {};
-    parameterFields.forEach((field) => {
-      nextValues[field.key] = field.value;
-    });
-    setParameterValues(nextValues);
-  }, [parameterFields]);
+    setTradingCosts(INITIAL_TRADING_COSTS);
+  }, [selectedInstrumentId]);
+
+  const costsEvaluation = useMemo(() => evaluateTradingCosts(selectedInstrument, tradingCosts), [selectedInstrument, tradingCosts]);
 
   useEffect(() => {
     if (!selectedStrategyId) {
@@ -805,8 +887,10 @@ export default function StandardBacktestWorkspace() {
         ...runtimeConfig.execution,
         intraday_square_off: supportsIntradaySquareOff ? Boolean(runtimeConfig.execution.intraday_square_off) : false,
       },
+      // Omitted when costs are off, so the backend keeps the legacy zero-cost path.
+      ...(costsEvaluation.request ? { costs: costsEvaluation.request } : {}),
     };
-  }, [initialCapital, runtimeConfig, supportsIntradaySquareOff]);
+  }, [costsEvaluation.request, initialCapital, runtimeConfig, supportsIntradaySquareOff]);
 
   useEffect(() => {
     if (!supportsIntradaySquareOff && runtimeConfig.execution.intraday_square_off) {
@@ -851,6 +935,8 @@ export default function StandardBacktestWorkspace() {
       }
     }
 
+    messages.push(...costsEvaluation.errors);
+
     return messages;
   }, [
     selectedStrategyId,
@@ -864,7 +950,22 @@ export default function StandardBacktestWorkspace() {
     selectedSession,
     customStartTime,
     customEndTime,
+    costsEvaluation.errors,
   ]);
+
+  const fieldErrors = useMemo(() => {
+    const errors: Partial<Record<"strategy" | "instrument" | "timeframe" | "dates" | "capital" | "customTime", string>> = {};
+    if (!selectedStrategyId) errors.strategy = "Select a strategy.";
+    if (!selectedInstrumentId) errors.instrument = "Select an instrument.";
+    if (!selectedTimeframe) errors.timeframe = "Select a timeframe.";
+    if (!startDate || !endDate) errors.dates = "Select a valid date range.";
+    else if (new Date(startDate) >= new Date(endDate)) errors.dates = "End date must be after start date.";
+    if (safeNumber(initialCapital, 0) <= 0) errors.capital = "Initial capital must be greater than 0.";
+    if (advancedFiltersEnabled && selectedSession === "CUSTOM" && (!isValidTimeValue(customStartTime) || !isValidTimeValue(customEndTime))) {
+      errors.customTime = "Use valid HH:mm start and end times.";
+    }
+    return errors;
+  }, [selectedStrategyId, selectedInstrumentId, selectedTimeframe, startDate, endDate, initialCapital, advancedFiltersEnabled, selectedSession, customStartTime, customEndTime]);
 
   const isReadyForRun = validationErrors.length === 0;
 
@@ -901,10 +1002,7 @@ export default function StandardBacktestWorkspace() {
           subscriptionState: configData.credits?.subscription_state ?? null,
         });
 
-        nextStrategies = (configData.strategies || []).map((item) => ({
-          id: item.id,
-          name: item.name,
-        }));
+        nextStrategies = (configData.strategies || []).map((item) => ({ ...item }));
       }
 
       if (strategyResult.status === "fulfilled") {
@@ -964,8 +1062,14 @@ export default function StandardBacktestWorkspace() {
 
       if (queryStrategyId && nextStrategies.some((item) => item.id === queryStrategyId)) {
         setSelectedStrategyId(queryStrategyId);
-      } else if (nextStrategies.length === 1) {
-        setSelectedStrategyId(nextStrategies[0].id);
+        setDeepLinkNotice(null);
+      } else {
+        if (queryStrategyId) {
+          setDeepLinkNotice(
+            "The strategy from this link is not available for backtesting. It may be private, unpublished or archived, or its latest changes have not passed verification yet.",
+          );
+        }
+        if (nextStrategies.length === 1) setSelectedStrategyId(nextStrategies[0].id);
       }
 
       if (queryInstrumentId && nextInstruments.some((item) => String(item.id) === queryInstrumentId)) {
@@ -1018,7 +1122,8 @@ export default function StandardBacktestWorkspace() {
     setPreviewWarnings([]);
     setAvailability(null);
     setCostPreview(null);
-    setLastPreviewSignature("");
+    // lastPreviewSignature is kept so the UI can say "Re-preview"; with availability and
+    // costPreview cleared (and the signature mismatch) a stale preview can never run.
   }, [requestSignature]);
 
   const runPreview = useCallback(async (): Promise<{ availability: DataAvailabilityResponse; cost: CostPreviewResponse } | null> => {
@@ -1048,6 +1153,9 @@ export default function StandardBacktestWorkspace() {
           end_date: endDate,
           capital: safeNumber(initialCapital, 0),
           advanced_filters: advancedFilterPayload,
+          // Same runtime config as Run, so the backend checks trading costs and the
+          // effective candle price basis exactly as the run will.
+          runtime_config: buildRuntimeConfigForRequest(),
         }),
       ]);
 
@@ -1079,9 +1187,9 @@ export default function StandardBacktestWorkspace() {
         warnings.push("Large candle scope detected. Multi-year execution may take a long time, but AlgoAgentX will keep it running in the background.");
       }
       if (costData.cost_feasible === false) {
-        warnings.push("Insufficient credits for this run. Reduce scope or add credits.");
+        warnings.push(INSUFFICIENT_CREDITS_MESSAGE);
       }
-      if (costData.can_run === false && costData.cost_feasible !== false) {
+      if (costData.can_run === false && costData.cost_feasible !== false && costData.trading_costs?.valid !== false) {
         warnings.push("Preview is not feasible for this filter scope. Review the filtered candle count before running.");
       }
       setPreviewWarnings(warnings);
@@ -1149,7 +1257,7 @@ export default function StandardBacktestWorkspace() {
 
     if (!previewData.cost?.can_run) {
       if (previewData.cost?.cost_feasible === false) {
-        setRunError("Insufficient credit balance for this run. Adjust scope or add credits.");
+        setRunError(INSUFFICIENT_CREDITS_MESSAGE);
         setInsufficientCreditsHint({
           needed: safeNumber(previewData.cost?.total_cost, 0),
           walletBalance: safeNumber(previewData.cost?.balances?.wallet_balance, 0),
@@ -1171,6 +1279,9 @@ export default function StandardBacktestWorkspace() {
     try {
       const response = await backtestsApi.run({
         strategy_id: selectedStrategyId,
+        // Lets the server reject the run (409) if the strategy changed after it was
+        // selected. The executed version is always pinned server-side.
+        strategy_version: selectedStrategy?.userAuthored ? selectedStrategy.strategyVersion || null : null,
         instrument_id: Number(selectedInstrumentId),
         timeframe: selectedTimeframe,
         start_date: startDate,
@@ -1178,7 +1289,8 @@ export default function StandardBacktestWorkspace() {
         capital: safeNumber(initialCapital, 0),
         save_result: true,
         advanced_filters: advancedFilterPayload,
-        runtime_config: buildRuntimeConfigForRequest(),
+        // Costs run only on the exact configuration this Preview resolved (server-checked).
+        runtime_config: withPreviewFingerprint(buildRuntimeConfigForRequest(), costPreview?.trading_costs?.fingerprint),
         strategy_preset_id: selectedRuntimePresetId && selectedRuntimePresetId !== "DEFAULT" && selectedRuntimePresetId !== "CUSTOM" ? selectedRuntimePresetId : null,
       });
 
@@ -1226,7 +1338,18 @@ export default function StandardBacktestWorkspace() {
 
           if (jobStatus === "failed") {
             const resultData = job.result_data || {};
-            throw new Error(resultData.error || job.message || "Background backtest failed.");
+            const failureMessage = String(resultData.error || job.message || "Background backtest failed.");
+            if (failureMessage.includes(INSUFFICIENT_CREDITS_MESSAGE)) {
+              // The worker re-checks the exact cost and charges at finalization; nothing
+              // was charged. Show the same insufficient-credit actions as a 402.
+              setInsufficientCreditsHint({
+                needed: safeNumber(costPreview?.total_cost ?? costPreview?.credit_cost, 0),
+                walletBalance: safeNumber(costPreview?.balances?.wallet_balance, 0),
+                includedBalance: safeNumber(costPreview?.balances?.included_balance, 0),
+              });
+              throw new Error(INSUFFICIENT_CREDITS_MESSAGE);
+            }
+            throw new Error(failureMessage);
           }
         }
       }
@@ -1258,14 +1381,20 @@ export default function StandardBacktestWorkspace() {
     } catch (error) {
       const parsed = parseApiError(error);
       const detail = parsed.raw?.detail;
+      const insufficientFromJob = error instanceof Error && error.message === INSUFFICIENT_CREDITS_MESSAGE;
       if (detail && typeof detail === "object" && detail.code === "INSUFFICIENT_CREDITS") {
         setInsufficientCreditsHint({
-          needed: safeNumber(detail.needed, 0),
+          needed: safeNumber(detail.needed ?? costPreview?.total_cost, 0),
           walletBalance: safeNumber(detail.wallet_balance, 0),
           includedBalance: safeNumber(detail.included_balance, 0),
         });
-      } else {
+      } else if (!insufficientFromJob) {
         setInsufficientCreditsHint(null);
+      }
+      if (detail && typeof detail === "object" && detail.code === PREVIEW_STALE_CODE) {
+        // Settings or data changed after Preview: drop it so only a fresh Preview can run.
+        setCostPreview(null);
+        setAvailability(null);
       }
 
       if (detail && typeof detail === "object" && detail.code === "MARKET_DATA_UNAVAILABLE") {
@@ -1291,6 +1420,7 @@ export default function StandardBacktestWorkspace() {
     requestSignature,
     runPreview,
     selectedInstrumentId,
+    selectedStrategy,
     selectedStrategyId,
     selectedTimeframe,
     startDate,
@@ -1300,6 +1430,50 @@ export default function StandardBacktestWorkspace() {
     buildRuntimeConfigForRequest,
     selectedRuntimePresetId,
   ]);
+
+  // Quick date ranges come from the real candle coverage of the selected market.
+  // Coverage is fetched once per instrument/timeframe on click; this is not a preview.
+  const applyDatePreset = useCallback(async (preset: DatePresetKey) => {
+    if (!selectedInstrumentId || !selectedTimeframe) {
+      setDatePresetNotice("Select an instrument and timeframe first.");
+      return;
+    }
+    setDatePresetNotice(null);
+    const cacheKey = `${selectedInstrumentId}|${selectedTimeframe}`;
+    let coverage = coverageCache[cacheKey];
+    if (coverage === undefined) {
+      setCoverageLoading(true);
+      try {
+        const data = await backtestsApi.getDataAvailability({ instrument_id: Number(selectedInstrumentId), timeframe: selectedTimeframe });
+        const start = String(data.dataset_start || data.min_timestamp || "").slice(0, 10);
+        const end = String(data.dataset_end || data.max_timestamp || "").slice(0, 10);
+        coverage = start && end ? { start, end } : null;
+      } catch (error) {
+        setDatePresetNotice(formatErrorMessage(parseApiError(error)));
+        setCoverageLoading(false);
+        return;
+      }
+      setCoverageLoading(false);
+      setCoverageCache((previous) => ({ ...previous, [cacheKey]: coverage ?? null }));
+    }
+    if (!coverage) {
+      setDatePresetNotice("No candles are stored for this instrument and timeframe yet.");
+      return;
+    }
+    const range = resolveDatePreset(preset, coverage);
+    if (range.start >= range.end) {
+      setDatePresetNotice(`Not enough data for ${preset}. Stored candles: ${coverage.start} → ${coverage.end}.`);
+      return;
+    }
+    setStartDate(range.start);
+    setEndDate(range.end);
+    setActiveDatePreset(preset);
+  }, [coverageCache, selectedInstrumentId, selectedTimeframe]);
+
+  useEffect(() => {
+    setActiveDatePreset(null);
+    setDatePresetNotice(null);
+  }, [selectedInstrumentId, selectedTimeframe]);
 
   const resultSummary = useMemo(() => {
     const runSummary = runResponse?.result || null;
@@ -1347,20 +1521,45 @@ export default function StandardBacktestWorkspace() {
         : hasPreviewEverRun
           ? "stale"
           : "idle";
-  const canRunBacktest = isReadyForRun && previewIsCurrent && !isPreviewNotFeasible && !isPreviewing && !isRunning;
-  const runButtonLabel = isRunning
-    ? "Running Backtest..."
+  // costPreview is cleared whenever the request changes, so its trading-cost check always matches the form.
+  const costsDisplay = useMemo(
+    () => evaluateTradingCosts(selectedInstrument, tradingCosts, costPreview?.trading_costs),
+    [selectedInstrument, tradingCosts, costPreview],
+  );
+  const isTradingCostsInvalid = Boolean(previewIsCurrent && costPreview?.trading_costs?.valid === false);
+  const canRunBacktest = isReadyForRun && previewIsCurrent && !isPreviewNotFeasible && !isTradingCostsInvalid && !isPreviewing && !isRunning;
+  // One state-driven action: Preview Data -> Run Backtest · X credits -> Re-preview.
+  // Previews only ever run on click; settings changes never trigger one.
+  const primaryActionLabel = isRunning
+    ? "Running backtest…"
     : isPreviewing
-      ? "Previewing..."
-    : isCreditInsufficient
-      ? "Insufficient Credits"
-      : isPreviewNotFeasible
-        ? "Preview Not Feasible"
-        : previewStatus === "stale"
-          ? "Preview Updated Data"
-          : previewStatus === "idle" || previewStatus === "error"
-            ? "Preview Data First"
-            : "Run Backtest";
+      ? "Previewing…"
+      : previewIsCurrent
+        ? isTradingCostsInvalid
+          ? "Fix trading costs"
+          : isCreditInsufficient
+          ? "Insufficient credits"
+          : isPreviewNotFeasible
+            ? "Preview not feasible"
+            : `Run Backtest · ${formatNumber(estimatedCost ?? 0, 0)} credits`
+        : hasPreviewEverRun
+          ? "Re-preview"
+          : "Preview Data";
+  const primaryActionIsRun = previewIsCurrent && !isRunning && !isPreviewing;
+  const primaryActionDisabled = isRunning || isPreviewing || (previewIsCurrent && !canRunBacktest);
+  const handlePrimaryAction = () => {
+    if (isRunning || isPreviewing) return;
+    if (!isReadyForRun) {
+      setSubmitAttempted(true);
+      return;
+    }
+    if (previewIsCurrent) {
+      if (canRunBacktest) void runBacktest();
+      return;
+    }
+    void runPreview();
+  };
+  const showFieldErrors = submitAttempted;
   const resultCurrencySymbol = resultSummary?.currency_symbol || currencySymbolForCode(resultSummary?.account_currency) || selectedInstrument?.currency_symbol || currencySymbolForCode(selectedInstrument?.account_currency);
   const resultQuantityMode = resultSummary?.quantity_mode || selectedInstrument?.quantity_mode || "SHARES";
   const resultWarnings = useMemo(() => {
@@ -1514,7 +1713,7 @@ export default function StandardBacktestWorkspace() {
       <Label className="text-muted-foreground"><FieldLabel label={label} help={help} /></Label>
       <Select value={String(value ?? options[0]?.value ?? "")} onValueChange={(next) => onValueChange(safeNumber(next, options[0]?.value ?? 0))}>
         <SelectTrigger className="h-11 rounded-xl border-border/50 bg-card/20 text-foreground"><SelectValue /></SelectTrigger>
-        <SelectContent className="z-[130] rounded-xl border-border/60 bg-[#34135c] text-foreground">
+        <SelectContent className="z-[130] rounded-xl border-border/60 bg-navy-700 text-foreground">
           {options.map((option) => <SelectItem key={`${label}-${option.value}`} value={String(option.value)}>{option.label}</SelectItem>)}
         </SelectContent>
       </Select>
@@ -1538,7 +1737,7 @@ const FieldLabel = ({ label, help }: { label: string; help?: string }) => (
         className="absolute inset-0 cursor-default"
         onClick={() => setRuntimeSettingsOpen(false)}
       />
-      <aside className="relative z-[121] flex h-full w-full max-w-3xl flex-col border-l border-border/60 bg-[#211042]/95 shadow-2xl backdrop-blur-xl">
+      <aside className="relative z-[121] flex h-full w-full max-w-3xl flex-col border-l border-border/60 bg-navy-800/95 shadow-2xl backdrop-blur-xl">
         <div className="flex items-start justify-between gap-4 border-b border-border/50 px-5 py-4">
           <div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1562,7 +1761,7 @@ const FieldLabel = ({ label, help }: { label: string; help?: string }) => (
                 <SelectTrigger className="h-11 rounded-xl border-border/50 bg-card/20 text-foreground">
                   <SelectValue placeholder="Strategy Default" />
                 </SelectTrigger>
-                <SelectContent className="z-[130] rounded-xl border-border/60 bg-[#34135c] text-foreground">
+                <SelectContent className="z-[130] rounded-xl border-border/60 bg-navy-700 text-foreground">
                   <SelectItem value="DEFAULT">Strategy Default</SelectItem>
                   {runtimePresets.map((preset) => (
                     <SelectItem key={preset.id} value={String(preset.id)}>
@@ -1679,284 +1878,548 @@ const FieldLabel = ({ label, help }: { label: string; help?: string }) => (
     </div>
   ) : null;
 
-  return (
-    <div className="space-y-6">
-      {runtimeSettingsModal}
-      <header className="space-y-2">
-        <h1 className="text-3xl font-semibold tracking-tight text-foreground">Backtest Studio</h1>
-        <p className="text-sm text-muted-foreground">
-          Configure strategy, validate data and credits, then run a stable backtest with production market data.
-        </p>
-        <p className="text-xs text-muted-foreground">
-          Tip: run preview before execution to validate coverage, candle scope, and credit impact.
-        </p>
-      </header>
+  const selectedPresetLabel = selectedRuntimePresetId === "CUSTOM" || runtimeIsCustom
+    ? "Custom"
+    : selectedRuntimePresetId === "DEFAULT"
+      ? "Default"
+      : (runtimePresets.find((item) => String(item.id) === String(selectedRuntimePresetId))?.name || "Preset");
+  const openRuntimeDrawer = (tab: RuntimeTab) => {
+    setRuntimeTab(tab);
+    setRuntimeSettingsOpen(true);
+  };
+  const riskPercentLabel = `${(safeNumber(runtimeConfig.risk.risk_percent, 0) * 100).toFixed(2)}%`;
+  const strategyChips: string[] = [
+    `SL ${String(runtimeConfig.sl_tp.sl_mode || "—").replaceAll("_", " ")}`,
+    `RR ${runtimeConfig.sl_tp.rr_ratio ?? "—"}`,
+    breakEvenEnabled ? "Break-even" : null,
+    trailingEnabled ? "Trailing" : null,
+    partialExitEnabled ? "Partial exit" : null,
+    strategyParamEntries.length ? `${strategyParamEntries.length} parameter${strategyParamEntries.length === 1 ? "" : "s"}` : null,
+  ].filter(Boolean) as string[];
+  const riskChips: string[] = [
+    String(positionSizeMode).replaceAll("_", " "),
+    positionSizeMode === "FIXED_LOT"
+      ? `Lot ${runtimeConfig.risk.fixed_lot ?? "—"}`
+      : positionSizeMode === "FIXED_QUANTITY"
+        ? `Qty ${runtimeConfig.risk.fixed_quantity ?? "—"}`
+        : `Risk ${riskPercentLabel}`,
+    `Max open ${runtimeConfig.execution.max_open_positions ?? 1}`,
+    runtimeConfig.execution.max_trades_per_day ? `Max ${runtimeConfig.execution.max_trades_per_day}/day` : "No daily trade cap",
+    supportsIntradaySquareOff && runtimeConfig.execution.intraday_square_off ? "Intraday square-off" : null,
+  ].filter(Boolean) as string[];
+  const filterChips: Array<{ key: string; label: string; onRemove: () => void }> = advancedFiltersEnabled
+    ? [
+        ...DAY_OPTIONS.filter((day) => selectedDays.includes(day.value)).map((day) => ({
+          key: `day-${day.value}`,
+          label: day.short,
+          onRemove: () => toggleTradingDay(day.value),
+        })),
+        ...(selectedSession !== "ALL"
+          ? [{
+              key: "session",
+              label: selectedSession === "CUSTOM"
+                ? `${customStartTime || "--:--"}–${customEndTime || "--:--"} ${advancedTimezone || DEFAULT_TIMEZONE}`
+                : SESSION_OPTIONS.find((item) => item.value === selectedSession)?.label || selectedSession,
+              onRemove: () => setSelectedSession("ALL"),
+            }]
+          : []),
+      ]
+    : [];
+  const coverageKey = `${selectedInstrumentId}|${selectedTimeframe}`;
+  const knownCoverage = selectedInstrumentId && selectedTimeframe ? coverageCache[coverageKey] : null;
+  const chipClass = "rounded-full border border-border/60 bg-card/30 px-2.5 py-1 text-[11px] text-muted-foreground";
+  const triggerClass = "h-11 rounded-xl border-border/50 bg-card/20 text-foreground data-[placeholder]:text-muted-foreground";
+  const errorRing = (message?: string) => (showFieldErrors && message ? "border-rose-400/70" : "");
 
-      <section className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-5">
-        <Card className="rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
-          <CardHeader className="pb-2">
-            <CardDescription className="text-muted-foreground">Available Credits</CardDescription>
-            <CardTitle className="text-2xl text-foreground">{formatNumber(totalAvailableCredits, 0)}</CardTitle>
-          </CardHeader>
-          <CardContent className="pt-0 text-xs text-muted-foreground">
-            <div className="inline-flex items-center gap-2">
-              <Wallet className="h-4 w-4" />
-              Deduction order: {deductionOrderLabel}
+  const primaryActionButton = (extraClass = "") => (
+    <Button
+      type="button"
+      onClick={handlePrimaryAction}
+      disabled={primaryActionDisabled}
+      data-testid="backtest-primary-action"
+      className={`h-11 w-full rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60 ${extraClass}`}
+    >
+      {isRunning || isPreviewing ? (
+        <Loader2 className="mr-2 h-4 w-4 shrink-0 animate-spin" />
+      ) : primaryActionIsRun ? (
+        <Play className="mr-2 h-4 w-4 shrink-0" />
+      ) : (
+        <Database className="mr-2 h-4 w-4 shrink-0" />
+      )}
+      <span className="truncate">{primaryActionLabel}</span>
+    </Button>
+  );
+
+  const summaryRow = (label: string, value: ReactNode) => (
+    <div className="flex items-start justify-between gap-3 py-1.5 text-xs">
+      <span className="shrink-0 text-muted-foreground">{label}</span>
+      <span className="min-w-0 text-right font-medium text-foreground [overflow-wrap:anywhere]">{value}</span>
+    </div>
+  );
+
+  const runSummary = (
+    <Card className="min-w-0 rounded-xl border border-border/50 bg-card/40 shadow-xl backdrop-blur-xl" data-testid="run-summary">
+      <CardHeader className="pb-2">
+        <CardTitle className="text-base text-foreground">Run Summary</CardTitle>
+        <CardDescription className="text-xs text-muted-foreground">Preview checks data coverage and credit cost before execution.</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className="divide-y divide-border/30">
+          {summaryRow("Strategy", selectedStrategy?.name || "—")}
+          {summaryRow("Market", selectedInstrument ? `${selectedInstrument.symbol}${selectedTimeframe ? ` · ${selectedTimeframe}` : ""}` : "—")}
+          {summaryRow("Range", startDate && endDate ? `${startDate} → ${endDate}` : "—")}
+          {summaryRow("Capital", formatNumber(safeNumber(initialCapital, 0), 0))}
+          {summaryRow("Settings", selectedPresetLabel)}
+          {summaryRow("Trading costs", tradingCostsSummaryLabel(costsDisplay))}
+          {summaryRow("Filters", advancedFiltersEnabled ? activeFilterSummary : "None")}
+        </div>
+
+        {previewIsCurrent && availability && costPreview ? (
+          <div className="space-y-2 rounded-xl border border-border/50 bg-card/20 p-3" data-testid="preview-result">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
+              {availability.available && costPreview.can_run ? (
+                <CheckCircle2 className="h-4 w-4 text-emerald-300" />
+              ) : (
+                <AlertTriangle className="h-4 w-4 text-amber-300" />
+              )}
+              <span className="text-foreground">{availability.available ? "Data available" : "Data missing"}</span>
+              {availability.coverage_pct !== null && availability.coverage_pct !== undefined ? (
+                <span className="text-muted-foreground">· {Number(availability.coverage_pct).toFixed(1)}% coverage</span>
+              ) : null}
             </div>
-          </CardContent>
-        </Card>
-
-        <Card className="rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
-          <CardHeader className="pb-2">
-            <CardDescription className="text-muted-foreground">Subscription Credits</CardDescription>
-            <CardTitle className="text-2xl text-foreground">{formatNumber(subscriptionCredits, 0)}</CardTitle>
-          </CardHeader>
-          <CardContent className="pt-0 text-xs text-muted-foreground">
-            Included plan credits remaining in current cycle
-          </CardContent>
-        </Card>
-
-        <Card className="rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
-          <CardHeader className="pb-2">
-            <CardDescription className="text-muted-foreground">Wallet Credits</CardDescription>
-            <CardTitle className="text-2xl text-foreground">{formatNumber(walletCredits, 0)}</CardTitle>
-          </CardHeader>
-          <CardContent className="pt-0 text-xs text-muted-foreground">
-            Manual top-up credits that stay after plan usage
-          </CardContent>
-        </Card>
-
-        <Card className="rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
-          <CardHeader className="pb-2">
-            <CardDescription className="text-muted-foreground">Estimated Run Cost</CardDescription>
-            <CardTitle className="text-2xl text-foreground">{estimatedCost !== null ? formatNumber(estimatedCost, 0) : "—"}</CardTitle>
-          </CardHeader>
-          <CardContent className="pt-0 text-xs text-muted-foreground">
-            <div className="inline-flex items-center gap-2">
-              <DollarSign className="h-4 w-4" />
-              Based on timeframe, range, and candle volume
+            <div className="divide-y divide-border/30">
+              {summaryRow("Stored data", `${availability.dataset_start || availability.min_timestamp ? formatDateIST(availability.dataset_start || availability.min_timestamp || "") : "—"} → ${availability.dataset_end || availability.max_timestamp ? formatDateIST(availability.dataset_end || availability.max_timestamp || "") : "—"}`)}
+              {summaryRow("Candles", advancedFiltersEnabled
+                ? `${formatNumber(candlesAfterFilters, 0)} of ${formatNumber(candlesBeforeFilters, 0)} (−${formatPercent(filterReductionPct)}, ${formatNumber(candlesRemovedByFilters, 0)} removed)`
+                : formatNumber(candlesAfterFilters, 0))}
+              {advancedFiltersEnabled ? summaryRow("Preview filters", previewFilterSummary) : null}
+              {costPreview.trading_costs
+                ? summaryRow("Price basis", `${costPreview.trading_costs.price_basis || "UNKNOWN"} · ${costPreview.trading_costs.enabled === false ? "costs off" : costPreview.trading_costs.valid === false ? "costs blocked" : "costs verified"}`)
+                : null}
+              {summaryRow("Credit rule", costPreview.pricing_rule || costPreview.breakdown?.rule_set_name || "Default Backtest Candle Rule")}
             </div>
-          </CardContent>
-        </Card>
-
-        <Card className="rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
-          <CardHeader className="pb-2">
-            <CardDescription className="text-muted-foreground">Balance After Run</CardDescription>
-            <CardTitle className={`text-2xl ${postRunBalance !== null && postRunBalance > 0 ? "text-foreground" : "text-rose-300"}`}>
-              {postRunBalance !== null ? formatNumber(postRunBalance, 0) : "—"}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="pt-0 text-xs text-muted-foreground">
-            {isCreditInsufficient ? "Insufficient credits for current scope" : "Projected total after deduction"}
-          </CardContent>
-        </Card>
-      </section>
-
-      <Card className="rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
-        <CardHeader>
-          <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
-            <div>
-              <CardTitle className="text-xl text-foreground">Backtest Configuration</CardTitle>
-              <CardDescription className="text-muted-foreground">
-                Select strategy, market scope, and execution settings before preview.
-              </CardDescription>
-            </div>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setRuntimeSettingsOpen(true)}
-              className="w-fit rounded-xl border-border/60 bg-card/20 text-foreground hover:bg-card/40"
-            >
-              <SlidersHorizontal className="mr-2 h-4 w-4" />
-              Strategy Settings
-              <Badge className={`ml-2 ${runtimeIsCustom ? "border-primary/50 bg-primary/20 text-primary-foreground" : "border-border/60 bg-card/30 text-muted-foreground"}`}>
-                {selectedRuntimePresetId === "CUSTOM" || runtimeIsCustom ? "Custom" : selectedRuntimePresetId === "DEFAULT" ? "Default" : (runtimePresets.find((item) => String(item.id) === String(selectedRuntimePresetId))?.name || "Preset")}
-              </Badge>
-            </Button>
           </div>
-        </CardHeader>
-        <CardContent className="space-y-6">
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
+        ) : hasPreviewEverRun && !isPreviewing && !previewError ? (
+          <div className="flex items-start gap-2 rounded-xl border border-amber-400/30 bg-amber-400/10 p-3 text-xs text-amber-100" role="status">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            Settings changed since the last preview. Re-preview before running.
+          </div>
+        ) : null}
+
+        <div className="rounded-xl border border-border/50 bg-card/20 p-3">
+          <p className="mb-1 text-[11px] uppercase tracking-wide text-muted-foreground">Credits</p>
+          <div className="divide-y divide-border/30">
+            {summaryRow("Run cost", estimatedCost !== null && previewIsCurrent ? `${formatNumber(estimatedCost, 0)} credits` : "Preview to see")}
+            {summaryRow("Available", formatNumber(totalAvailableCredits, 0))}
+            {summaryRow(
+              "After run",
+              <span className={isCreditInsufficient ? "text-rose-300" : undefined}>
+                {postRunBalance !== null && previewIsCurrent ? formatNumber(postRunBalance, 0) : "—"}
+              </span>,
+            )}
+          </div>
+          <p className="mt-1 text-[11px] text-muted-foreground">Credits pay for running the backtest. Trading costs are simulated inside the results.</p>
+        </div>
+
+        {showFieldErrors && validationErrors.length > 0 ? (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-100" role="alert">
+            <p className="font-medium">{validationErrors.length} item{validationErrors.length === 1 ? "" : "s"} need attention</p>
+            <ul className="mt-1 list-disc space-y-0.5 pl-4">
+              {validationErrors.map((error) => <li key={error}>{error}</li>)}
+            </ul>
+          </div>
+        ) : null}
+
+        {previewError ? (
+          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200" role="alert">
+            {previewError}
+          </div>
+        ) : null}
+
+        {previewWarnings.length > 0 && previewIsCurrent ? (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-100">
+            <ul className="list-disc space-y-1 pl-4">
+              {previewWarnings.map((warning) => <li key={warning}>{warning}</li>)}
+            </ul>
+          </div>
+        ) : null}
+
+        {isCreditInsufficient && previewIsCurrent ? (
+          <div className="flex flex-wrap gap-2">
+            <Button asChild variant="outline" size="sm" className="rounded-xl"><Link href="/pricing">View Plans</Link></Button>
+            <Button asChild variant="outline" size="sm" className="rounded-xl"><Link href="/credits#credit-packs">Buy Credits</Link></Button>
+          </div>
+        ) : null}
+
+        <div className="hidden space-y-2 lg:block">
+          {primaryActionButton()}
+          {previewIsCurrent && !isRunning ? (
+            <button type="button" onClick={() => void runPreview()} disabled={isPreviewing} className="w-full text-center text-[11px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline">
+              Refresh preview
+            </button>
+          ) : null}
+        </div>
+      </CardContent>
+    </Card>
+  );
+
+  return (
+    <div className="min-w-0 space-y-5 pb-[calc(6rem+env(safe-area-inset-bottom))] lg:pb-0">
+      {runtimeSettingsModal}
+
+      <div className="flex flex-col gap-2 rounded-xl border border-border/50 bg-card/30 px-4 py-3 text-xs text-muted-foreground backdrop-blur-xl sm:flex-row sm:items-center sm:justify-between" data-testid="credit-summary">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1">
+          <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-foreground">
+            <Wallet className="h-4 w-4 text-violet-300" />
+            {formatNumber(totalAvailableCredits, 0)} credits
+          </span>
+          <span>Subscription {formatNumber(subscriptionCredits, 0)} · Wallet {formatNumber(walletCredits, 0)}</span>
+          <span>Order: {deductionOrderLabel}</span>
+          {limits?.max_backtests_per_day ? (
+            <span>
+              {limits.plan_code ? `${limits.plan_code} · ` : ""}Today {limits.daily_backtest_count ?? 0}/{limits.max_backtests_per_day}
+              {limits.max_concurrent_backtests ? ` · Running ${limits.active_backtests ?? 0}/${limits.max_concurrent_backtests}` : ""}
+              {limits.max_date_range_days ? ` · Range ≤ ${limits.max_date_range_days}d` : ""}
+              {limits.max_concurrent_backtests && (limits.active_backtests ?? 0) >= limits.max_concurrent_backtests
+                ? " · A slot frees up when a running backtest finishes"
+                : (limits.daily_backtest_count ?? 0) >= limits.max_backtests_per_day
+                  ? " · Daily limit resets at 00:00 UTC"
+                  : ""}
+            </span>
+          ) : null}
+        </div>
+        <Link href="/credits" className="shrink-0 text-violet-300 hover:text-violet-200">Manage credits</Link>
+      </div>
+
+      {deepLinkNotice ? (
+        <div className="flex items-start gap-2 rounded-xl border border-amber-400/30 bg-amber-400/10 p-3 text-sm text-amber-100" role="status">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>{deepLinkNotice}</span>
+        </div>
+      ) : null}
+
+      <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_320px] xl:grid-cols-[minmax(0,1fr)_380px]">
+        <div className="min-w-0 space-y-5">
+          <SectionCard
+            step={1}
+            title="Strategy"
+            description="Pick a strategy, then review its execution settings."
+            aside={
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => openRuntimeDrawer("sl_tp")}
+                disabled={!selectedStrategyId}
+                className="rounded-xl border-border/60 bg-card/20 text-foreground hover:bg-card/40"
+              >
+                <SlidersHorizontal className="mr-2 h-4 w-4" />
+                Strategy Settings
+                <Badge className={`ml-2 ${runtimeIsCustom ? "border-primary/50 bg-primary/20 text-primary-foreground" : "border-border/60 bg-card/30 text-muted-foreground"}`}>
+                  {selectedPresetLabel}
+                </Badge>
+              </Button>
+            }
+          >
             <div className="space-y-2">
               <Label className="text-muted-foreground">Strategy</Label>
               <Select value={selectedStrategyId} onValueChange={setSelectedStrategyId}>
-                <SelectTrigger className="h-11 rounded-xl border-border/50 bg-card/20 text-foreground data-[placeholder]:text-muted-foreground">
+                <SelectTrigger className={`${triggerClass} ${errorRing(fieldErrors.strategy)}`}>
                   <SelectValue placeholder="Select strategy" />
                 </SelectTrigger>
-                <SelectContent className="z-[90] rounded-xl border-border/60 bg-[#34135c] text-foreground">
-                  {strategies.map((strategy) => {
-                    const visibilityLabel = String(strategy.visibility || "").toUpperCase() === "PUBLIC" ? "Public" : "My Deployed Strategy";
-                    return (
-                      <SelectItem key={strategy.id} value={strategy.id}>
-                        {strategy.name} · {visibilityLabel}
-                      </SelectItem>
-                    );
-                  })}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-2">
-              <Label className="text-muted-foreground">Instrument</Label>
-              <Select value={selectedInstrumentId} onValueChange={setSelectedInstrumentId}>
-                <SelectTrigger className="h-11 rounded-xl border-border/50 bg-card/20 text-foreground data-[placeholder]:text-muted-foreground">
-                  <SelectValue placeholder="Select instrument" />
-                </SelectTrigger>
-                <SelectContent className="z-[90] rounded-xl border-border/60 bg-[#34135c] text-foreground">
-                  {instruments.map((instrument) => (
-                    <SelectItem key={instrument.id} value={String(instrument.id)}>
-                      {instrument.symbol}
-                    </SelectItem>
+                <SelectContent className="z-[90] rounded-xl border-border/60 bg-navy-700 text-foreground">
+                  {strategyGroups.map((group) => (
+                    <SelectGroup key={group.source}>
+                      <SelectLabel className="text-[11px] uppercase tracking-wide text-muted-foreground">
+                        {STRATEGY_SOURCE_LABEL[group.source]}
+                      </SelectLabel>
+                      {group.items.map((strategy) => {
+                        const method = strategy.creationMethod ? CREATION_METHOD_LABEL[strategy.creationMethod] || strategy.creationMethod : null;
+                        const suffix =
+                          group.source === "COMMUNITY"
+                            ? `by ${strategy.authorName || "another user"}`
+                            : group.source === "MINE"
+                              ? [method, strategy.isPublic ? "Published" : "Private"].filter(Boolean).join(" · ")
+                              : group.source === "PRIVATE"
+                                ? "Private"
+                                : "Template";
+                        return (
+                          <SelectItem key={strategy.id} value={strategy.id}>
+                            {strategy.name} · {suffix}
+                          </SelectItem>
+                        );
+                      })}
+                    </SelectGroup>
                   ))}
                 </SelectContent>
               </Select>
-            </div>
-
-            <div className="space-y-2">
-              <Label className="text-muted-foreground">Timeframe</Label>
-              <Select value={selectedTimeframe} onValueChange={setSelectedTimeframe}>
-                <SelectTrigger className="h-11 rounded-xl border-border/50 bg-card/20 text-foreground data-[placeholder]:text-muted-foreground">
-                  <SelectValue placeholder="Select timeframe" />
-                </SelectTrigger>
-                <SelectContent className="z-[90] rounded-xl border-border/60 bg-[#34135c] text-foreground">
-                  {timeframes.map((timeframe) => (
-                    <SelectItem key={timeframe} value={timeframe}>
-                      {timeframe}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-2">
-              <Label className="text-muted-foreground"><FieldLabel label="Initial Capital" /></Label>
-              <Input
-                type="number"
-                min={1}
-                step={1000}
-                value={initialCapital}
-                onChange={(event) => setInitialCapital(event.target.value)}
-                className="rounded-xl border-border/50 bg-card/20 text-foreground placeholder:text-muted-foreground"
-                placeholder="100000"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <div className="space-y-2">
-              <Label className="text-muted-foreground">Start Date</Label>
-              <Input
-                type="date"
-                value={startDate}
-                max={endDate || undefined}
-                onChange={(event) => setStartDate(event.target.value)}
-                className="rounded-xl border-border/50 bg-card/20 text-foreground"
-              />
-            </div>
-            <div className="space-y-2">
-              <Label className="text-muted-foreground">End Date</Label>
-              <Input
-                type="date"
-                value={endDate}
-                min={startDate || undefined}
-                max={toDateInput(new Date())}
-                onChange={(event) => setEndDate(event.target.value)}
-                className="rounded-xl border-border/50 bg-card/20 text-foreground"
-              />
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-border/50 bg-card/20">
-            <button
-              type="button"
-              onClick={() => setAdvancedFiltersOpen((prev) => !prev)}
-              className="flex w-full items-center justify-between px-4 py-3 text-left"
-            >
-              <div className="flex items-start gap-3">
-                <div className="mt-0.5 rounded-xl border border-primary/30 bg-primary/10 p-2 text-primary">
-                  <SlidersHorizontal className="h-4 w-4" />
+              {showFieldErrors ? <FieldError message={fieldErrors.strategy} /> : null}
+              {selectedStrategy ? (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground" data-testid="selected-strategy-meta">
+                  {strategySourceOf(selectedStrategy) === "MINE" && (
+                    <Badge className="border-emerald-300/30 bg-emerald-300/10 text-emerald-200">Your strategy</Badge>
+                  )}
+                  {strategySourceOf(selectedStrategy) === "COMMUNITY" && (
+                    <Badge className="border-sky-400/30 bg-sky-400/10 text-sky-200">
+                      Community · {selectedStrategy.authorName || "another user"}
+                    </Badge>
+                  )}
+                  {strategySourceOf(selectedStrategy) === "TEMPLATE" && (
+                    <Badge className="border-white/15 bg-white/5 text-purple-100">Platform template</Badge>
+                  )}
+                  {strategySourceOf(selectedStrategy) === "PRIVATE" && (
+                    <Badge className="border-white/15 bg-white/5 text-purple-100">Private</Badge>
+                  )}
+                  {selectedStrategy.userAuthored && selectedStrategy.strategyVersion ? (
+                    <span className="inline-flex items-center gap-1" title={`Verified version ${selectedStrategy.strategyVersion}`}>
+                      <ShieldCheck className="h-3 w-3 text-emerald-300" />
+                      Verified version {shortVersion(selectedStrategy.strategyVersion)}
+                    </span>
+                  ) : null}
+                  {strategySourceOf(selectedStrategy) === "COMMUNITY" ? <span>· Source code stays private</span> : null}
                 </div>
-                <div>
-                  <p className="text-sm font-medium text-foreground">Advanced Filters</p>
-                  <p className="text-xs text-muted-foreground">
-                    Optional filters to test strategy performance by weekday, session, or intraday time window.
-                  </p>
-                </div>
+              ) : null}
+            </div>
+
+            {selectedStrategyId ? (
+              <div className="flex flex-wrap items-center gap-1.5" data-testid="strategy-settings-chips">
+                {runtimeConfigLoading ? (
+                  <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 animate-spin" />Loading strategy settings…</span>
+                ) : (
+                  <>
+                    {strategyChips.map((chip) => <span key={chip} className={chipClass}>{chip}</span>)}
+                    {strategyParamEntries.length ? (
+                      <button type="button" onClick={() => openRuntimeDrawer("strategy_params")} className="text-[11px] text-violet-300 underline-offset-2 hover:underline">
+                        Edit parameters
+                      </button>
+                    ) : null}
+                  </>
+                )}
               </div>
-              {advancedFiltersOpen ? <ChevronUp className="h-4 w-4 text-muted-foreground" /> : <ChevronDown className="h-4 w-4 text-muted-foreground" />}
-            </button>
+            ) : null}
+            {runtimeConfigError ? <p className="text-[11px] text-amber-200">Strategy defaults could not be loaded; system defaults are used. {runtimeConfigError}</p> : null}
+          </SectionCard>
 
-            {advancedFiltersOpen && (
-              <div className="space-y-4 border-t border-border/50 px-4 pb-4 pt-4">
-                <div className="flex flex-col gap-3 rounded-xl border border-border/40 bg-card/20 p-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div>
-                    <p className="text-sm font-medium text-foreground">Enable Advanced Filters</p>
-                    <p className="text-xs text-muted-foreground">Disabled by default. Existing backtests stay unchanged.</p>
-                  </div>
+          <SectionCard step={2} title="Market and Dates" description="Instrument, timeframe and the historical range to test.">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="min-w-0 space-y-2">
+                <Label className="text-muted-foreground">Instrument</Label>
+                <Select value={selectedInstrumentId} onValueChange={setSelectedInstrumentId}>
+                  <SelectTrigger className={`${triggerClass} ${errorRing(fieldErrors.instrument)}`}>
+                    <SelectValue placeholder="Select instrument" />
+                  </SelectTrigger>
+                  <SelectContent className="z-[90] rounded-xl border-border/60 bg-navy-700 text-foreground">
+                    {instruments.map((instrument) => (
+                      <SelectItem key={instrument.id} value={String(instrument.id)}>
+                        {instrument.symbol}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {showFieldErrors ? <FieldError message={fieldErrors.instrument} /> : null}
+              </div>
+              <div className="min-w-0 space-y-2">
+                <Label className="text-muted-foreground">Timeframe</Label>
+                <Select value={selectedTimeframe} onValueChange={setSelectedTimeframe}>
+                  <SelectTrigger className={`${triggerClass} ${errorRing(fieldErrors.timeframe)}`}>
+                    <SelectValue placeholder="Select timeframe" />
+                  </SelectTrigger>
+                  <SelectContent className="z-[90] rounded-xl border-border/60 bg-navy-700 text-foreground">
+                    {timeframes.map((timeframe) => (
+                      <SelectItem key={timeframe} value={timeframe}>
+                        {timeframe}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {showFieldErrors ? <FieldError message={fieldErrors.timeframe} /> : null}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-1.5" data-testid="date-presets">
+                {DATE_PRESETS.map((preset) => (
                   <button
+                    key={preset.key}
                     type="button"
-                    onClick={() => setAdvancedFiltersEnabled((prev) => !prev)}
-                    className={`relative inline-flex h-7 w-14 items-center rounded-full border transition ${
-                      advancedFiltersEnabled
-                        ? "border-primary/60 bg-primary/80"
-                        : "border-border/70 bg-card/30"
+                    disabled={coverageLoading || !selectedInstrumentId || !selectedTimeframe}
+                    onClick={() => void applyDatePreset(preset.key)}
+                    className={`rounded-full border px-3 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                      activeDatePreset === preset.key
+                        ? "border-primary/60 bg-primary/20 text-primary-foreground"
+                        : "border-border/60 bg-card/20 text-muted-foreground hover:bg-card/40 hover:text-foreground"
                     }`}
-                    aria-pressed={advancedFiltersEnabled}
                   >
-                    <span
-                      className={`inline-block h-5 w-5 rounded-full bg-white shadow transition ${
-                        advancedFiltersEnabled ? "translate-x-7" : "translate-x-1"
-                      }`}
-                    />
+                    {preset.label}
+                  </button>
+                ))}
+                {coverageLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" /> : null}
+              </div>
+              {datePresetNotice ? <p className="text-[11px] text-amber-200">{datePresetNotice}</p> : null}
+              {knownCoverage ? <p className="text-[11px] text-muted-foreground">Stored candles: {knownCoverage.start} → {knownCoverage.end}</p> : null}
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="min-w-0 space-y-2">
+                <Label className="text-muted-foreground">Start Date</Label>
+                <Input
+                  type="date"
+                  value={startDate}
+                  max={endDate || undefined}
+                  onChange={(event) => { setStartDate(event.target.value); setActiveDatePreset(null); }}
+                  className={`rounded-xl border-border/50 bg-card/20 text-foreground ${errorRing(fieldErrors.dates)}`}
+                />
+              </div>
+              <div className="min-w-0 space-y-2">
+                <Label className="text-muted-foreground">End Date</Label>
+                <Input
+                  type="date"
+                  value={endDate}
+                  min={startDate || undefined}
+                  max={toDateInput(new Date())}
+                  onChange={(event) => { setEndDate(event.target.value); setActiveDatePreset(null); }}
+                  className={`rounded-xl border-border/50 bg-card/20 text-foreground ${errorRing(fieldErrors.dates)}`}
+                />
+              </div>
+            </div>
+            {showFieldErrors || (startDate && endDate && startDate >= endDate) ? <FieldError message={fieldErrors.dates} /> : null}
+          </SectionCard>
+
+          <SectionCard
+            step={3}
+            title="Risk and Execution"
+            description="Starting capital, position sizing and trade limits."
+            aside={
+              <Button type="button" variant="outline" size="sm" onClick={() => openRuntimeDrawer("risk")} className="rounded-xl border-border/60 bg-card/20 text-foreground hover:bg-card/40">
+                <SlidersHorizontal className="mr-2 h-4 w-4" />
+                Edit risk & execution
+              </Button>
+            }
+          >
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="min-w-0 space-y-2">
+                <Label className="text-muted-foreground"><FieldLabel label="Initial Capital" /></Label>
+                <Input
+                  type="number"
+                  min={1}
+                  step={1000}
+                  value={initialCapital}
+                  onChange={(event) => setInitialCapital(event.target.value)}
+                  className={`rounded-xl border-border/50 bg-card/20 text-foreground placeholder:text-muted-foreground ${errorRing(fieldErrors.capital)}`}
+                  placeholder="100000"
+                />
+                {showFieldErrors || safeNumber(initialCapital, 0) <= 0 ? <FieldError message={fieldErrors.capital} /> : null}
+              </div>
+              <div className="min-w-0 space-y-2">
+                <Label className="text-muted-foreground">Account</Label>
+                <p className="flex h-10 items-center text-sm text-foreground">
+                  {instrumentCurrency} · {instrumentQuantityMode}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-1.5" data-testid="risk-chips">
+              {riskChips.map((chip) => <span key={chip} className={chipClass}>{chip}</span>)}
+            </div>
+            {!runtimeSettingsValid ? (
+              <p className="text-[11px] text-amber-200">Some strategy settings are out of range: {runtimeGuardrailMessages[0]}</p>
+            ) : null}
+          </SectionCard>
+
+          <SectionCard step={4} title="Trading Costs" description="Spread, commission and slippage for Forex/CFD instruments.">
+            <TradingCostsSection
+              instrument={selectedInstrument}
+              state={tradingCosts}
+              evaluation={costsDisplay}
+              onChange={setTradingCosts}
+              disabled={isRunning}
+            />
+          </SectionCard>
+
+          <SectionCard
+            step={5}
+            title="Advanced Filters"
+            description="Optional weekday, session or time-window filters."
+            aside={
+              <button
+                type="button"
+                onClick={() => {
+                  setAdvancedFiltersEnabled((prev) => !prev);
+                  if (!advancedFiltersEnabled) setAdvancedFiltersOpen(true);
+                }}
+                className={`relative inline-flex h-7 w-14 shrink-0 items-center rounded-full border transition ${
+                  advancedFiltersEnabled ? "border-primary/60 bg-primary/80" : "border-border/70 bg-card/30"
+                }`}
+                aria-pressed={advancedFiltersEnabled}
+                aria-label="Enable advanced filters"
+              >
+                <span className={`inline-block h-5 w-5 rounded-full bg-white shadow transition ${advancedFiltersEnabled ? "translate-x-7" : "translate-x-1"}`} />
+              </button>
+            }
+          >
+            {advancedFiltersEnabled ? (
+              <>
+                <div className="flex flex-wrap items-center gap-1.5" data-testid="active-filter-chips">
+                  {filterChips.length ? (
+                    filterChips.map((chip) => (
+                      <span key={chip.key} className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/15 px-2.5 py-1 text-[11px] text-violet-100">
+                        {chip.label}
+                        <button type="button" onClick={chip.onRemove} aria-label={`Remove ${chip.label} filter`} className="text-violet-200 hover:text-white">
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))
+                  ) : (
+                    <span className="text-[11px] text-muted-foreground">All days · All sessions</span>
+                  )}
+                  <button type="button" onClick={() => setAdvancedFiltersOpen((prev) => !prev)} className="ml-auto inline-flex items-center gap-1 text-[11px] text-violet-300 hover:text-violet-200">
+                    {advancedFiltersOpen ? "Hide options" : "Edit filters"}
+                    {advancedFiltersOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                   </button>
                 </div>
 
-                <div className={advancedFiltersEnabled ? "space-y-4" : "pointer-events-none space-y-4 opacity-55"}>
-                  <div className="space-y-2">
-                    <div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
-                      <div>
+                {advancedFiltersOpen ? (
+                  <div className="space-y-4 border-t border-border/40 pt-4">
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <Label className="text-muted-foreground">Trading Days</Label>
-                        <p className="text-xs text-muted-foreground">Choose All Days or select specific weekdays.</p>
+                        <Button
+                          type="button"
+                          variant={selectedDays.length === 0 ? "default" : "outline"}
+                          size="sm"
+                          onClick={() => setSelectedDays([])}
+                          className="h-7 rounded-xl text-xs"
+                        >
+                          All Days
+                        </Button>
                       </div>
-                      <Button
-                        type="button"
-                        variant={selectedDays.length === 0 ? "default" : "outline"}
-                        size="sm"
-                        onClick={() => setSelectedDays([])}
-                        className="w-fit rounded-xl"
-                      >
-                        All Days
-                      </Button>
+                      <div className="flex flex-wrap gap-2">
+                        {DAY_OPTIONS.map((day) => {
+                          const selected = selectedDays.includes(day.value);
+                          return (
+                            <button
+                              key={day.value}
+                              type="button"
+                              onClick={() => toggleTradingDay(day.value)}
+                              className={`rounded-full border px-3 py-1.5 text-xs font-medium transition ${
+                                selected
+                                  ? "border-primary/60 bg-primary/20 text-primary-foreground shadow"
+                                  : "border-border/60 bg-card/20 text-muted-foreground hover:bg-card/40 hover:text-foreground"
+                              }`}
+                            >
+                              {day.short}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
-                    <div className="flex flex-wrap gap-2">
-                      {DAY_OPTIONS.map((day) => {
-                        const selected = selectedDays.includes(day.value);
-                        return (
-                          <button
-                            key={day.value}
-                            type="button"
-                            onClick={() => toggleTradingDay(day.value)}
-                            className={`rounded-full border px-3 py-1.5 text-xs font-medium transition ${
-                              selected
-                                ? "border-primary/60 bg-primary/20 text-primary-foreground shadow"
-                                : "border-border/60 bg-card/20 text-muted-foreground hover:bg-card/40 hover:text-foreground"
-                            }`}
-                          >
-                            {day.short}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
 
-                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                     <div className="space-y-2">
                       <Label className="text-muted-foreground">Session</Label>
                       <Select value={selectedSession} onValueChange={(value) => setSelectedSession(value as SessionOption)}>
-                        <SelectTrigger className="h-11 rounded-xl border-border/50 bg-card/20 text-foreground data-[placeholder]:text-muted-foreground">
+                        <SelectTrigger className={triggerClass}>
                           <SelectValue placeholder="Select session" />
                         </SelectTrigger>
-                        <SelectContent className="z-[90] rounded-xl border-border/60 bg-[#34135c] text-foreground">
+                        <SelectContent className="z-[90] rounded-xl border-border/60 bg-navy-700 text-foreground">
                           {SESSION_OPTIONS.map((session) => (
                             <SelectItem key={session.value} value={session.value}>
                               {session.label}
@@ -1964,239 +2427,53 @@ const FieldLabel = ({ label, help }: { label: string; help?: string }) => (
                           ))}
                         </SelectContent>
                       </Select>
-                      <p className="text-xs text-muted-foreground">
-                        Session presets are mainly useful for Forex/Crypto. NSE instruments use exchange hours.
-                      </p>
+                      <p className="text-[11px] text-muted-foreground">Session presets are mainly useful for Forex/Crypto. NSE instruments use exchange hours.</p>
                     </div>
 
-                    <div className="rounded-xl border border-border/50 bg-card/20 p-3">
-                      <p className="text-xs uppercase tracking-wide text-muted-foreground">Active Filter Summary</p>
-                      <p className="mt-2 text-sm font-medium text-foreground">{activeFilterSummary}</p>
-                    </div>
-                  </div>
-
-                  {selectedSession === "CUSTOM" && (
-                    <div className="grid grid-cols-1 gap-4 rounded-xl border border-border/50 bg-card/20 p-4 md:grid-cols-3">
-                      <div className="space-y-2">
-                        <Label className="text-muted-foreground">Start Time</Label>
-                        <Input
-                          type="time"
-                          value={customStartTime}
-                          onChange={(event) => setCustomStartTime(event.target.value)}
-                          className="rounded-xl border-border/50 bg-card/20 text-foreground"
-                        />
-                      </div>
-                      <div className="space-y-2">
-                        <Label className="text-muted-foreground">End Time</Label>
-                        <Input
-                          type="time"
-                          value={customEndTime}
-                          onChange={(event) => setCustomEndTime(event.target.value)}
-                          className="rounded-xl border-border/50 bg-card/20 text-foreground"
-                        />
-                      </div>
-                      <div className="space-y-2">
-                        <Label className="text-muted-foreground">Timezone</Label>
-                        <Input
-                          value={advancedTimezone}
-                          onChange={(event) => setAdvancedTimezone(event.target.value || DEFAULT_TIMEZONE)}
-                          placeholder="Asia/Kolkata"
-                          className="rounded-xl border-border/50 bg-card/20 text-foreground placeholder:text-muted-foreground"
-                        />
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div className="rounded-xl border border-border/50 bg-card/20">
-            <button
-              type="button"
-              onClick={() => setAdvancedOpen((prev) => !prev)}
-              className="flex w-full items-center justify-between px-4 py-3 text-left"
-            >
-              <div>
-                <p className="text-sm font-medium text-foreground">Strategy Parameters</p>
-                <p className="text-xs text-muted-foreground">
-                  Dynamic fields detected from selected strategy configuration.
-                </p>
-              </div>
-              {advancedOpen ? <ChevronUp className="h-4 w-4 text-muted-foreground" /> : <ChevronDown className="h-4 w-4 text-muted-foreground" />}
-            </button>
-
-            {advancedOpen && (
-              <div className="border-t border-border/50 px-4 pb-4 pt-3">
-                {!parameterFields.length ? (
-                  <p className="text-sm text-muted-foreground">No dynamic parameters available for this strategy.</p>
-                ) : (
-                  <>
-                    <p className="mb-3 text-xs text-muted-foreground">
-                      Preview-only view of strategy parameters. Execution uses the strategy stored on server.
-                    </p>
-                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-                      {parameterFields.map((field) => (
-                        <div key={field.key} className="space-y-1">
-                          <Label className="text-xs text-muted-foreground">{field.label}</Label>
+                    {selectedSession === "CUSTOM" && (
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                        <div className="min-w-0 space-y-2">
+                          <Label className="text-muted-foreground">Start Time</Label>
+                          <Input type="time" value={customStartTime} onChange={(event) => setCustomStartTime(event.target.value)} className={`rounded-xl border-border/50 bg-card/20 text-foreground ${errorRing(fieldErrors.customTime)}`} />
+                        </div>
+                        <div className="min-w-0 space-y-2">
+                          <Label className="text-muted-foreground">End Time</Label>
+                          <Input type="time" value={customEndTime} onChange={(event) => setCustomEndTime(event.target.value)} className={`rounded-xl border-border/50 bg-card/20 text-foreground ${errorRing(fieldErrors.customTime)}`} />
+                        </div>
+                        <div className="min-w-0 space-y-2">
+                          <Label className="text-muted-foreground">Timezone</Label>
                           <Input
-                            value={parameterValues[field.key] || ""}
-                            onChange={(event) =>
-                              setParameterValues((prev) => ({
-                                ...prev,
-                                [field.key]: event.target.value,
-                              }))
-                            }
-                            className="h-9 rounded-xl border-border/50 bg-card/20 text-foreground"
+                            value={advancedTimezone}
+                            onChange={(event) => setAdvancedTimezone(event.target.value || DEFAULT_TIMEZONE)}
+                            placeholder="Asia/Kolkata"
+                            className="rounded-xl border-border/50 bg-card/20 text-foreground placeholder:text-muted-foreground"
                           />
                         </div>
-                      ))}
-                    </div>
-                  </>
-                )}
-              </div>
+                        <div className="sm:col-span-3"><FieldError message={fieldErrors.customTime} /></div>
+                      </div>
+                    )}
+                  </div>
+                ) : null}
+              </>
+            ) : (
+              <p className="text-xs text-muted-foreground">Off. The backtest uses every candle in the selected range.</p>
             )}
+          </SectionCard>
+        </div>
+
+        <aside className="min-w-0 lg:sticky lg:top-4">{runSummary}</aside>
+      </div>
+
+      {/* z-30: stays under the mobile nav overlay (z-40) and sidebar drawer (z-50) so it never covers app navigation. */}
+      <div className="fixed inset-x-0 bottom-0 z-30 border-t border-border/50 bg-navy-900/95 px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur-xl lg:hidden" data-testid="mobile-action-bar">
+        <div className="mx-auto flex max-w-3xl items-center gap-3">
+          <div className="min-w-0 flex-1 text-[11px] text-muted-foreground">
+            <p className="truncate font-medium text-foreground">{selectedInstrument?.symbol || "No market"}{selectedTimeframe ? ` · ${selectedTimeframe}` : ""}</p>
+            <p className="truncate">{previewIsCurrent && estimatedCost !== null ? `${formatNumber(estimatedCost, 0)} credits` : hasPreviewEverRun ? "Preview outdated" : "Not previewed"}</p>
           </div>
-
-          {validationErrors.length > 0 && (
-            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
-              <div className="flex items-start gap-2">
-                <AlertTriangle className="mt-0.5 h-4 w-4" />
-                <ul className="list-disc space-y-1 pl-4">
-                  {validationErrors.map((error) => (
-                    <li key={error}>{error}</li>
-                  ))}
-                </ul>
-              </div>
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      <Card className="rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
-        <CardHeader>
-          <CardTitle className="text-xl text-foreground">Validation & Preview</CardTitle>
-          <CardDescription className="text-muted-foreground">
-            Confirm DB coverage, candle scope and credit cost before execution.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-            <div className="rounded-xl border border-border/50 bg-card/20 p-4">
-              <p className="text-xs uppercase tracking-wide text-muted-foreground">Data Coverage</p>
-              <p className="mt-2 text-lg font-semibold text-foreground">
-                {availability ? (availability.available ? "Available" : "Missing") : "—"}
-              </p>
-              <p className="mt-1 text-xs text-muted-foreground">
-                DB range: {availability?.dataset_start || availability?.min_timestamp ? formatDateIST(availability.dataset_start || availability.min_timestamp || "") : "—"} →{" "}
-                {availability?.dataset_end || availability?.max_timestamp ? formatDateIST(availability.dataset_end || availability.max_timestamp || "") : "—"}
-              </p>
-              {availability?.coverage_pct !== null && availability?.coverage_pct !== undefined ? (
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Coverage: {Number(availability.coverage_pct).toFixed(2)}%
-                  {availability.expected_candle_count ? ` • Expected ~${formatNumber(availability.expected_candle_count, 0)}` : ""}
-                </p>
-              ) : null}
-            </div>
-
-            <div className="rounded-xl border border-border/50 bg-card/20 p-4">
-              <p className="text-xs uppercase tracking-wide text-muted-foreground">Candles After Filters</p>
-              <p className="mt-2 text-lg font-semibold text-foreground">{candlesAfterFilters ? formatNumber(candlesAfterFilters, 0) : "—"}</p>
-              <p className="mt-1 text-xs text-muted-foreground">Before filters: {candlesBeforeFilters ? formatNumber(candlesBeforeFilters, 0) : "—"}</p>
-            </div>
-
-            <div className="rounded-xl border border-border/50 bg-card/20 p-4">
-              <p className="text-xs uppercase tracking-wide text-muted-foreground">Cost Feasibility</p>
-              <p className="mt-2 text-lg font-semibold text-foreground">
-                {costPreview ? (costPreview.can_run ? "Ready" : "Insufficient") : "—"}
-              </p>
-              <p className="mt-1 text-xs text-muted-foreground">
-                Cost {estimatedCost !== null ? formatNumber(estimatedCost, 0) : "—"} / Balance {formatNumber(totalAvailableCredits, 0)}
-              </p>
-            </div>
-          </div>
-
-          {costPreview && (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-              <div className="rounded-xl border border-border/50 bg-card/20 p-4">
-                <p className="text-xs uppercase tracking-wide text-muted-foreground">Candles Before Filters</p>
-                <p className="mt-2 text-lg font-semibold text-foreground">{formatNumber(candlesBeforeFilters, 0)}</p>
-                <p className="mt-1 text-xs text-muted-foreground">Raw candles matched by instrument, timeframe, and date range.</p>
-              </div>
-              <div className="rounded-xl border border-border/50 bg-card/20 p-4">
-                <p className="text-xs uppercase tracking-wide text-muted-foreground">Filter Reduction</p>
-                <p className="mt-2 text-lg font-semibold text-foreground">{formatPercent(filterReductionPct)}</p>
-                <p className="mt-1 text-xs text-muted-foreground">Removed {formatNumber(candlesRemovedByFilters, 0)} candles.</p>
-              </div>
-              <div className="rounded-xl border border-border/50 bg-card/20 p-4">
-                <p className="text-xs uppercase tracking-wide text-muted-foreground">Active Filters</p>
-                <p className="mt-2 text-sm font-semibold text-foreground">{previewFilterSummary}</p>
-                <p className="mt-1 text-xs text-muted-foreground">Preview cost is based on filtered candles when enabled.</p>
-              </div>
-              <div className="rounded-xl border border-border/50 bg-card/20 p-4 md:col-span-3">
-                <p className="text-xs uppercase tracking-wide text-muted-foreground">Credit Rule Used</p>
-                <p className="mt-2 text-lg font-semibold text-foreground">{costPreview.pricing_rule || costPreview.breakdown?.rule_set_name || "Default Backtest Candle Rule"}</p>
-                <p className="mt-1 text-xs text-muted-foreground">Estimated candles: {formatNumber(costPreview.estimated_candles ?? costPreview.breakdown?.candle_count ?? candlesAfterFilters, 0)} · Cost: {formatNumber(costPreview.credit_cost ?? costPreview.total_cost, 0)} credits · Balance: {formatNumber(costPreview.credit_balance ?? totalAvailableCredits, 0)} credits</p>
-              </div>
-            </div>
-          )}
-
-          {previewError && (
-            <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
-              <div>{previewError}</div>
-              {insufficientCreditsHint && (
-                <div className="mt-2 text-xs text-rose-100/90">
-                  Needed: {formatNumber(insufficientCreditsHint.needed || 0, 0)} credits · Included: {formatNumber(insufficientCreditsHint.includedBalance || 0, 0)} · Wallet: {formatNumber(insufficientCreditsHint.walletBalance || 0, 0)}
-                </div>
-              )}
-            </div>
-          )}
-
-          {!!previewWarnings.length && (
-            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
-              <ul className="list-disc space-y-1 pl-4">
-                {previewWarnings.map((warning) => (
-                  <li key={warning}>{warning}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      <Card className="rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
-        <CardContent className="flex flex-col gap-3 p-6 lg:flex-row lg:items-center lg:justify-between">
-          <div className="space-y-1">
-            <p className="text-sm font-medium text-foreground">Execution Actions</p>
-            <p className="text-xs text-muted-foreground">
-              Preview validates candle availability, estimated cost, filters, and selected instrument before execution.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => void runPreview()}
-              disabled={isPreviewing || isRunning}
-              className="rounded-xl border-border/60 bg-card/20 text-foreground hover:bg-card/40"
-            >
-              {isPreviewing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Clock3 className="mr-2 h-4 w-4" />}
-              Preview Data
-            </Button>
-
-            <Button
-              type="button"
-              onClick={() => void runBacktest()}
-              disabled={!canRunBacktest}
-              className="rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {isRunning ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Play className="mr-2 h-4 w-4" />}
-              {runButtonLabel}
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
+          <div className="w-[62%] max-w-xs shrink-0">{primaryActionButton("h-10")}</div>
+        </div>
+      </div>
 
       {isRunning && (
         <div className="rounded-xl border border-sky-400/30 bg-sky-400/10 px-4 py-3 text-sm text-sky-100">
@@ -2230,10 +2507,13 @@ const FieldLabel = ({ label, help }: { label: string; help?: string }) => (
           {insufficientCreditsHint && (
             <div className="mt-3 flex flex-wrap gap-2">
               <Button asChild variant="outline" size="sm" className="rounded-xl border-border/60 bg-card/20 text-foreground hover:bg-card/40">
-                <Link href="/pricing">Upgrade Plan</Link>
+                <Link href="/pricing">View Plans</Link>
               </Button>
               <Button asChild variant="outline" size="sm" className="rounded-xl border-border/60 bg-card/20 text-foreground hover:bg-card/40">
-                <Link href="/credits">Top-up Credits</Link>
+                <Link href="/credits#credit-packs">Buy Credits</Link>
+              </Button>
+              <Button asChild variant="outline" size="sm" className="rounded-xl border-border/60 bg-card/20 text-foreground hover:bg-card/40">
+                <Link href="/credits">Review Balance</Link>
               </Button>
             </div>
           )}
@@ -2249,6 +2529,15 @@ const FieldLabel = ({ label, help }: { label: string; help?: string }) => (
                 <CardDescription className="text-muted-foreground">
                   Execution output and quick analytics. Full details are available in history.
                 </CardDescription>
+                {runResponse.result?.strategy_version?.content_sha256 ? (
+                  <p
+                    className="mt-1 inline-flex items-center gap-1 text-xs text-muted-foreground"
+                    title={`Strategy version ${runResponse.result.strategy_version.content_sha256} (verification ${runResponse.result.strategy_version.verification_id})`}
+                  >
+                    <ShieldCheck className="h-3 w-3 text-emerald-300" />
+                    Ran verified strategy version {shortVersion(runResponse.result.strategy_version.content_sha256)}
+                  </p>
+                ) : null}
               </div>
               <Badge className={resultStatusTone(runResponse.status)}>{(runResponse.status || "completed").toUpperCase()}</Badge>
             </div>
@@ -2299,6 +2588,8 @@ const FieldLabel = ({ label, help }: { label: string; help?: string }) => (
                 </ul>
               </div>
             )}
+
+            <TradingCostsResult summary={resultSummary as any} currency={resultSummary?.account_currency || selectedInstrument?.account_currency} />
 
             {equityChartRows.length > 1 && (
               <div className="rounded-xl border border-border/50 bg-card/20 p-4">

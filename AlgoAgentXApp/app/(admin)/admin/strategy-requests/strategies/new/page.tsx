@@ -221,7 +221,7 @@ export default function AdminNewStrategyBuilderPage() {
         <aside className="space-y-6">
           <Section title="Screenshots / Concept Images" description="Optional for manual admin strategies. Add up to 6 documentation images.">
             <label className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-primary/40 bg-primary/10 p-6 text-center transition hover:bg-primary/15">
-              <UploadCloud className="mb-2 h-7 w-7 text-primary" />
+              <UploadCloud className="mb-2 h-7 w-7 text-violet-300" />
               <span className="text-sm font-semibold">Upload images</span>
               <span className="mt-1 text-xs text-muted-foreground">PNG, JPG, WEBP · max 5 MB each</span>
               <input type="file" accept="image/png,image/jpeg,image/webp" multiple className="hidden" onChange={(e) => onSelectImages(e.target.files)} />

@@ -256,7 +256,7 @@ export default function BacktestReportPage() {
                 <XAxis dataKey="label" hide />
                 <YAxis hide domain={["auto", "auto"]} />
                 <Tooltip formatter={(value: number) => formatCurrency(value)} />
-                <Line type="monotone" dataKey="equity" stroke="#b7ff39" strokeWidth={2} dot={false} />
+                <Line type="monotone" dataKey="equity" stroke="#A78BFA" strokeWidth={2} dot={false} />
               </LineChart>
             </ResponsiveContainer>
           </CardContent>

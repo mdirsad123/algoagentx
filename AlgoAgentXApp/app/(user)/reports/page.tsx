@@ -126,7 +126,7 @@ const activityIcon = (type?: string | null) => {
 };
 
 function MetricBox({ label, value, tone = "white" }: { label: string; value: string | number; tone?: "white" | "lime" | "rose" | "sky" }) {
-  const toneClass = tone === "lime" ? "text-lime-300" : tone === "rose" ? "text-rose-200" : tone === "sky" ? "text-sky-200" : "text-white";
+  const toneClass = tone === "lime" ? "text-emerald-300" : tone === "rose" ? "text-rose-200" : tone === "sky" ? "text-sky-200" : "text-white";
   return (
     <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
       <div className={`text-2xl font-black ${toneClass}`}>{value}</div>
@@ -142,7 +142,7 @@ function PerformanceCard({ card, symbol }: { card: ReportPerformanceCard; symbol
       <div className="flex items-start justify-between gap-3">
         <div>
           <p className="text-sm text-purple-100/70">{card.label}</p>
-          <p className={pnl >= 0 ? "mt-2 text-3xl font-black text-lime-300" : "mt-2 text-3xl font-black text-rose-300"}>
+          <p className={pnl >= 0 ? "mt-2 text-3xl font-black text-emerald-300" : "mt-2 text-3xl font-black text-rose-300"}>
             {formatReportMoney(pnl, symbol)}
           </p>
         </div>
@@ -189,7 +189,7 @@ function BacktestMobileCard({ row, onDownload, downloading }: { row: RecentRepor
         <Badge className={statusClassName(row.status)}>{row.status || "unknown"}</Badge>
       </div>
       <div className="mt-4 grid grid-cols-2 gap-3 text-sm">
-        <div className="rounded-xl bg-white/5 p-3 text-purple-100/70"><span className={pnl >= 0 ? "block font-semibold text-lime-300" : "block font-semibold text-rose-300"}>{formatReportMoney(pnl, symbol)}</span>Net P&amp;L</div>
+        <div className="rounded-xl bg-white/5 p-3 text-purple-100/70"><span className={pnl >= 0 ? "block font-semibold text-emerald-300" : "block font-semibold text-rose-300"}>{formatReportMoney(pnl, symbol)}</span>Net P&amp;L</div>
         <div className="rounded-xl bg-white/5 p-3 text-purple-100/70"><span className="block font-semibold text-white">{formatReportPercent(row.win_rate)}</span>Win Rate</div>
         <div className="rounded-xl bg-white/5 p-3 text-purple-100/70"><span className="block font-semibold text-rose-200">{formatReportDrawdown(row.max_drawdown, symbol, row.max_drawdown_type || "amount")}</span>Max DD</div>
         <div className="rounded-xl bg-white/5 p-3 text-purple-100/70"><span className="block font-semibold text-white">{formatCount(row.total_trades)}</span>Trades</div>
@@ -255,7 +255,7 @@ function CreditEventRow({ event }: { event: CreditEvent }) {
         <p className="font-semibold text-white">{event.reason || "Credit transaction"}</p>
         <p className="text-xs text-purple-100/45">{formatDate(event.created_at)}</p>
       </div>
-      <div className={isDebit ? "font-black text-rose-200" : "font-black text-lime-300"}>{isDebit ? "-" : "+"}{Math.abs(safeNumber(event.amount)).toLocaleString()}</div>
+      <div className={isDebit ? "font-black text-rose-200" : "font-black text-emerald-300"}>{isDebit ? "-" : "+"}{Math.abs(safeNumber(event.amount)).toLocaleString()}</div>
     </div>
   );
 }
@@ -446,7 +446,7 @@ export default function ReportsPage() {
                   <h2 className="workspace-section-title">{isLiveMode ? "Live Trading Summary" : "Backtest Research Summary"}</h2>
                   <p className="workspace-muted-text">{isLiveMode ? "Real trading overview from connected deployments and positions." : "Year-to-date research overview from completed backtests."}</p>
                 </div>
-                {isLiveMode ? <ShieldCheck className="h-5 w-5 text-emerald-300" /> : <TrendingUp className="h-5 w-5 text-lime-300" />}
+                {isLiveMode ? <ShieldCheck className="h-5 w-5 text-emerald-300" /> : <TrendingUp className="h-5 w-5 text-emerald-300" />}
               </div>
 
               {isLiveMode ? (
@@ -521,7 +521,7 @@ export default function ReportsPage() {
                               <td className="px-4 py-4">{row.instrument_symbol || "—"}</td>
                               <td className="px-4 py-4">{row.timeframe || "—"}</td>
                               <td className="px-4 py-4">{formatDate(row.created_at)}</td>
-                              <td className={pnl >= 0 ? "px-4 py-4 font-semibold text-lime-300" : "px-4 py-4 font-semibold text-rose-300"}>{formatReportMoney(pnl, symbol)}</td>
+                              <td className={pnl >= 0 ? "px-4 py-4 font-semibold text-emerald-300" : "px-4 py-4 font-semibold text-rose-300"}>{formatReportMoney(pnl, symbol)}</td>
                               <td className="px-4 py-4">{formatReportPercent(row.win_rate)}</td>
                               <td className="px-4 py-4 text-rose-200">{formatReportDrawdown(row.max_drawdown, symbol, row.max_drawdown_type || "amount")}</td>
                               <td className="px-4 py-4">{formatCount(row.total_trades)}</td>

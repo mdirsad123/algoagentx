@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="AlgoAgentX">
+  <defs>
+    <linearGradient id="aax-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1b1747"/>
+      <stop offset=".55" stop-color="#2e1a6b"/>
+      <stop offset="1" stop-color="#5b21b6"/>
+    </linearGradient>
+    <linearGradient id="aax-line" x1="20" y1="44" x2="53" y2="14" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#c4b5fd"/>
+      <stop offset="1" stop-color="#fff"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#aax-bg)"/>
+  <rect x=".75" y=".75" width="62.5" height="62.5" rx="13.25" stroke="#fff" stroke-opacity=".12" stroke-width="1.5"/>
+  <g stroke="#a78bfa" stroke-width="3" stroke-linecap="round">
+    <path d="M23 19v4M31 19v4M23 51v4M35 51v4M11 31h4M11 43h4M43 38h4M43 45h4"/>
+  </g>
+  <rect x="16" y="24" width="26" height="26" rx="6" fill="#fff" fill-opacity=".07" stroke="#c4b5fd" stroke-width="3.25"/>
+  <path d="M21.5 43.5l6-7 5 3.5 7.5-9L52 16" stroke="url(#aax-line)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="52" cy="16" r="4.25" fill="#fff" stroke="#8b5cf6" stroke-width="2"/>
+</svg>

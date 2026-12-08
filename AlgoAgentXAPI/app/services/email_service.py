@@ -145,7 +145,7 @@ def build_notification_html(title: str, message: str, action_url: str | None = N
 def _send_sync(to_email: str, subject: str, html_body: str, text_body: str | None = None) -> bool:
     status = smtp_status()
     if not status["ready"]:
-        logger.info("SMTP disabled/not ready; skipping email to %s", to_email)
+        logger.info("SMTP disabled/not ready; skipping email to %s", mask_email(to_email))
         return False
     if not to_email:
         return False
@@ -179,14 +179,31 @@ def _send_sync(to_email: str, subject: str, html_body: str, text_body: str | Non
     return True
 
 
-async def send_email(to_email: str, subject: str, html_body: str, text_body: str | None = None) -> bool:
+def mask_email(address: str | None) -> str:
+    """Log-safe recipient: keeps the domain and first character only."""
+    if not address or "@" not in str(address):
+        return "<none>"
+    local, domain = str(address).split("@", 1)
+    return f"{local[:1]}***@{domain}"
+
+
+async def send_email_with_status(
+    to_email: str, subject: str, html_body: str, text_body: str | None = None
+) -> tuple[bool, str | None]:
+    """Send and report why delivery failed. The failure reason is a short code plus the exception
+    CLASS only: SMTP server replies can echo addresses or credentials, so they are never stored."""
     if not to_email or not is_email_enabled():
-        return False
+        return False, None  # email off: nothing was attempted, so nothing failed
     try:
-        return await asyncio.to_thread(_send_sync, to_email, subject, html_body, text_body)
-    except Exception as exc:
-        logger.warning("Email send failed to %s: %s", to_email, exc)
-        return False
+        sent = await asyncio.to_thread(_send_sync, to_email, subject, html_body, text_body)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Email send failed to %s: %s", mask_email(to_email), type(exc).__name__)
+        return False, f"SMTP_SEND_FAILED: {type(exc).__name__}"
+    return (True, None) if sent else (False, "SMTP_NOT_READY")
+
+
+async def send_email(to_email: str, subject: str, html_body: str, text_body: str | None = None) -> bool:
+    return (await send_email_with_status(to_email, subject, html_body, text_body))[0]
 
 
 async def _get_preferences(db: AsyncSession, user_id: str) -> dict[str, Any]:
@@ -227,10 +244,21 @@ async def send_notification_email(db: AsyncSession, user_id: str, notification: 
             return False
         action_url = getattr(notification, "action_url", None)
         html_body = build_notification_html(getattr(notification, "title", "Notification"), getattr(notification, "message", ""), action_url)
-        return await send_email(user.email, f"AlgoAgentX: {getattr(notification, 'title', 'Notification')}", html_body)
+        sent, failure = await send_email_with_status(user.email, f"AlgoAgentX: {getattr(notification, 'title', 'Notification')}", html_body)
+        if failure:
+            _record_email_failure(notification, failure)  # read by Admin Platform Operations
+        return sent
     except Exception as exc:
-        logger.warning("Notification email skipped for user %s: %s", user_id, exc)
+        logger.warning("Notification email failed for user %s: %s", user_id, type(exc).__name__)
+        _record_email_failure(notification, f"NOTIFICATION_EMAIL_FAILED: {type(exc).__name__}")
         return False
+
+
+def _record_email_failure(notification: Any, reason: str) -> None:
+    try:
+        notification.email_error = reason[:1000]
+    except Exception:  # noqa: BLE001 - recording must never break notification creation
+        pass
 
 
 async def send_login_alert(db: AsyncSession, user: User, ip_address: str | None, user_agent: str | None) -> bool:
@@ -287,10 +315,31 @@ async def send_admin_login_otp_email(
       </div>
     </body></html>
     """
-    sent = await send_email(email, "AlgoAgentX Admin Login OTP", html_body, message)
-    if not sent and not settings.is_production:
-        logger.info("[AUTH DEV] Admin login OTP generated for %s (last2=%s)", email, otp[-2:])
-    return sent
+    return await send_email(email, "AlgoAgentX Admin Login OTP", html_body, message)
+
+
+async def send_email_verification_email(email: str, verify_link: str, expires_minutes: int) -> bool:
+    """Deliver an email verification link. The link is a secret: it is never logged."""
+    hours = max(1, int(expires_minutes) // 60)
+    message = (
+        "Confirm your email address to finish setting up your AlgoAgentX account.\n\n"
+        f"This link expires in {hours} hour(s) and can be used once.\n\n"
+        "If you did not create an AlgoAgentX account, you can ignore this email."
+    )
+    html_body = build_notification_html("Verify your AlgoAgentX email", message, verify_link, "Verify email")
+    return await send_email(email, "Verify your AlgoAgentX email", html_body, f"{message}\n\n{verify_link}")
+
+
+async def send_password_reset_link_email(email: str, reset_link: str, expires_minutes: int) -> bool:
+    """Deliver a password reset link. The link is a secret: it is never logged."""
+    message = (
+        "We received a request to reset your AlgoAgentX password.\n\n"
+        f"This link expires in {int(expires_minutes)} minutes and can be used once. "
+        "Resetting your password signs you out of every device.\n\n"
+        "If you did not request this, you can ignore this email."
+    )
+    html_body = build_notification_html("Reset your AlgoAgentX password", message, reset_link, "Reset password")
+    return await send_email(email, "Reset your AlgoAgentX password", html_body, f"{message}\n\n{reset_link}")
 
 
 # Backward-compatible class API used by older modules.

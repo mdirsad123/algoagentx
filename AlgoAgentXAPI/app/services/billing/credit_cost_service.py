@@ -40,6 +40,20 @@ class CreditCostService:
 
     @staticmethod
     async def ensure_table(db: AsyncSession) -> None:
+        # Hot path (every cost preview and backtest charge): skip DDL when the table
+        # exists. to_regclass is a lock-free catalog lookup; CREATE TABLE IF NOT EXISTS
+        # races when two first requests arrive together.
+        bind = db.get_bind()
+        if bind is not None and bind.dialect.name != "postgresql":
+            present = None
+        else:
+            present = (await db.execute(text("SELECT to_regclass('billing_credit_expense_rules')"))).scalar()
+        if present is None:
+            await CreditCostService._create_table(db)
+        await CreditCostService._ensure_default_rule(db)
+
+    @staticmethod
+    async def _create_table(db: AsyncSession) -> None:
         await db.execute(text("""
             CREATE TABLE IF NOT EXISTS billing_credit_expense_rules (
                 id UUID PRIMARY KEY,
@@ -59,6 +73,9 @@ class CreditCostService:
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
         """))
+
+    @staticmethod
+    async def _ensure_default_rule(db: AsyncSession) -> None:
         exists = (await db.execute(text("""
             SELECT 1 FROM billing_credit_expense_rules
             WHERE operation_type = 'BACKTEST' AND market = 'ALL'

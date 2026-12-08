@@ -544,7 +544,7 @@ export default function AdminStrategyRequestsPage() {
             onClick={() => setActiveTab("requests")}
             className={`rounded-xl border px-4 py-2 text-sm font-medium transition-colors ${
               activeTab === "requests"
-                ? "border-primary/40 bg-primary/15 text-primary"
+                ? "border-primary/40 bg-primary/15 text-violet-300"
                 : "border-transparent text-muted-foreground hover:border-border/50 hover:bg-card/40 hover:text-foreground"
             }`}
           >
@@ -554,7 +554,7 @@ export default function AdminStrategyRequestsPage() {
             onClick={() => setActiveTab("strategies")}
             className={`rounded-xl border px-4 py-2 text-sm font-medium transition-colors ${
               activeTab === "strategies"
-                ? "border-primary/40 bg-primary/15 text-primary"
+                ? "border-primary/40 bg-primary/15 text-violet-300"
                 : "border-transparent text-muted-foreground hover:border-border/50 hover:bg-card/40 hover:text-foreground"
             }`}
           >
@@ -627,10 +627,10 @@ export default function AdminStrategyRequestsPage() {
                         <div>
                           <h3 className="text-lg font-semibold tracking-tight text-foreground">{request.title}</h3>
                           <p className="mt-1 text-sm text-muted-foreground">{request.user_name || request.user_email || "Unknown user"}</p>
-                          <p className="mt-1 text-xs text-primary">Requested User Strategy</p>
+                          <p className="mt-1 text-xs text-violet-300">Requested User Strategy</p>
                           {(request.requestKind || request.request_kind || "").toUpperCase() === "REFINEMENT" ? (
                             <div className="mt-2 flex flex-wrap gap-2">
-                              <Badge className="border-primary/30 bg-primary/10 text-primary">Refinement Request</Badge>
+                              <Badge className="border-primary/30 bg-primary/10 text-violet-300">Refinement Request</Badge>
                               {(request.originalStrategyName || request.original_strategy_name) ? (
                                 <Badge variant="secondary" className="border-border/60 bg-card/40 text-foreground">Original: {request.originalStrategyName || request.original_strategy_name}</Badge>
                               ) : null}
@@ -700,7 +700,7 @@ export default function AdminStrategyRequestsPage() {
                       <div className="grid grid-cols-2 gap-2">
                         <Button
                           variant="outline"
-                          className="rounded-xl border-primary/40 bg-primary/15 text-primary hover:bg-primary/25"
+                          className="rounded-xl border-primary/40 bg-primary/15 text-violet-300 hover:bg-primary/25"
                           onClick={() => void handleStartWorkspace(request)}
                           disabled={saving}
                         >
@@ -1060,7 +1060,7 @@ export default function AdminStrategyRequestsPage() {
 
             <Button
               variant="outline"
-              className="rounded-xl border-primary/40 bg-primary/15 text-primary hover:bg-primary/25"
+              className="rounded-xl border-primary/40 bg-primary/15 text-violet-300 hover:bg-primary/25"
               disabled={saving}
               onClick={() => void handleDeploy(true)}
             >

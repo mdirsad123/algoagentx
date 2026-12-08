@@ -15,6 +15,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Badge } from "@/components/ui/badge"
 import { Loader2, Send } from "lucide-react"
 import axiosInstance from "@/lib/axios"
+import { authFetch } from '@/lib/auth/session'
 
 const strategyRequestSchema = z.object({
   title: z.string().min(2, "Title must be at least 2 characters"),
@@ -84,7 +85,7 @@ export function StrategyRequestForm({ onSuccess }: StrategyRequestFormProps) {
         indicators: indicatorsObj,
       }
 
-      const response = await fetch("/api/v1/strategy-requests", {
+      const response = await authFetch("/api/v1/strategy-requests", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

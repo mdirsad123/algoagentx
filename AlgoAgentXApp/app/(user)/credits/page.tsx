@@ -21,6 +21,7 @@ import axiosInstance from "@/lib/axios";
 import RazorpayScript from "@/components/shared/RazorpayScript";
 import { toast } from "sonner";
 import { formatDateTimeIST } from "@/lib/timezone";
+import { hasSession } from "@/lib/auth/session";
 
 interface CreditBalance {
   user_id: string;
@@ -107,8 +108,9 @@ export default function CreditsWalletPage() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [configured, setConfigured] = useState(false);
   const [allowCustomTopup, setAllowCustomTopup] = useState(false);
-  const [minCustomCredits, setMinCustomCredits] = useState(1);
-  const [maxCustomCredits, setMaxCustomCredits] = useState(100000);
+  // Custom top-up is priced in USD with the single admin-configured formula (credits per USD).
+  const [customConfig, setCustomConfig] = useState({ credits_per_usd: 10, min_usd: 5, max_usd: 1000 });
+  const [capacity, setCapacity] = useState<{ wallet_credits: number; subscription_credits: number; total_available: number; next_refill_at?: string | null } | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const router = useRouter();
 
@@ -118,16 +120,22 @@ export default function CreditsWalletPage() {
   );
 
   const fetchPaymentConfig = useCallback(async () => {
-    const [configResponse, packsResponse] = await Promise.all([
+    const [configResponse, packsResponse, billingSettingsResponse] = await Promise.all([
       axiosInstance.get('/api/v1/payments/razorpay/config'),
       axiosInstance.get('/api/v1/billing/credit-packs'),
+      axiosInstance.get('/api/v1/billing/settings/public'),
     ]);
     const config: RazorpayConfigResponse = unwrapApiData(configResponse.data);
     const activePacks = unwrapApiData(packsResponse.data) as TopUpPack[];
+    const billingSettings = unwrapApiData(billingSettingsResponse.data) as any;
+    const custom = billingSettings?.custom_topup || {};
     setConfigured(!!config?.configured);
-    setAllowCustomTopup(false);
-    setMinCustomCredits(Number(config?.min_custom_credits || 1));
-    setMaxCustomCredits(Number(config?.max_custom_credits || 100000));
+    setAllowCustomTopup(Boolean(custom.enabled));
+    setCustomConfig({
+      credits_per_usd: Number(custom.credits_per_usd || 10),
+      min_usd: Number(custom.min_usd || 5),
+      max_usd: Number(custom.max_usd || 1000),
+    });
 
     if (Array.isArray(activePacks) && activePacks.length > 0) {
       const normalized = activePacks.map((pack) => ({
@@ -158,6 +166,12 @@ export default function CreditsWalletPage() {
       setLastUpdated(new Date());
     } catch (err: any) {
       console.error('Error fetching balance:', err);
+    }
+    try {
+      const capacityResponse = await axiosInstance.get('/api/v1/credits/capacity');
+      setCapacity(unwrapApiData(capacityResponse.data));
+    } catch (err: any) {
+      setCapacity(null);
     }
   }, []);
 
@@ -283,8 +297,7 @@ export default function CreditsWalletPage() {
   const handleTopUp = async (creditsToBuy: number, packCode?: string) => {
     setError(null);
 
-    const token = localStorage.getItem('access_token');
-    if (!token) {
+    if (!hasSession()) {
       router.push('/auth/login');
       return;
     }
@@ -301,24 +314,27 @@ export default function CreditsWalletPage() {
     router.push(`/billing/checkout?type=credits&pack=${encodeURIComponent(packCode)}`);
   };
 
+  const customAmountNumber = Number(customAmount);
+  const customAmountValid =
+    customAmount.trim() !== '' &&
+    Number.isFinite(customAmountNumber) &&
+    /^[0-9]+([.][0-9]{1,2})?$/.test(customAmount.trim()) &&
+    customAmountNumber >= customConfig.min_usd &&
+    customAmountNumber <= customConfig.max_usd;
+  // Display only; the server recomputes the exact credits with the same formula before payment.
+  const customCreditsPreview = customAmountValid ? Math.floor(customAmountNumber * customConfig.credits_per_usd + 1e-9) : 0;
+
   const handleCustomTopUp = () => {
-    const amount = parseInt(customAmount, 10);
-    if (!amount || amount <= 0) {
-      setError('Please enter a valid amount');
-      return;
-    }
-
     if (!allowCustomTopup) {
-      setError('Custom credit top-up is disabled. Please choose a configured pack.');
+      setError('Custom credit top-up is currently disabled. Please choose a pack.');
       return;
     }
-
-    if (amount < minCustomCredits || amount > maxCustomCredits) {
-      setError(`Custom credits must be between ${minCustomCredits} and ${maxCustomCredits}.`);
+    if (!customAmountValid) {
+      setError(`Enter an amount between $${customConfig.min_usd} and $${customConfig.max_usd} (max 2 decimals).`);
       return;
     }
-
-    handleTopUp(amount);
+    setError(null);
+    router.push(`/billing/checkout?type=credits&amount=${encodeURIComponent(customAmount.trim())}`);
   };
 
   const getPackUsdAmount = (pack: TopUpPack | null | undefined): number => {
@@ -399,7 +415,7 @@ export default function CreditsWalletPage() {
         {/* Header Section */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* Current Balance Card */}
-          <Card className="lg:col-span-2 hover:shadow-xl hover:shadow-purple-500/20 transition-all duration-300 border-white/20 bg-gradient-to-br from-white/10 to-purple-500/10 backdrop-blur-lg rounded-2xl">
+          <Card className="lg:col-span-2 hover:shadow-xl hover:shadow-black/30 transition-all duration-300 border-white/20 bg-gradient-to-br from-white/10 to-purple-500/10 backdrop-blur-lg rounded-2xl">
             <CardHeader className="bg-gradient-to-br from-white/10 to-white/5 border-b border-white/20">
               <div className="flex items-center justify-between">
                 <div>
@@ -415,11 +431,27 @@ export default function CreditsWalletPage() {
               <div className="flex items-end justify-between">
                 <div>
                   <div className="text-4xl font-bold text-white">
-                    {balance ? balance.current_balance.toLocaleString() : '0'}
+                    {capacity ? capacity.total_available.toLocaleString() : balance ? balance.current_balance.toLocaleString() : '0'}
                   </div>
                   <div className="text-purple-100/60 text-sm mt-1">
-                    Credits available
+                    Total available credits
                   </div>
+                  {capacity && (
+                    <div className="mt-4 grid grid-cols-2 gap-3 text-sm">
+                      <div className="rounded-xl border border-white/10 bg-white/5 p-3">
+                        <div className="text-purple-100/60">Wallet credits</div>
+                        <div className="text-lg font-semibold text-white">{capacity.wallet_credits.toLocaleString()}</div>
+                        <div className="text-xs text-purple-100/50">Purchased &amp; granted. Never expire with a plan.</div>
+                      </div>
+                      <div className="rounded-xl border border-white/10 bg-white/5 p-3">
+                        <div className="text-purple-100/60">Subscription credits</div>
+                        <div className="text-lg font-semibold text-white">{capacity.subscription_credits.toLocaleString()}</div>
+                        <div className="text-xs text-purple-100/50">
+                          Used first. {capacity.next_refill_at ? `Resets ${formatDateTimeIST(new Date(capacity.next_refill_at))}.` : 'Included with an active plan.'}
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
                 <div className="text-right">
                   <div className="text-sm text-purple-100/60">Last updated</div>
@@ -441,10 +473,10 @@ export default function CreditsWalletPage() {
           </Card>
 
           {/* Quick Actions Card */}
-          <Card className="hover:shadow-xl hover:shadow-green-500/20 transition-all duration-300 border-green-500/30 bg-gradient-to-br from-white/10 to-green-500/10 backdrop-blur-lg rounded-2xl">
-            <CardHeader className="bg-gradient-to-br from-green-900/30 to-emerald-900/30 border-b border-green-500/30">
+          <Card className="hover:shadow-xl hover:shadow-black/30 transition-all duration-300 border-white/[0.08] bg-gradient-to-br from-white/10 to-purple-500/10 backdrop-blur-lg rounded-2xl">
+            <CardHeader className="bg-gradient-to-br from-brand-purple/10 to-navy-800/80 border-b border-white/[0.08]">
               <CardTitle className="text-white">Quick Actions</CardTitle>
-              <CardDescription className="text-green-300">
+              <CardDescription className="text-ink-secondary">
                 Top up your credits
               </CardDescription>
             </CardHeader>
@@ -459,7 +491,7 @@ export default function CreditsWalletPage() {
                       onClick={() => setSelectedPackCode(pack.code)}
                       className={`h-12 ${
                         selectedPack?.code === pack.code 
-                          ? 'bg-gradient-to-r from-green-500 to-emerald-500 shadow-lg' 
+                          ? 'bg-gradient-to-r from-brand-purple to-brand-violet shadow-glow' 
                           : 'border-white/20 text-purple-100 hover:bg-white/10 hover:border-purple-400/50'
                       }`}
                     >
@@ -472,13 +504,17 @@ export default function CreditsWalletPage() {
               
               <div className="space-y-2">
                 <Label htmlFor="custom-amount" className="text-purple-100/60">
-                  Custom Amount (Credits)
+                  Custom Amount (USD)
                 </Label>
                 <div className="flex space-x-2">
                   <Input
                     id="custom-amount"
                     type="number"
-                    placeholder="Enter custom amount"
+                    inputMode="decimal"
+                    step="0.01"
+                    min={customConfig.min_usd}
+                    max={customConfig.max_usd}
+                    placeholder={`$${customConfig.min_usd} or more`}
                     value={customAmount}
                     onChange={(e) => setCustomAmount(e.target.value)}
                     className="bg-white/10 border-white/20 text-white placeholder:text-purple-100/50 focus:border-purple-400 focus:ring-2 focus:ring-purple-400/30"
@@ -486,17 +522,19 @@ export default function CreditsWalletPage() {
                   />
                   <Button
                     onClick={handleCustomTopUp}
-                    disabled={isProcessing || !customAmount || !allowCustomTopup}
-                    className="bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-600 hover:to-pink-600 text-white border-0"
+                    disabled={isProcessing || !customAmountValid || !allowCustomTopup}
+                    className="bg-gradient-to-r from-brand-purple to-brand-violet hover:brightness-110 text-white border-0"
                   >
                     <Plus className="h-4 w-4 mr-2" />
                     Top Up
                   </Button>
                 </div>
                 <p className="text-xs text-purple-100/60">
-                  {allowCustomTopup
-                    ? `Allowed range: ${minCustomCredits} - ${maxCustomCredits} credits`
-                    : 'Custom top-up disabled. Please select a pack.'}
+                  {!allowCustomTopup
+                    ? 'Custom top-up is currently disabled. Please select a pack.'
+                    : customAmountValid
+                      ? `${formatCurrency(customAmountNumber)} = ${customCreditsPreview.toLocaleString()} credits (exact amount confirmed at checkout)`
+                      : `$${customConfig.min_usd} - $${customConfig.max_usd} · ${customConfig.credits_per_usd} credits per $1`}
                 </p>
               </div>
 
@@ -516,7 +554,7 @@ export default function CreditsWalletPage() {
         </div>
 
           {/* Top-up Section */}
-          <Card className="border-white/20 bg-gradient-to-br from-white/10 to-purple-500/10 backdrop-blur-lg rounded-2xl">
+          <Card id="credit-packs" className="scroll-mt-24 border-white/20 bg-gradient-to-br from-white/10 to-purple-500/10 backdrop-blur-lg rounded-2xl">
             <CardHeader>
               <CardTitle className="text-white">Top Up Credits</CardTitle>
               <CardDescription className="text-purple-100/60">
@@ -536,7 +574,7 @@ export default function CreditsWalletPage() {
                     onClick={() => setSelectedPackCode(pack.code)}
                   >
                     {(pack.popular || pack.is_popular) && (
-                      <span className="inline-block mb-2 px-2 py-1 bg-gradient-to-r from-purple-500 to-pink-500 text-white text-xs rounded shadow-lg">Popular</span>
+                      <span className="inline-block mb-2 px-2 py-1 bg-gradient-to-r from-brand-purple to-brand-violet text-white text-xs rounded shadow-lg">Popular</span>
                     )}
                     <div className="text-2xl font-bold text-white">{pack.title || `${pack.total_credits || pack.credits} Credits`}</div>
                     <div className="mt-1 text-sm text-purple-100/70">{Number(pack.credits || 0).toLocaleString()} base{Number(pack.bonus_credits || 0) > 0 ? ` + ${Number(pack.bonus_credits || 0).toLocaleString()} bonus` : ''}</div>
@@ -550,7 +588,7 @@ export default function CreditsWalletPage() {
                 <Button
                   onClick={() => selectedPack ? handleTopUp(selectedPack.total_credits || selectedPack.credits, selectedPack.code) : null}
                   disabled={isProcessing || !selectedPack}
-                  className="bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-600 hover:to-pink-600 text-white px-8 py-3 text-lg shadow-lg shadow-purple-500/30"
+                  className="bg-gradient-to-r from-brand-purple to-brand-violet hover:brightness-110 text-white px-8 py-3 text-lg shadow-lg shadow-purple-500/30"
                 >
                   <CreditCard className="h-5 w-5 mr-3" />
                   {isProcessing ? 'Processing...' : `Top Up ${selectedPack ? (selectedPack.total_credits || selectedPack.credits) : ''} Credits`}
@@ -577,7 +615,7 @@ export default function CreditsWalletPage() {
                   transactions.map((transaction) => (
                     <div
                       key={transaction.id}
-                      className="flex items-center justify-between p-4 bg-gradient-to-br from-white/10 to-purple-500/10 rounded-lg border border-white/20 hover:border-purple-400/50 transition-all duration-200 hover:shadow-lg hover:shadow-purple-500/20"
+                      className="flex items-center justify-between p-4 bg-gradient-to-br from-white/10 to-purple-500/10 rounded-lg border border-white/20 hover:border-purple-400/50 transition-all duration-200 hover:shadow-lg hover:shadow-black/30"
                     >
                       <div className="flex items-center space-x-4">
                         {getTransactionIcon(transaction.transaction_type)}

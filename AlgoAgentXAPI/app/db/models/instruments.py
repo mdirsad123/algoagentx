@@ -61,6 +61,13 @@ class Instrument(Base):
     price_precision = Column(Integer, nullable=True)
     quantity_precision = Column(Integer, nullable=True)
     broker_symbol = Column(String, nullable=True)
+    # Forex/CFD trading-cost defaults (price units, account currency per lot round turn).
+    default_spread_price = Column(Numeric(20, 8), nullable=True)
+    commission_per_lot_round_turn = Column(Numeric(20, 8), nullable=True)
+    default_slippage_price = Column(Numeric(20, 8), nullable=True)
+    # Declared price basis of candles in market_data that have no feed provenance
+    # (legacy/admin imports): BID, MID, ASK or UNKNOWN. NULL means UNKNOWN.
+    historical_price_basis = Column(String(16), nullable=True)
     is_tradeable_backtest = Column(Boolean, nullable=False, server_default="true")
     is_tradeable_live = Column(Boolean, nullable=False, server_default="false")
     is_active = Column(Boolean, nullable=False, server_default="true")

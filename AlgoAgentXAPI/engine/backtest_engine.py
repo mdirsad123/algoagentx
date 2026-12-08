@@ -1,5 +1,6 @@
 import datetime
 import inspect
+from decimal import Decimal
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -20,6 +21,19 @@ except Exception:  # pragma: no cover - keeps legacy isolated script usage safe
     RISK_ENGINE_VERSION = "legacy"
     PNL_ENGINE_VERSION = "legacy"
     calculate_broker_partial_split = None
+
+from app.services.trading.cost_model import (
+    EXIT_MARKET,
+    EXIT_STOP,
+    EXIT_TARGET,
+    ExitLeg,
+    LotSpec,
+    calculate_trade_costs,
+    entry_fill_price,
+    stop_triggered,
+    target_triggered,
+)
+from app.services.trading.cost_settings import build_cost_config, costs_enabled
 
 
 @dataclass
@@ -77,6 +91,18 @@ class Trade:
     sizing_status: Optional[str] = None
     sizing_rejected_reason: Optional[str] = None
     lifecycle_events: List[Dict[str, Any]] = field(default_factory=list)
+    # Trading-cost breakdown. None when the run has no costs (legacy behaviour);
+    # pnl is always the net figure. entry_price/exit_price stay the intended
+    # (signal/level) prices, the fill_* fields are the executed prices.
+    gross_pnl: Optional[float] = None
+    spread_cost: Optional[float] = None
+    commission_cost: Optional[float] = None
+    slippage_cost: Optional[float] = None
+    total_cost: Optional[float] = None
+    intended_entry_price: Optional[float] = None
+    fill_entry_price: Optional[float] = None
+    intended_exit_price: Optional[float] = None
+    fill_exit_price: Optional[float] = None
 
 
 
@@ -277,6 +303,29 @@ def _build_summary(trades: List[Trade], equity_curve: List[float], final_capital
     }
 
 
+def _zero_cost_totals() -> Dict[str, Decimal]:
+    return {"gross": Decimal("0"), "spread": Decimal("0"), "commission": Decimal("0"), "slippage": Decimal("0")}
+
+
+def _cost_summary(trades: List[Trade], cost_settings: Dict[str, Any]) -> dict[str, Any]:
+    def total(key: str) -> float:
+        return float(sum(float(getattr(t, key) or 0) for t in trades))
+
+    gross_pnl = total("gross_pnl")
+    total_costs = total("total_cost")
+    gross_winners = float(sum(float(t.gross_pnl or 0) for t in trades if (t.gross_pnl or 0) > 0))
+    return {
+        "gross_pnl": gross_pnl,
+        "total_spread_cost": total("spread_cost"),
+        "total_commission_cost": total("commission_cost"),
+        "total_slippage_cost": total("slippage_cost"),
+        "total_costs": total_costs,
+        "avg_cost_per_trade": (total_costs / len(trades)) if trades else 0.0,
+        "costs_pct_of_gross_profit": (total_costs / gross_winners * 100.0) if gross_winners > 0 else None,
+        "cost_model": dict(cost_settings),
+    }
+
+
 def run_backtest_engine(
     market_data: pd.DataFrame,
     strategy_class: Any,
@@ -358,6 +407,17 @@ def run_backtest_engine(
         instrument_spec.setdefault("account_currency", risk_cfg.get("account_currency") or "USD")
         instrument_spec.setdefault("currency_symbol", "$" if instrument_spec.get("account_currency") == "USD" else "₹")
 
+    # Trading costs: only when the resolved runtime config asks for them. A
+    # missing/disabled section keeps the original zero-cost code path below.
+    cost_settings = runtime_config.get("costs")
+    cost_active = costs_enabled(cost_settings)
+    cost_cfg = None
+    if cost_active:
+        if not professional_mode:
+            raise ValueError("Trading costs require a Forex/CFD instrument specification (LOTS mode).")
+        cost_cfg = build_cost_config(cost_settings)
+        LotSpec.from_instrument_spec(instrument_spec)
+
     if professional_mode and enrich_sl_tp_indicators:
         df = enrich_sl_tp_indicators(df, runtime_config)
 
@@ -398,6 +458,25 @@ def run_backtest_engine(
     partial_pnl_total = 0.0
     original_quantity: Optional[float] = None
     original_lot_size: Optional[float] = None
+    fill_entry_value: Optional[float] = None
+    cost_totals: Dict[str, Decimal] = _zero_cost_totals()
+
+    def cost_leg(lots_value: Any, kind: str, price_value: Any):
+        """Net/gross/cost breakdown for one closing leg (shared cost model)."""
+        nonlocal cost_totals
+        leg = calculate_trade_costs(
+            side=_normalize_side(position),
+            intended_entry_price=entry_price,
+            lots=lots_value,
+            exits=[ExitLeg(lots_value, kind, price_value)],
+            instrument_spec=instrument_spec,
+            cost_config=cost_cfg,
+        )
+        cost_totals["gross"] += leg.gross_pnl
+        cost_totals["spread"] += leg.spread_cost
+        cost_totals["commission"] += leg.commission_cost
+        cost_totals["slippage"] += leg.slippage_cost
+        return leg
 
     max_trades_per_day = exec_cfg.get("max_trades_per_day")
     trades_by_day: dict[Any, int] = {}
@@ -405,16 +484,33 @@ def run_backtest_engine(
     allow_short = bool(exec_cfg.get("allow_short", True))
     exit_on_opposite_signal = bool(exec_cfg.get("exit_on_opposite_signal", True))
 
-    def close_active_position(exit_price_value: float, reason_value: str, current_dt_value: Any) -> None:
+    def close_active_position(exit_price_value: float, reason_value: str, current_dt_value: Any, exit_kind: str = EXIT_MARKET) -> None:
         nonlocal capital, position, entry_price, entry_dt, stop_loss, target, quantity, lot_size
         nonlocal entry_signal_reason, entry_risk_result, entry_sl_result, initial_stop_loss, initial_target
         nonlocal initial_risk_points, lifecycle_events, breakeven_moved, partial_exit_done, partial_exit_skipped, partial_pnl_total
-        nonlocal original_quantity, original_lot_size
+        nonlocal original_quantity, original_lot_size, fill_entry_value, cost_totals
 
         if position == 0 or entry_price is None or stop_loss is None or target is None:
             return
 
-        if professional_mode and calculate_trade_pnl:
+        cost_fields: Dict[str, Any] = {}
+        if cost_active:
+            final_leg = cost_leg(lot_size, exit_kind, exit_price_value)
+            remaining_pnl = float(final_leg.net_pnl)
+            pnl_result = {"ticks": None, "pips": None}
+            total_cost_value = cost_totals["spread"] + cost_totals["commission"] + cost_totals["slippage"]
+            cost_fields = {
+                "gross_pnl": float(cost_totals["gross"]),
+                "spread_cost": float(cost_totals["spread"]),
+                "commission_cost": float(cost_totals["commission"]),
+                "slippage_cost": float(cost_totals["slippage"]),
+                "total_cost": float(total_cost_value),
+                "intended_entry_price": float(entry_price),
+                "fill_entry_price": fill_entry_value,
+                "intended_exit_price": float(exit_price_value),
+                "fill_exit_price": float(final_leg.legs[0].fill_exit_price),
+            }
+        elif professional_mode and calculate_trade_pnl:
             pnl_result = calculate_trade_pnl(
                 entry_price=float(entry_price),
                 exit_price=float(exit_price_value),
@@ -445,7 +541,10 @@ def run_backtest_engine(
         r_multiple = (float(pnl) / actual_risk_amount) if actual_risk_amount > 0 else 0.0
         if not (is_carry_in and reporting_started):
             capital += remaining_pnl
-        lifecycle_events.append(_event(str(reason_value), current_dt_value, old_sl=stop_loss, new_sl=stop_loss, reason="Trade closed", price=exit_price_value, r_value=r_multiple, extra={"pnl": pnl, "remaining_pnl": remaining_pnl, "partial_pnl": partial_pnl_total}))
+        close_extra = {"pnl": pnl, "remaining_pnl": remaining_pnl, "partial_pnl": partial_pnl_total}
+        if cost_fields:
+            close_extra.update({"gross_pnl": cost_fields["gross_pnl"], "total_cost": cost_fields["total_cost"], "fill_exit_price": cost_fields["fill_exit_price"]})
+        lifecycle_events.append(_event(str(reason_value), current_dt_value, old_sl=stop_loss, new_sl=stop_loss, reason="Trade closed", price=exit_price_value, r_value=r_multiple, extra=close_extra))
         completed_trade = Trade(
                 entry_datetime=entry_dt,
                 exit_datetime=current_dt_value,
@@ -483,6 +582,7 @@ def run_backtest_engine(
                 sizing_status=entry_risk_result.get("status"),
                 sizing_rejected_reason=entry_risk_result.get("rejected_reason"),
                 lifecycle_events=list(lifecycle_events),
+                **cost_fields,
             )
         if book_trade:
             trades.append(completed_trade)
@@ -506,6 +606,8 @@ def run_backtest_engine(
         partial_pnl_total = 0.0
         original_quantity = None
         original_lot_size = None
+        fill_entry_value = None
+        cost_totals = _zero_cost_totals()
 
     columns = {name: df[name].array for name in df.columns}
     row, signal_row = _ReplayRow(columns), _ReplayRow(columns)
@@ -532,13 +634,26 @@ def run_backtest_engine(
         if position != 0 and entry_price is not None and stop_loss is not None and target is not None:
             exit_price = None
             reason = None
+            exit_kind = EXIT_MARKET
             current_r = _favourable_r(position, float(entry_price), high, low, float(initial_risk_points or abs(float(entry_price) - float(initial_stop_loss or stop_loss))))
 
             if exit_on_opposite_signal and signal == -position:
                 exit_price = open_price
                 reason = "OPPOSITE_SIGNAL"
 
-            if exit_price is None:
+            if exit_price is None and cost_active:
+                # BID candles: LONG exits are checked on BID, SHORT exits on ASK.
+                side_name = _normalize_side(position)
+                if stop_triggered(side_name, stop_loss, high, low, cost_cfg):
+                    exit_price = stop_loss
+                    exit_kind = EXIT_STOP
+                    moved = stop_loss > float(initial_stop_loss or stop_loss) if position == 1 else stop_loss < float(initial_stop_loss or stop_loss)
+                    reason = "STOP_LOSS_HIT" if moved else "SL"
+                elif target_triggered(side_name, target, high, low, cost_cfg):
+                    exit_price = target
+                    exit_kind = EXIT_TARGET
+                    reason = "TAKE_PROFIT_HIT"
+            elif exit_price is None:
                 if position == 1:
                     if low <= stop_loss:
                         exit_price = stop_loss
@@ -574,7 +689,10 @@ def run_backtest_engine(
                 if bool(tm_cfg.get("partial_exit_enabled", False)) and not partial_exit_done and not partial_exit_skipped:
                     partial_at_r = float(tm_cfg.get("partial_exit_at_r") or 1.0)
                     partial_pct = float(tm_cfg.get("partial_exit_percent") or 0.5)
-                    if current_r >= partial_at_r and 0 < partial_pct < 1:
+                    partial_level = float(entry_price) + (float(initial_risk_points) * partial_at_r) if position == 1 else float(entry_price) - (float(initial_risk_points) * partial_at_r)
+                    # With costs the partial is a take-profit limit: a SHORT one fills only once ASK reaches it.
+                    partial_fill_reachable = (not cost_active) or target_triggered(_normalize_side(position), partial_level, high, low, cost_cfg)
+                    if current_r >= partial_at_r and 0 < partial_pct < 1 and partial_fill_reachable:
                         partial_exit_price = float(entry_price) + (float(initial_risk_points) * partial_at_r) if position == 1 else float(entry_price) - (float(initial_risk_points) * partial_at_r)
 
                         split: Dict[str, Any] | None = None
@@ -624,7 +742,9 @@ def run_backtest_engine(
                                 next_lot_size = max(0.0, float(lot_size) - float(partial_lot or 0.0)) if partial_lot is not None and lot_size is not None else lot_size
                                 effective_partial_pct = partial_pct
 
-                            if professional_mode and calculate_trade_pnl:
+                            if cost_active:
+                                partial_pnl = float(cost_leg(partial_lot, EXIT_TARGET, partial_exit_price).net_pnl)
+                            elif professional_mode and calculate_trade_pnl:
                                 partial_result = calculate_trade_pnl(
                                     entry_price=float(entry_price),
                                     exit_price=float(partial_exit_price),
@@ -678,7 +798,7 @@ def run_backtest_engine(
                             lifecycle_events.append(_event("TRAILING_STOP_MOVED", current_dt, old_sl=old_sl, new_sl=stop_loss, reason=str(tm_cfg.get("trailing_mode") or "ATR_TRAIL"), price=open_price, r_value=current_r))
 
             if exit_price is not None:
-                close_active_position(float(exit_price), str(reason), current_dt)
+                close_active_position(float(exit_price), str(reason), current_dt, exit_kind)
 
         if position == 0 and signal != 0:
             if signal == 1 and not allow_long:
@@ -811,6 +931,9 @@ def run_backtest_engine(
             position = pending_position
             entry_price = pending_entry_price
             entry_dt = current_dt
+            # Intended entry (signal price) keeps SL/TP, sizing and R unchanged; costs use the fill.
+            fill_entry_value = float(entry_fill_price(_normalize_side(pending_position), pending_entry_price, cost_cfg)) if cost_active else None
+            cost_totals = _zero_cost_totals()
             stop_loss = pending_stop_loss
             target = pending_target
             initial_stop_loss = float(pending_stop_loss)
@@ -818,7 +941,7 @@ def run_backtest_engine(
             initial_risk_points = float(entry_sl_result.get("risk_points") or abs(float(pending_entry_price) - float(pending_stop_loss)))
             original_quantity = float(quantity or 0.0) if quantity_mode != "LOTS" else None
             original_lot_size = float(lot_size or 0.0) if quantity_mode == "LOTS" else None
-            lifecycle_events = [_event("ENTRY", current_dt, old_sl=None, new_sl=stop_loss, reason="Position opened", price=entry_price, r_value=0.0, extra={"target": target, "quantity": quantity, "lot_size": lot_size})]
+            lifecycle_events = [_event("ENTRY", current_dt, old_sl=None, new_sl=stop_loss, reason="Position opened", price=entry_price, r_value=0.0, extra={"target": target, "quantity": quantity, "lot_size": lot_size, **({"fill_entry_price": fill_entry_value} if cost_active else {})})]
             breakeven_moved = False
             partial_exit_done = False
             partial_exit_skipped = False
@@ -860,6 +983,8 @@ def run_backtest_engine(
     total_return = (capital - float(backtest_params.initial_capital)) / float(backtest_params.initial_capital)
     summary = _build_summary(trades, equity_curve, capital, float(backtest_params.initial_capital), instrument_spec)
     summary["max_drawdown"] = max_drawdown
+    if cost_active:
+        summary.update(_cost_summary(trades, cost_settings))
     summary["risk_engine_version"] = RISK_ENGINE_VERSION
     summary["pnl_engine_version"] = PNL_ENGINE_VERSION
     summary["warnings"] = warnings

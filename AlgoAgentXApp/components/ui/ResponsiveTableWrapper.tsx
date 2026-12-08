@@ -11,7 +11,7 @@ export function ResponsiveTableWrapper({ children, className, maxHeight }: Respo
   return (
     <div
       className={cn(
-        "responsive-table-wrapper overflow-x-auto rounded-2xl border border-white/10 bg-black/10 shadow-inner shadow-black/10",
+        "responsive-table-wrapper overflow-x-auto rounded-2xl border border-white/[0.08] bg-navy-900/60",
         maxHeight && "overflow-y-auto",
         className
       )}

@@ -51,10 +51,10 @@ const EmptyState: React.FC<EmptyStateProps> = ({
         }
       default:
         return {
-          bg: 'bg-gray-50 dark:bg-gray-800',
-          text: 'text-gray-600 dark:text-gray-300',
+          bg: 'bg-gray-50 dark:bg-navy-800',
+          text: 'text-gray-600 dark:text-ink-secondary',
           icon: <Eye className="w-12 h-12 text-gray-400" />,
-          border: 'border-gray-200 dark:border-gray-700'
+          border: 'border-gray-200 dark:border-white/10'
         }
     }
   }
@@ -93,7 +93,7 @@ const EmptyState: React.FC<EmptyStateProps> = ({
         {actionLabel && (
           <Button 
             onClick={handleAction}
-            className="bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-700 hover:to-cyan-700 text-white px-8 py-3 text-sm font-medium shadow-lg hover:shadow-xl transition-all duration-200 transform hover:-translate-y-1"
+            className="bg-gradient-to-r from-brand-purple to-brand-violet hover:brightness-110 text-white px-8 py-3 text-sm font-medium shadow-lg hover:shadow-xl transition-all duration-200 transform hover:-translate-y-1"
           >
             {actionLabel}
           </Button>
@@ -103,7 +103,7 @@ const EmptyState: React.FC<EmptyStateProps> = ({
           <Button 
             variant="outline"
             onClick={handleSecondaryAction}
-            className="border-gray-300 text-gray-700 hover:bg-gray-50 hover:border-gray-400 px-8 py-3 text-sm font-medium transition-all duration-200"
+            className="border-white/15 bg-white/[0.04] text-ink-primary hover:bg-white/[0.08] hover:border-white/25 px-8 py-3 text-sm font-medium transition-all duration-200"
           >
             {secondaryActionLabel}
           </Button>

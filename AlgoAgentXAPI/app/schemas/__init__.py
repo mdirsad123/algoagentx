@@ -1,4 +1,4 @@
-from .users import User, UserCreate, UserLogin, UserUpdate, GoogleLoginRequest, ForgotPasswordRequest, ResetPasswordRequest, AdminOtpVerifyRequest, AdminOtpResendRequest
+from .users import User, UserCreate, UserLogin, UserUpdate, GoogleLoginRequest, ForgotPasswordRequest, ResetPasswordRequest, AdminOtpVerifyRequest, AdminOtpResendRequest, VerifyEmailRequest, ResendVerificationRequest
 from .strategies import Strategy, StrategyCreate, StrategyTemplateResponse, StrategyMyResponse
 from .backtests import (
     PerformanceMetric, PerformanceMetricCreate, PerformanceMetricBase,

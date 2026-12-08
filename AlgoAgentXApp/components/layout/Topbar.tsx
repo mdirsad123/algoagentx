@@ -1,6 +1,6 @@
 "use client";
 
-import { clearAuthSession } from "@/lib/auth/session";
+import { logout } from "@/lib/auth/session";
 import { ChevronDown, LogOut, Menu, Settings, User as UserIcon } from "lucide-react";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -71,7 +71,21 @@ export default function Topbar({ pageTitle, onMenuClick, showMenuButton = false 
 
   const title = useMemo(() => {
     if (pageTitle) return pageTitle;
-    const segment = pathname.split("/").filter(Boolean).pop() || "dashboard";
+    // Skip id segments (UUIDs, numbers) so /backtest-report/<id> reads "Backtest Report".
+    const isId = (s: string) => /^\d+$/.test(s) || /^[0-9a-f-]{16,}$/i.test(s) || (/\d/.test(s) && s.length >= 12);
+    const segments = pathname.split("/").filter(Boolean).filter((s) => !isId(s));
+    const segment = segments.pop() || "dashboard";
+    const known: Record<string, string> = {
+      myprofile: "My Profile",
+      "ai-jobs": "AI Jobs",
+      "funded-backtest": "Funded Backtest",
+      "funded-history": "Funded History",
+      "backtest-history": "Backtest History",
+      "market-master": "Market Master",
+      admin: "Admin",
+      new: segments.length ? `New ${segments[segments.length - 1].replace(/s$/, "").replace(/-/g, " ")}` : "New",
+    };
+    if (known[segment]) return known[segment].replace(/\b\w/g, (c) => c.toUpperCase());
     return segment
       .split("-")
       .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
@@ -83,13 +97,14 @@ export default function Topbar({ pageTitle, onMenuClick, showMenuButton = false 
   const settingsHref = isAdmin ? "/admin/settings" : "/settings";
   const avatar = profile.name.charAt(0).toUpperCase();
 
-  const handleLogout = () => {
-    clearAuthSession();
-    router.push("/auth/login");
+  const handleLogout = async () => {
+    // Revokes the session on the server and clears the HttpOnly cookie.
+    await logout();
+    router.push(isAdmin ? "/auth/admin-login" : "/auth/login");
   };
   return (
-    <header className="sticky top-0 z-30 border-b border-white/10 bg-[#1f123f]/80 backdrop-blur-xl">
-      <div className="flex min-w-0 items-center justify-between gap-2 px-3 py-2 sm:gap-3 sm:px-5 sm:py-3 lg:px-6">
+    <header className="sticky top-0 z-30 shrink-0 border-b border-white/[0.06] bg-navy-850/90 backdrop-blur-xl">
+      <div className="flex h-16 min-w-0 items-center justify-between gap-2 px-3 sm:h-[72px] sm:gap-3 sm:px-6 lg:px-8">
         {showMenuButton && (
           <Button
             type="button"
@@ -97,16 +112,16 @@ export default function Topbar({ pageTitle, onMenuClick, showMenuButton = false 
             size="sm"
             aria-label="Open sidebar"
             onClick={onMenuClick}
-            className="shrink-0 rounded-xl border border-white/10 bg-white/5 px-2 text-white hover:bg-white/10 hover:text-white lg:hidden"
+            className="h-10 w-10 shrink-0 rounded-xl border border-white/10 bg-white/[0.04] p-0 text-white hover:bg-white/10 hover:text-white lg:hidden"
           >
             <Menu className="h-5 w-5" />
           </Button>
         )}
-        <div className="min-w-0 flex-1">
-          <h1 className="max-w-[44vw] truncate text-base font-bold leading-tight text-white min-[390px]:max-w-[52vw] sm:max-w-[62vw] sm:text-xl lg:max-w-[70vw] lg:text-2xl xl:max-w-none">{title}</h1>
+        <div className="flex min-w-0 flex-1 items-center">
+          <h1 className="truncate text-base font-semibold leading-tight tracking-tight text-white sm:text-lg lg:text-xl">{title}</h1>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5 sm:gap-3">
+        <div className="flex shrink-0 items-center gap-2 sm:gap-3">
           <NotificationBell />
 
           <div className="relative" ref={userRef}>
@@ -114,35 +129,38 @@ export default function Topbar({ pageTitle, onMenuClick, showMenuButton = false 
               variant="ghost"
               size="sm"
               onClick={() => setIsUserOpen((v) => !v)}
-              className="h-auto gap-1 rounded-2xl border border-white/10 bg-white/5 px-1.5 py-1.5 text-white hover:bg-white/10 hover:text-white sm:gap-3 sm:px-3 sm:py-2"
+              aria-haspopup="menu"
+              aria-expanded={isUserOpen}
+              aria-label="Open account menu"
+              className="h-10 gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-1 text-white hover:bg-white/[0.08] hover:text-white sm:h-11 sm:gap-2.5 sm:pl-1 sm:pr-3"
             >
-              <div className="flex h-9 w-9 overflow-hidden items-center justify-center rounded-full bg-gradient-to-br from-fuchsia-500 to-blue-500 text-sm font-semibold text-white shadow-lg sm:h-10 sm:w-10 sm:text-base">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-gradient-to-br from-brand-purple to-brand-highlight text-sm font-semibold text-white sm:h-9 sm:w-9">
                 {profile.avatarUrl ? <img src={profile.avatarUrl} alt="Profile" className="h-full w-full object-cover" /> : avatar}
               </div>
-              <div className="hidden text-left md:block">
+              <div className="hidden text-left leading-tight md:block">
                 <div className="max-w-[160px] truncate text-sm font-semibold text-white">{profile.name}</div>
-                <div className="text-xs uppercase tracking-wide text-purple-100/70">{isAdmin ? "Admin" : "User"}</div>
+                <div className="text-[11px] font-medium uppercase tracking-wider text-ink-muted">{isAdmin ? "Admin" : "User"}</div>
               </div>
-              <ChevronDown className="hidden h-4 w-4 text-purple-100/80 sm:block" />
+              <ChevronDown className={`hidden h-4 w-4 text-ink-muted transition-transform sm:block ${isUserOpen ? "rotate-180" : ""}`} />
             </Button>
 
             {isUserOpen && (
-              <div className="absolute right-0 mt-3 w-[min(18rem,calc(100vw-92px))] overflow-hidden rounded-2xl border border-white/10 bg-[#08031f]/95 shadow-2xl shadow-purple-950/50 backdrop-blur-2xl sm:w-72">
-                <div className="border-b border-white/10 p-4">
+              <div role="menu" className="absolute right-0 z-50 mt-2 w-[min(18rem,calc(100vw-24px))] overflow-hidden rounded-2xl border border-white/10 bg-navy-700 shadow-elevated sm:w-72">
+                <div className="border-b border-white/[0.08] p-4">
                   <div className="text-sm font-semibold text-white">{profile.name}</div>
-                  <div className="truncate text-xs text-purple-100/70">{profile.email || "No email available"}</div>
-                  <div className="mt-2 inline-flex rounded-full border border-white/10 bg-white/10 px-2 py-1 text-[11px] font-semibold text-purple-100">
+                  <div className="truncate text-xs text-ink-secondary">{profile.email || "No email available"}</div>
+                  <div className="mt-2 inline-flex rounded-full border border-brand-lavender/25 bg-brand-violet/15 px-2 py-0.5 text-[11px] font-semibold text-violet-200">
                     {profile.authProvider.includes("google") ? "Google Account" : "Local Account"}
                   </div>
                 </div>
                 <div className="p-2">
-                  <button onClick={() => { setIsUserOpen(false); router.push(profileHref); }} className="flex w-full items-center gap-3 rounded-xl px-3 py-2 text-sm text-white hover:bg-white/10">
+                  <button onClick={() => { setIsUserOpen(false); router.push(profileHref); }} role="menuitem" className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm text-slate-100 hover:bg-white/[0.06]">
                     <UserIcon className="h-4 w-4" /> Profile
                   </button>
-                  <button onClick={() => { setIsUserOpen(false); router.push(settingsHref); }} className="flex w-full items-center gap-3 rounded-xl px-3 py-2 text-sm text-white hover:bg-white/10">
+                  <button onClick={() => { setIsUserOpen(false); router.push(settingsHref); }} role="menuitem" className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm text-slate-100 hover:bg-white/[0.06]">
                     <Settings className="h-4 w-4" /> Settings
                   </button>
-                  <button onClick={handleLogout} className="flex w-full items-center gap-3 rounded-xl px-3 py-2 text-sm text-rose-300 hover:bg-rose-500/10">
+                  <button onClick={handleLogout} role="menuitem" className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm text-rose-300 hover:bg-rose-500/10">
                     <LogOut className="h-4 w-4" /> Sign out
                   </button>
                 </div>

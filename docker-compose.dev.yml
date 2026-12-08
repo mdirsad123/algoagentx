@@ -1,7 +1,54 @@
-# AlgoAgentX DEV infrastructure for local Windows API + alert worker
-# Place this file at project root beside docker-compose.yml
+# AlgoAgentX DEVELOPMENT stack (database algoagentx_dev) on the standard local ports:
+#   web 3000, api 8000, postgres 5432 (127.0.0.1), redis 6379 (127.0.0.1)
+#
 # Run with:
-# docker compose --env-file .env.dev -f docker-compose.dev.phase1-fixed.yml up -d postgres_dev redis_dev
+#   docker compose --env-file .env.dev -f docker-compose.dev.yml up -d --build
+#
+# Separate compose project from production (docker-compose.yml, project "algoagentx"). The two
+# stacks use the SAME host ports, so only one of them can run at a time: stop one before starting
+# the other (`docker compose ... stop`, never `down -v`). Volume names are pinned to the existing
+# development volumes so data is reused, never recreated.
+#
+# Safety:
+# - Every service connects to postgres_dev/algoagentx_dev (hard-coded below, not taken from env).
+# - LIVE_RUNNER_ENABLED / LIVE_LEGACY_RUNNER_ENABLED are forced false.
+# - Live-trading workers are behind the "live" profile and do NOT start by default. Enable them
+#   deliberately with `--profile live` only after validating the stack.
+# - Secrets come from .env.dev + AlgoAgentXAPI/.env (the existing development configuration);
+#   .env.prod is never read.
+
+name: algoagentx_dev
+
+x-api-build: &api_build
+  context: ./AlgoAgentXAPI
+  dockerfile: Dockerfile.prod
+
+x-dev-env: &dev_env
+  ALGOAGENTX_COMPOSE_STACK: development
+  ENV: development
+  ENVIRONMENT: development
+  APP_ENV: development
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-algoagentx_user}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.dev}@postgres_dev:5432/algoagentx_dev
+  REDIS_URL: redis://redis_dev:6379/0
+  REDIS_HOST: redis_dev
+  REDIS_PORT: 6379
+  REDIS_DB: 0
+  LIVE_RUNNER_ENABLED: "false"
+  LIVE_LEGACY_RUNNER_ENABLED: "false"
+  # Platform Operations health: the workers this stack runs by default. The live workers start only
+  # with `--profile live`; when you use it, override these (e.g. in your shell) to the full lists.
+  PLATFORM_EXPECTED_CELERY_WORKERS: ${PLATFORM_EXPECTED_CELERY_WORKERS:-celery,backtest,strategy_verify,market_data_history}
+  PLATFORM_EXPECTED_LIVE_WORKERS: ${PLATFORM_EXPECTED_LIVE_WORKERS:-none}
+
+x-dev-env-files: &dev_env_files
+  - .env.dev
+  - AlgoAgentXAPI/.env
+
+x-depends-infra: &depends_infra
+  postgres_dev:
+    condition: service_healthy
+  redis_dev:
+    condition: service_healthy
 
 services:
   postgres_dev:
@@ -9,17 +56,19 @@ services:
     container_name: algoagentx_postgres_dev
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-algoagentx_dev}
+      POSTGRES_DB: algoagentx_dev
       POSTGRES_USER: ${POSTGRES_USER:-algoagentx_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.dev}
     volumes:
       - postgres_data_dev:/var/lib/postgresql/data
       - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - default
+      - verify_internal
     ports:
-      # Dev DB uses Windows port 5433 so prod can keep 5432.
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-algoagentx_user} -d ${POSTGRES_DB:-algoagentx_dev}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-algoagentx_user} -d algoagentx_dev"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -31,15 +80,365 @@ services:
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data_dev:/data
+    networks:
+      - default
+      - verify_internal
     ports:
-      # Use 6380 on Windows so production Redis can keep 6379 if both are running.
-      - "127.0.0.1:6380:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
       retries: 10
 
+  api:
+    build: *api_build
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_api
+    restart: unless-stopped
+    env_file: *dev_env_files
+    environment:
+      <<: *dev_env
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-1}
+      STRATEGY_SOURCE_EXPORT_DIR: /app/strategy_sources
+      STRATEGY_VERIFY_EXECUTOR: celery
+    depends_on: *depends_infra
+    ports:
+      - "8000:8000"
+    volumes:
+      - api_runtime_data_dev:/app/runtime_data
+      - strategy_source_data_dev:/app/strategy_sources
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  web:
+    build:
+      context: ./AlgoAgentXApp
+      dockerfile: Dockerfile.prod
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+        NEXT_PUBLIC_API_SERVER: ${NEXT_PUBLIC_API_SERVER:-http://localhost:8000}
+        NEXT_PUBLIC_API_TIMEOUT_MS: ${NEXT_PUBLIC_API_TIMEOUT_MS:-600000}
+        NEXT_PUBLIC_HEAVY_API_TIMEOUT_MS: ${NEXT_PUBLIC_HEAVY_API_TIMEOUT_MS:-600000}
+        NEXT_PUBLIC_POLLING_API_TIMEOUT_MS: ${NEXT_PUBLIC_POLLING_API_TIMEOUT_MS:-30000}
+        NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${NEXT_PUBLIC_GOOGLE_CLIENT_ID:-}
+        NEXT_PUBLIC_UPSTOX_REDIRECT_URI: ${NEXT_PUBLIC_UPSTOX_REDIRECT_URI:-}
+        NEXT_PUBLIC_SECRET_KEY: ${NEXT_PUBLIC_SECRET_KEY:-}
+    image: algoagentx_dev-web
+    container_name: algoagentx_dev_web
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/ >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  alert_worker:
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_alert_worker
+    restart: unless-stopped
+    env_file: *dev_env_files
+    environment:
+      <<: *dev_env
+    command: ["python", "-m", "app.services.alerts.worker"]
+    depends_on:
+      <<: *depends_infra
+      api:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import pathlib; assert 'app.services.alerts.worker' in pathlib.Path('/proc/1/cmdline').read_bytes().decode('utf-8','ignore')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  celery_worker:
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_celery_worker
+    restart: unless-stopped
+    env_file: *dev_env_files
+    environment:
+      <<: *dev_env
+      SERVICE_ROLE: celery_worker
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "--loglevel=info", "--concurrency=1", "-n", "celery@%h"]
+    depends_on:
+      redis_dev:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import pathlib; assert 'celery' in pathlib.Path('/proc/1/cmdline').read_bytes().decode('utf-8','ignore')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  backtest_dispatcher:
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_backtest_dispatcher
+    restart: unless-stopped
+    mem_limit: 192m
+    stop_grace_period: 30s
+    env_file: *dev_env_files
+    environment:
+      <<: *dev_env
+      SERVICE_ROLE: backtest_dispatcher
+    command: ["python", "-m", "app.services.backtest_dispatcher"]
+    depends_on:
+      <<: *depends_infra
+      api:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import pathlib,time; p=pathlib.Path('/tmp/backtest-dispatch-heartbeat'); assert p.exists() and time.time()-p.stat().st_mtime < 120"]
+      interval: 45s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  backtest_worker:
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_backtest_worker
+    restart: unless-stopped
+    mem_limit: ${BACKTEST_MEMORY_LIMIT:-1536m}
+    memswap_limit: ${BACKTEST_MEMORY_SWAP_LIMIT:-2048m}
+    cpus: ${BACKTEST_CPUS:-1.0}
+    stop_grace_period: 300s
+    env_file: *dev_env_files
+    environment:
+      <<: *dev_env
+      SERVICE_ROLE: backtest_worker
+    command: ["celery", "-A", "app.backtest_celery.backtest_app", "worker", "--loglevel=info", "--concurrency=1", "--prefetch-multiplier=1", "--max-tasks-per-child=1", "--max-memory-per-child=655360", "--without-gossip", "--without-mingle", "-Q", "backtest", "-n", "backtest@%h"]
+    depends_on:
+      <<: *depends_infra
+      api:
+        condition: service_started
+    healthcheck:
+      # The celery CLI alone needs ~7s to import the app on this host; 10s was too tight.
+      test: ["CMD-SHELL", "celery -A app.backtest_celery.backtest_app inspect ping --destination=backtest@$${HOSTNAME} --timeout=5"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 40s
+
+  # User-authored strategy verification (untrusted code): no env_file (no secrets), internal
+  # network only (no internet egress), hard container limits. Mirrors production.
+  strategy_verify_worker:
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_strategy_verify_worker
+    restart: unless-stopped
+    mem_limit: ${STRATEGY_VERIFY_MEMORY_LIMIT:-1536m}
+    memswap_limit: ${STRATEGY_VERIFY_MEMORY_LIMIT:-1536m}
+    cpus: ${STRATEGY_VERIFY_CPUS:-1.0}
+    pids_limit: 128
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-algoagentx_user}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.dev}@postgres_dev:5432/algoagentx_dev
+      REDIS_URL: redis://redis_dev:6379/0
+      SERVICE_ROLE: strategy_verify
+      ENV: development
+      LOG_LEVEL: ERROR
+      STRATEGY_SANDBOX_REQUIRE_RLIMITS: "true"
+      STRATEGY_SANDBOX_MEMORY_MB: ${STRATEGY_SANDBOX_MEMORY_MB:-1024}
+      STRATEGY_VERIFY_TIMEOUT_SECONDS: ${STRATEGY_VERIFY_TIMEOUT_SECONDS:-120}
+      STRATEGY_VERIFY_CPU_SECONDS: ${STRATEGY_VERIFY_CPU_SECONDS:-90}
+    networks:
+      - verify_internal
+    command: ["celery", "-A", "app.backtest_celery.backtest_app", "worker", "--loglevel=info", "--concurrency=1", "--prefetch-multiplier=1", "--max-tasks-per-child=20", "--without-gossip", "--without-mingle", "-Q", "strategy_verify", "-n", "strategy_verify@%h"]
+    depends_on: *depends_infra
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.backtest_celery.backtest_app inspect ping --destination=strategy_verify@$${HOSTNAME} --timeout=5"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 40s
+
+  market_data_history_worker:
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_market_data_history_worker
+    restart: unless-stopped
+    env_file: *dev_env_files
+    environment:
+      <<: *dev_env
+      SERVICE_ROLE: market_data_history_worker
+      RAZORPAY_KEY_ID: ""
+      RAZORPAY_KEY_SECRET: ""
+      RAZORPAY_WEBHOOK_SECRET: ""
+      JWT_SECRET_KEY: ""
+      JWT_REFRESH_TOKEN_KEY: ""
+    command: ["celery", "-A", "app.services.market_data.daily_tasks.celery_app", "worker", "--loglevel=info", "--concurrency=1", "--prefetch-multiplier=1", "--without-gossip", "--without-mingle", "-Q", "market_data_daily", "-n", "market_data_history@%h"]
+    depends_on: *depends_infra
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.services.market_data.daily_tasks.celery_app inspect ping --destination=market_data_history@$${HOSTNAME} --timeout=5"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 20s
+
+  market_data_history_scheduler:
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_market_data_history_scheduler
+    restart: unless-stopped
+    env_file: *dev_env_files
+    environment:
+      <<: *dev_env
+      SERVICE_ROLE: market_data_history_scheduler
+      RAZORPAY_KEY_ID: ""
+      RAZORPAY_KEY_SECRET: ""
+      RAZORPAY_WEBHOOK_SECRET: ""
+      JWT_SECRET_KEY: ""
+      JWT_REFRESH_TOKEN_KEY: ""
+    command: ["celery", "-A", "app.services.market_data.daily_tasks.celery_app", "beat", "--loglevel=info", "--schedule=/tmp/market-data-history-beat.db"]
+    depends_on: *depends_infra
+    healthcheck:
+      test: ["CMD", "python", "-c", "import pathlib; assert 'beat' in pathlib.Path('/proc/1/cmdline').read_bytes().decode('utf-8','ignore')"]
+      interval: 45s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ---------------------------------------------------------------- live trading (opt-in)
+  # Not started by default. `--profile live` only after initial validation, deliberately.
+
+  live_market_worker:
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_live_market_worker
+    profiles: ["live"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file: *dev_env_files
+    environment:
+      <<: *dev_env
+    command: ["python", "-m", "app.services.live.live_market_worker"]
+    depends_on: *depends_infra
+
+  live_strategy_worker:
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_live_strategy_worker
+    profiles: ["live"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file: *dev_env_files
+    environment:
+      <<: *dev_env
+    command: ["python", "-m", "app.services.live.live_strategy_worker"]
+    depends_on: *depends_infra
+
+  live_reconcile_worker:
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_live_reconcile_worker
+    profiles: ["live"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file: *dev_env_files
+    environment:
+      <<: *dev_env
+    command: ["python", "-m", "app.services.live.live_reconcile_worker"]
+    depends_on: *depends_infra
+
+  live_position_manager_worker:
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_live_position_manager_worker
+    profiles: ["live"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file: *dev_env_files
+    environment:
+      <<: *dev_env
+    command: ["python", "-m", "app.services.live.live_position_manager_worker"]
+    depends_on: *depends_infra
+
+  live_legacy_runner_worker:
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_live_legacy_runner_worker
+    profiles: ["live"]
+    restart: unless-stopped
+    stop_grace_period: 90s
+    env_file: *dev_env_files
+    environment:
+      <<: *dev_env
+      # Even with the profile enabled the runner stays off until these are flipped explicitly.
+      LIVE_TRADELOCKER_CANDLE_WORKER_ENABLED: "true"
+    command: ["python", "-m", "app.services.live.live_legacy_runner_worker"]
+    depends_on: *depends_infra
+
+  live_tradelocker_candle_worker:
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_live_tradelocker_candle_worker
+    profiles: ["live"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file: *dev_env_files
+    environment:
+      <<: *dev_env
+    command: ["python", "-m", "app.services.live.live_tradelocker_candle_worker"]
+    depends_on: *depends_infra
+
+  live_history_worker:
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_live_history_worker
+    profiles: ["live"]
+    restart: unless-stopped
+    stop_grace_period: 60s
+    env_file: *dev_env_files
+    environment:
+      <<: *dev_env
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "--loglevel=info", "--concurrency=1", "--prefetch-multiplier=1", "--max-tasks-per-child=50", "--without-gossip", "--without-mingle", "-Q", "live_history", "-n", "live_history@%h"]
+    depends_on: *depends_infra
+
+  live_dry_test_worker:
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_live_dry_test_worker
+    profiles: ["live"]
+    restart: unless-stopped
+    cpus: "0.50"
+    stop_grace_period: 90s
+    env_file: *dev_env_files
+    environment:
+      <<: *dev_env
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "--loglevel=info", "--concurrency=1", "--prefetch-multiplier=1", "--without-gossip", "--without-mingle", "-Q", "live_dry_test", "-n", "live_dry_test@%h"]
+    depends_on: *depends_infra
+
+  live_runonce_worker:
+    image: algoagentx_dev-api
+    container_name: algoagentx_dev_live_runonce_worker
+    profiles: ["live"]
+    restart: unless-stopped
+    cpus: "1.0"
+    stop_grace_period: 120s
+    env_file: *dev_env_files
+    environment:
+      <<: *dev_env
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "--loglevel=info", "--concurrency=1", "--prefetch-multiplier=1", "--without-gossip", "--without-mingle", "-Q", "live_runonce", "-n", "live_runonce@%h"]
+    depends_on: *depends_infra
+
+networks:
+  default:
+  # No route to the internet; used by strategy_verify_worker.
+  verify_internal:
+    internal: true
+
 volumes:
   postgres_data_dev:
+    name: algoagentx_postgres_data_dev
   redis_data_dev:
+    name: algoagentx_redis_data_dev
+  api_runtime_data_dev:
+    name: algoagentx_api_runtime_data_dev
+  strategy_source_data_dev:
+    name: algoagentx_strategy_source_data_dev

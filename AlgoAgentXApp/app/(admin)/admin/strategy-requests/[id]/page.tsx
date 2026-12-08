@@ -184,7 +184,7 @@ export default function AdminStrategyRequestDetailPage() {
 
         <div className="flex flex-wrap gap-2">
           {(request.requestKind || request.request_kind || "").toUpperCase() === "REFINEMENT" ? (
-            <Badge className="border-primary/30 bg-primary/10 text-primary">Refinement Request</Badge>
+            <Badge className="border-primary/30 bg-primary/10 text-violet-300">Refinement Request</Badge>
           ) : null}
           <Badge className={statusBadgeClass}>{STATUS_LABEL[normalizeRequestStatus(request.status)] || request.status}</Badge>
         </div>
@@ -223,8 +223,8 @@ export default function AdminStrategyRequestDetailPage() {
           {(request.requestKind || request.request_kind || "").toUpperCase() === "REFINEMENT" ? (
             <div className="mt-4 rounded-2xl border border-primary/30 bg-primary/10 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-base font-semibold text-primary">Refinement Context</h3>
-                <Badge className="border-primary/30 bg-primary/10 text-primary">V2 Request</Badge>
+                <h3 className="text-base font-semibold text-violet-300">Refinement Context</h3>
+                <Badge className="border-primary/30 bg-primary/10 text-violet-300">V2 Request</Badge>
               </div>
               <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
                 <div className="rounded-xl border border-border/50 bg-card/20 p-3">
@@ -293,7 +293,7 @@ export default function AdminStrategyRequestDetailPage() {
                 <h3 className="text-base font-semibold text-foreground">Request Screenshots</h3>
                 <p className="text-xs text-muted-foreground">Uploaded chart evidence for entry, exit, invalidation, and trade management review.</p>
               </div>
-              <Badge className="border-primary/40 bg-primary/15 text-primary">
+              <Badge className="border-primary/40 bg-primary/15 text-violet-300">
                 {request.attachmentCount ?? request.attachment_count ?? request.attachments?.length ?? 0} image(s)
               </Badge>
             </div>
@@ -362,7 +362,7 @@ export default function AdminStrategyRequestDetailPage() {
                 variant="outline"
                 onClick={() => void deployRequest(true)}
                 disabled={saving}
-                className="rounded-xl border-primary/40 bg-primary/15 text-primary hover:bg-primary/25"
+                className="rounded-xl border-primary/40 bg-primary/15 text-violet-300 hover:bg-primary/25"
               >
                 <Upload className="mr-2 h-4 w-4" />
                 Deploy & Publish

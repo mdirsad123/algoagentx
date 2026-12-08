@@ -73,7 +73,17 @@ const formatCount = (value?: number | null): string => (value || 0).toLocaleStri
 const getPlanTheme = (plan: SubscriptionPlan): PlanTheme => {
   const code = normalizeUpper(plan.code);
 
-  if (code.includes("FREE")) {
+  if (code === "BASIC") {
+    return {
+      border: "border-amber-300/30",
+      glow: "from-amber-400/20 via-orange-400/12 to-purple-500/10",
+      badge: "bg-amber-300 text-slate-950 border-amber-200/60",
+      button: "bg-gradient-to-r from-brand-purple to-brand-violet hover:opacity-95 text-white",
+      soft: "text-amber-100/90",
+    };
+  }
+
+  if (code === "FREE") {
     return {
       border: "border-white/15",
       glow: "from-white/10 via-slate-400/10 to-white/5",
@@ -83,49 +93,51 @@ const getPlanTheme = (plan: SubscriptionPlan): PlanTheme => {
     };
   }
 
-  if (code.includes("PRO")) {
+  if (code === "PRO") {
     return {
       border: "border-sky-400/35",
-      glow: "from-sky-500/30 via-indigo-500/18 to-fuchsia-500/12",
+      glow: "from-sky-500/30 via-indigo-500/18 to-purple-500/12",
       badge: "bg-sky-400 text-slate-950 border-sky-300/60",
-      button: "bg-gradient-to-r from-sky-500 via-indigo-500 to-fuchsia-500 hover:opacity-95 text-white",
+      button: "bg-gradient-to-r from-brand-purple to-brand-violet hover:opacity-95 text-white",
       soft: "text-sky-100/90",
     };
   }
 
-  if (code.includes("PREMIUM")) {
+  if (code === "PREMIUM") {
     return {
       border: "border-emerald-400/35",
       glow: "from-emerald-500/26 via-teal-500/16 to-cyan-500/10",
       badge: "bg-emerald-400 text-slate-950 border-emerald-300/60",
-      button: "bg-gradient-to-r from-emerald-500 to-teal-500 hover:opacity-95 text-white",
+      button: "bg-gradient-to-r from-brand-purple to-brand-violet hover:opacity-95 text-white",
       soft: "text-emerald-100/90",
     };
   }
 
   return {
     border: "border-pink-400/35",
-    glow: "from-violet-500/25 via-pink-500/20 to-fuchsia-500/14",
+    glow: "from-violet-500/25 via-pink-500/20 to-purple-500/14",
     badge: "bg-pink-400 text-slate-950 border-pink-300/60",
-    button: "bg-gradient-to-r from-violet-500 via-fuchsia-500 to-pink-500 hover:opacity-95 text-white",
+    button: "bg-gradient-to-r from-brand-purple to-brand-violet hover:opacity-95 text-white",
     soft: "text-pink-100/90",
   };
 };
 
 const getPlanTag = (plan: SubscriptionPlan): string => {
   const code = normalizeUpper(plan.code);
-  if (code.includes("FREE")) return "Basic";
-  if (code.includes("PRO")) return "Popular";
-  if (code.includes("PREMIUM")) return "Advanced";
+  if (code === "FREE") return "Starter";
+  if (code === "BASIC") return "Affordable";
+  if (code === "PRO") return "Popular";
+  if (code === "PREMIUM") return "Advanced";
   return "Enterprise";
 };
 
 const getPlanSubtitle = (plan: SubscriptionPlan): string => {
   const code = normalizeUpper(plan.code);
-  if (code.includes("FREE")) return "Get started";
-  if (code.includes("PRO")) return "For serious traders";
-  if (code.includes("PREMIUM")) return "For professionals";
-  return "For institutions";
+  if (code === "FREE") return "Explore and backtest";
+  if (code === "BASIC") return "Brokers, alerts and strategy requests";
+  if (code === "PRO") return "Live trading for serious traders";
+  if (code === "PREMIUM") return "Higher limits and priority support";
+  return "Highest limits and dedicated account management";
 };
 
 const getPerText = (plan: SubscriptionPlan): string => {
@@ -188,6 +200,16 @@ const extractPlanMeta = (plan: SubscriptionPlan) => {
     prioritySupport: getBool(pick("priority_support")),
     dedicatedManager: getBool(pick("dedicated_account_manager", "dedicated_manager")),
     summary: getString(pick("summary", "tagline", "description")),
+    maxStrategies: getNum(pick("max_custom_strategies")),
+    strategyRequests: getNum(pick("monthly_strategy_requests")),
+    brokers: getBool(pick("brokers_access")),
+    alerts: getBool(pick("alerts_access")),
+    liveTrading: getBool(pick("live_trading_access")),
+    brokerConnections: getNum(pick("max_broker_connections")),
+    activeAlerts: getNum(pick("max_active_alerts")),
+    concurrentBacktests: getNum(pick("max_concurrent_backtests")),
+    reportLevel: getString(pick("report_level")),
+    supportLevel: getString(pick("support_level")),
   };
 };
 
@@ -219,13 +241,12 @@ export default function PricingPage() {
 
     const all = [...freePlans, ...paidPlans];
 
+    // Backend rank (FREE < BASIC < PRO < PREMIUM < ULTIMATE); unknown admin plans go last.
+    const ORDER = ["FREE", "BASIC", "PRO", "PREMIUM", "ULTIMATE"];
     const orderValue = (plan: SubscriptionPlan) => {
-      const code = normalizeUpper(plan.code);
-      if (code.includes("FREE")) return 0;
-      if (code.includes("PRO")) return 1;
-      if (code.includes("PREMIUM")) return 2;
-      if (code.includes("ULTIMATE")) return 3;
-      return 10;
+      const rank = Number((plan as unknown as AnyRecord).rank);
+      const idx = ORDER.indexOf(normalizeUpper(plan.code));
+      return idx >= 0 ? idx : Number.isFinite(rank) && rank > 0 ? rank : 10;
     };
 
     return [...all].sort((a, b) => orderValue(a) - orderValue(b));
@@ -409,7 +430,7 @@ export default function PricingPage() {
             const value = selector(plan);
             return [
               toPlanKey(plan.code, plan.billing_period),
-              value === null ? "—" : value >= 999999 ? unlimitedText : String(value),
+              value === null ? "â€”" : value >= 999999 ? unlimitedText : String(value),
             ];
           }),
         ),
@@ -432,6 +453,14 @@ export default function PricingPage() {
     };
 
     maybeAddNumericRow("Daily Backtests", (plan) => extractPlanMeta(plan).dailyBacktests);
+    maybeAddNumericRow("Concurrent Backtests", (plan) => extractPlanMeta(plan).concurrentBacktests);
+    maybeAddNumericRow("Active Custom Strategies", (plan) => extractPlanMeta(plan).maxStrategies);
+    maybeAddNumericRow("Strategy Requests / Month", (plan) => extractPlanMeta(plan).strategyRequests);
+    maybeAddBoolRow("Brokers", (plan) => extractPlanMeta(plan).brokers);
+    maybeAddNumericRow("Broker Connections", (plan) => extractPlanMeta(plan).brokerConnections);
+    maybeAddBoolRow("Alerts", (plan) => extractPlanMeta(plan).alerts);
+    maybeAddNumericRow("Active Alerts", (plan) => extractPlanMeta(plan).activeAlerts);
+    maybeAddBoolRow("Live Trading", (plan) => extractPlanMeta(plan).liveTrading);
     maybeAddNumericRow("Daily AI Screener Runs", (plan) => extractPlanMeta(plan).aiRuns);
     maybeAddNumericRow("Max Date Range", (plan) => extractPlanMeta(plan).maxDateRangeDays, "Unlimited");
     maybeAddBoolRow("Export Results", (plan) => extractPlanMeta(plan).exportResults);
@@ -439,6 +468,23 @@ export default function PricingPage() {
     maybeAddBoolRow("AI Screener Access", (plan) => extractPlanMeta(plan).aiScreenerAccess);
     maybeAddBoolRow("Priority Support", (plan) => extractPlanMeta(plan).prioritySupport);
     maybeAddBoolRow("Dedicated Account Manager", (plan) => extractPlanMeta(plan).dedicatedManager);
+    const reportLabel = (v: string | null) => (v ? v.charAt(0).toUpperCase() + v.slice(1) : "â€”");
+    if (plansToCompare.some((plan) => extractPlanMeta(plan).reportLevel)) {
+      rows.push({
+        label: "Reports",
+        values: Object.fromEntries(
+          plansToCompare.map((plan) => [toPlanKey(plan.code, plan.billing_period), reportLabel(extractPlanMeta(plan).reportLevel)]),
+        ),
+      });
+    }
+    if (plansToCompare.some((plan) => extractPlanMeta(plan).supportLevel)) {
+      rows.push({
+        label: "Support",
+        values: Object.fromEntries(
+          plansToCompare.map((plan) => [toPlanKey(plan.code, plan.billing_period), reportLabel(extractPlanMeta(plan).supportLevel)]),
+        ),
+      });
+    }
 
     return rows;
   }, [displayedPlans]);
@@ -491,6 +537,34 @@ export default function PricingPage() {
           <div>
             <div className="text-5xl font-bold tracking-tight text-white">{formatCurrency(getPlanUsdPrice(plan))}</div>
             <p className="mt-1 text-sm text-muted-foreground">{getPerText(plan)}</p>
+            {(() => {
+              // Honest savings vs. 12 monthly payments; nothing is shown when yearly is not cheaper.
+              if (normalizeUpper(plan.billing_period) !== "YEARLY") return null;
+              const monthly = (plans.monthly || []).find((m) => normalizeUpper(m.code) === normalizeUpper(plan.code));
+              const twelve = monthly ? getPlanUsdPrice(monthly) * 12 : 0;
+              const yearly = getPlanUsdPrice(plan);
+              if (!twelve || yearly <= 0 || yearly >= twelve) return null;
+              return (
+                <p className="mt-1 text-xs font-semibold text-emerald-300">
+                  {formatCurrency(yearly / 12)}/mo billed yearly Â· save {formatCurrency(twelve - yearly)} ({Math.round((1 - yearly / twelve) * 100)}%)
+                </p>
+              );
+            })()}
+          </div>
+
+          <div className="flex flex-wrap gap-1.5 text-[11px]">
+            {[
+              { label: "Brokers", on: meta.brokers },
+              { label: "Alerts", on: meta.alerts },
+              { label: "Live Trading", on: meta.liveTrading },
+            ].map((item) => (
+              <span
+                key={item.label}
+                className={`rounded-full border px-2 py-0.5 ${item.on ? "border-emerald-300/30 bg-emerald-400/10 text-emerald-200" : "border-white/10 bg-white/5 text-white/40 line-through"}`}
+              >
+                {item.label}
+              </span>
+            ))}
           </div>
 
           <div className="space-y-2 text-sm">
@@ -520,7 +594,7 @@ export default function PricingPage() {
             {meta.prioritySupport !== null && (
               <div className="flex items-center justify-between gap-4 text-muted-foreground">
                 <span>Priority Support</span>
-                <span className="font-semibold text-white">{meta.prioritySupport ? "Included" : "—"}</span>
+                <span className="font-semibold text-white">{meta.prioritySupport ? "Included" : "â€”"}</span>
               </div>
             )}
           </div>
@@ -577,7 +651,7 @@ export default function PricingPage() {
                 Choose a plan with recurring included credits. If included credits are exhausted, wallet credits are used.
               </p>
               <p className="mt-1 text-xs text-white/75">
-                Final usage order: subscription included credits → wallet credits → block with upgrade/top-up CTA.
+                Final usage order: subscription included credits â†’ wallet credits â†’ block with upgrade/top-up CTA.
               </p>
             </div>
 
@@ -598,8 +672,8 @@ export default function PricingPage() {
               onClick={() => setBillingView("MONTHLY")}
               className={`rounded-xl px-4 py-2 text-sm font-medium transition ${
                 billingView === "MONTHLY"
-                  ? "bg-white text-slate-900"
-                  : "bg-white/10 text-white hover:bg-white/20"
+                  ? "bg-brand-purple text-white shadow-glow"
+                  : "bg-white/[0.06] text-ink-secondary hover:bg-white/[0.1] hover:text-white"
               }`}
             >
               Monthly
@@ -609,8 +683,8 @@ export default function PricingPage() {
               onClick={() => setBillingView("YEARLY")}
               className={`rounded-xl px-4 py-2 text-sm font-medium transition ${
                 billingView === "YEARLY"
-                  ? "bg-white text-slate-900"
-                  : "bg-white/10 text-white hover:bg-white/20"
+                  ? "bg-brand-purple text-white shadow-glow"
+                  : "bg-white/[0.06] text-ink-secondary hover:bg-white/[0.1] hover:text-white"
               }`}
             >
               Yearly
@@ -657,7 +731,7 @@ export default function PricingPage() {
                 <div className="rounded-xl border border-border/50 bg-card/20 p-4">
                   <p className="text-xs text-muted-foreground">Status</p>
                   <p className="mt-1 text-lg font-semibold text-white">
-                    {subscription.billing_state || subscription.lifecycle_state || subscription.status || "—"}
+                    {subscription.billing_state || subscription.lifecycle_state || subscription.status || "â€”"}
                   </p>
                 </div>
                 <div className="rounded-xl border border-border/50 bg-card/20 p-4">
@@ -729,7 +803,7 @@ export default function PricingPage() {
                                 key={`${row.label}-${toPlanKey(plan.code, plan.billing_period)}`}
                                 className="border-b border-white/5 px-4 py-3 text-center"
                               >
-                                {renderComparisonCell(row.values[toPlanKey(plan.code, plan.billing_period)] ?? "—")}
+                                {renderComparisonCell(row.values[toPlanKey(plan.code, plan.billing_period)] ?? "â€”")}
                               </td>
                             ))}
                           </tr>

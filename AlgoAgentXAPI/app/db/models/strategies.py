@@ -58,6 +58,16 @@ class Strategy(Base):
         index=True,
     )
 
+    # User-authored strategies (Phase C). NULL for admin/template/request-built rows.
+    # INDICATOR_BUILDER | PYTHON_EDITOR | PYTHON_UPLOAD
+    creation_method = Column(String(32), nullable=True, index=True)
+    # sha256 of the executable content (source + params + builder + runtime defaults).
+    content_sha256 = Column(String(64), nullable=True)
+    latest_verification_id = Column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("strategy_verifications.id", ondelete="SET NULL", use_alter=True, name="fk_strategies_latest_verification"),
+        nullable=True,
+    )
 
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
@@ -108,3 +118,30 @@ class StrategyRuntimePreset(Base):
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
     strategy = relationship("Strategy", lazy="joined")
+
+
+class StrategyVerification(Base):
+    """One backtest-compatibility verification run of a user-authored strategy.
+
+    Pinned to the exact content hash it verified. A strategy is backtest-ready only
+    while its latest PASSED run's content_sha256 equals strategies.content_sha256.
+    """
+    __tablename__ = "strategy_verifications"
+
+    id = Column(PG_UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
+    strategy_id = Column(String(64), ForeignKey("strategies.id", ondelete="CASCADE"), nullable=False, index=True)
+    requested_by = Column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    # QUEUED | RUNNING | PASSED | FAILED | ERROR
+    status = Column(String(16), nullable=False, server_default="QUEUED", index=True)
+    content_sha256 = Column(String(64), nullable=False)
+    contract_version = Column(String(32), nullable=False)
+    errors = Column(JSONB, nullable=False, server_default="[]")
+    warnings = Column(JSONB, nullable=False, server_default="[]")
+    report = Column(JSONB, nullable=True)
+    # Exact executable content this run verified (source, params, builder, runtime
+    # defaults). Backtests pinned to this run execute this snapshot. NULL for runs
+    # created before migration 20261206.
+    content_snapshot = Column(JSONB, nullable=True)
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)

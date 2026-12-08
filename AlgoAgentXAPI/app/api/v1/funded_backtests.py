@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import csv
 import io
 import logging
@@ -13,12 +13,13 @@ from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import or_, select, func
+from sqlalchemy import or_, select, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
-from ...core.dependencies import get_current_user, get_db
+from ...core.dependencies import get_current_user, get_db, require_feature
+from .strategies import assert_strategy_backtest_access
 from ...core.logging_config import get_activity_logger
 from ...db.models import (
     FundedAccountPhase,
@@ -34,6 +35,7 @@ from ...db.models import (
 )
 from ...schemas.funded_backtests import FundedProfileCreate, FundedProfileUpdate, FundedRunRequest
 from ...services.backtest_service import BacktestError, BacktestService, MarketDataNotFoundError, StrategyNotFoundError
+from ...services.instrument_eligibility import backtest_block_reason
 from ...services.funded_backtest import FUNDED_RULE_ENGINE_VERSION
 from ...services.funded_backtest.simulator import FundedBacktestSimulator, FundedOpportunity
 from ...services.funded_backtest.snapshots import build_run_snapshots
@@ -192,11 +194,30 @@ async def deactivate_profile(profile_id: UUID, current_user: dict = Depends(get_
     return success_response({"id": str(profile.id), "is_active": False}, "Funded account profile deactivated")
 
 
+FUNDED_COST_SUMMARY_KEYS = (
+    "gross_pnl", "total_spread_cost", "total_commission_cost", "total_slippage_cost",
+    "total_costs", "avg_cost_per_trade", "costs_pct_of_gross_profit", "cost_model",
+)
+
+
+async def _check_funded_trading_costs(db: AsyncSession, payload: FundedRunRequest, instrument, instrument_spec=None) -> dict | None:
+    """Trading-cost check identical to the one the funded source run executes (None when no costs section)."""
+    costs = (payload.runtime_config or {}).get("costs")
+    if not isinstance(costs, dict):
+        return None
+    return await BacktestService.check_trading_costs(
+        db, costs, instrument, instrument_spec,
+        timeframe=payload.timeframe, start_date=payload.start_date, end_date=payload.end_date,
+    )
+
+
 async def _validate_run_references(db: AsyncSession, payload: FundedRunRequest, current_user: dict):
     profile = await _load_profile(db, payload.profile_id, current_user)
     if not profile.is_active:
         raise HTTPException(status_code=400, detail="Funded account profile is inactive")
     strategy = (await db.execute(select(Strategy).where(Strategy.id == payload.strategy_id))).scalar_one_or_none()
+    if strategy is not None:
+        await assert_strategy_backtest_access(db, strategy, current_user)
     if strategy is None:
         raise HTTPException(status_code=404, detail="Strategy not found")
     if not _is_admin(current_user):
@@ -207,12 +228,101 @@ async def _validate_run_references(db: AsyncSession, payload: FundedRunRequest, 
     instrument = (await db.execute(select(Instrument).where(Instrument.id == payload.instrument_id))).scalar_one_or_none()
     if instrument is None:
         raise HTTPException(status_code=404, detail="Instrument not found")
+    blocked = backtest_block_reason(instrument)
+    if blocked:
+        raise HTTPException(status_code=409, detail=blocked)
     return profile, strategy, instrument
 
 
-@router.post("/preview")
+# ---------------------------------------------------------------- AC-3 funded plan limits
+# Plan.features keys (Pricing Master); 0 = no funded-specific limit (pre-AC-3 behaviour).
+# Daily runs count every accepted run of the UTC day except technical failures/cancellations
+# (challenge outcomes such as PASSED or FAILED_MAX_DD are completed runs and do count).
+FUNDED_NOT_COUNTED_STATUSES = ("SIMULATION_ERROR", "CANCELLED", "CANCELED", "FAILED", "ERROR")
+FUNDED_ACTIVE_STATUSES = ("PENDING", "RUNNING")
+# Same staleness window as Standard Backtest concurrency: a run stuck for a day no longer blocks.
+FUNDED_ACTIVE_WINDOW = timedelta(hours=24)
+
+
+async def funded_limit_state(db: AsyncSession, user_id: Any, payload: FundedRunRequest | None = None) -> dict[str, Any]:
+    """Limits from the user's plan plus current usage. Read-only (Preview uses it without consuming)."""
+    from ...services.subscriptions.entitlements import get_user_entitlements
+
+    ent = await get_user_entitlements(db, user_id)
+    features = ent.features or {}
+    limits = {
+        "daily_funded_backtests": max(int(features.get("daily_funded_backtests") or 0), 0),
+        "max_concurrent_funded_backtests": max(int(features.get("max_concurrent_funded_backtests") or 0), 0),
+        "max_funded_date_range_days": max(int(features.get("max_funded_date_range_days") or 0), 0),
+    }
+    now = datetime.now(timezone.utc)
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    uid = UUID(str(user_id))
+    status_col = func.upper(FundedBacktestRun.status)
+    used_today = int((await db.execute(
+        select(func.count()).select_from(FundedBacktestRun).where(
+            FundedBacktestRun.user_id == uid, FundedBacktestRun.created_at >= day_start,
+            status_col.notin_(FUNDED_NOT_COUNTED_STATUSES),
+        )
+    )).scalar() or 0)
+    active = int((await db.execute(
+        select(func.count()).select_from(FundedBacktestRun).where(
+            FundedBacktestRun.user_id == uid, status_col.in_(FUNDED_ACTIVE_STATUSES),
+            FundedBacktestRun.created_at >= now - FUNDED_ACTIVE_WINDOW,
+        )
+    )).scalar() or 0)
+    requested_days = (payload.end_date - payload.start_date).days if payload is not None else None
+    daily, concurrent, max_days = limits["daily_funded_backtests"], limits["max_concurrent_funded_backtests"], limits["max_funded_date_range_days"]
+    return {
+        "plan_code": ent.plan_code,
+        **limits,
+        "used_today": used_today,
+        "remaining_today": max(daily - used_today, 0) if daily else None,
+        "active_runs": active,
+        "remaining_concurrent": max(concurrent - active, 0) if concurrent else None,
+        "requested_days": requested_days,
+        "resets_at": (day_start + timedelta(days=1)).isoformat(),
+    }
+
+
+def funded_limit_violation(state: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+    """(status_code, detail) for the first funded limit the request would exceed, else None."""
+    plan = str(state.get("plan_code") or "FREE").title()
+    common = {"plan_code": state.get("plan_code"), "upgrade_url": "/pricing", "limits": state}
+    max_days, requested = state["max_funded_date_range_days"], state.get("requested_days")
+    if max_days and requested is not None and requested > max_days:
+        return 402, {"code": "PLAN_FUNDED_DATE_RANGE_LIMIT", "max_funded_date_range_days": max_days, "requested_days": requested, **common,
+                     "message": f"Your {plan} plan allows funded backtests up to {max_days} days. Shorten the range or upgrade your plan."}
+    daily = state["daily_funded_backtests"]
+    if daily and state["used_today"] >= daily:
+        return 429, {"code": "PLAN_DAILY_FUNDED_BACKTEST_LIMIT", "daily_funded_backtests": daily, "used_today": state["used_today"], **common,
+                     "message": f"Daily funded backtest limit reached. Your {plan} plan allows {daily} funded backtests per UTC day; it resets at 00:00 UTC. Upgrade for more."}
+    concurrent = state["max_concurrent_funded_backtests"]
+    if concurrent and state["active_runs"] >= concurrent:
+        return 429, {"code": "PLAN_CONCURRENT_FUNDED_BACKTEST_LIMIT", "max_concurrent_funded_backtests": concurrent, "active_runs": state["active_runs"], **common,
+                     "message": f"You already have {state['active_runs']} funded backtest(s) running. Your {plan} plan allows {concurrent} at a time; start a new one when a run finishes."}
+    return None
+
+
+async def enforce_funded_limits(db: AsyncSession, user_id: Any, payload: FundedRunRequest) -> dict[str, Any]:
+    """Authoritative check for Run. Takes a per-user transaction advisory lock (held until the
+    caller commits the new run row), so parallel Run requests cannot exceed the quota."""
+    if db.get_bind().dialect.name == "postgresql":
+        await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": f"funded-backtest-plan-quota:{user_id}"})
+    state = await funded_limit_state(db, user_id, payload)
+    violation = funded_limit_violation(state)
+    if violation is not None:
+        await db.rollback()  # release the lock; nothing was written
+        raise HTTPException(status_code=violation[0], detail=violation[1])
+    return state
+
+
+@router.post("/preview", dependencies=[Depends(require_feature("funded_backtesting"))])
 async def preview_funded_backtest(payload: FundedRunRequest, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     profile, strategy, instrument = await _validate_run_references(db, payload, current_user)
+    # AC-3: show funded plan limits and remaining usage. Preview never consumes quota; Run rechecks.
+    limit_state = await funded_limit_state(db, current_user["user_id"], payload)
+    limit_violation = funded_limit_violation(limit_state)
     instrument_spec = BacktestService._instrument_to_spec(instrument)
     # Preview validates market-data coverage and quotes the same candle-based
     # credit expense used by Standard Backtest. Preview does not debit credits.
@@ -222,8 +332,25 @@ async def preview_funded_backtest(payload: FundedRunRequest, current_user: dict 
     warnings.extend([str(item) for item in (billing.get("advanced_filters") or {}).get("warnings") or [] if str(item).strip()])
     if not billing.get("has_enough_credits"):
         warnings.append("Insufficient credits for this funded backtest. Reduce the candle scope, upgrade your plan, or top up wallet credits.")
+    if limit_violation is not None:
+        warnings.append(limit_violation[1]["message"])
+    cost_check = await _check_funded_trading_costs(db, payload, instrument, instrument_spec)
+    if cost_check is not None:
+        trading_costs = BacktestService.trading_costs_preview(cost_check)
+    else:
+        # No costs requested: still report the verified dataset basis (informational only).
+        trading_costs = await BacktestService.dataset_price_basis_preview(
+            db, instrument, timeframe=payload.timeframe, start_date=payload.start_date, end_date=payload.end_date,
+        )
+    if trading_costs and not trading_costs["valid"]:
+        warnings.extend(trading_costs["errors"])
+    elif trading_costs:
+        warnings.extend(trading_costs["warnings"])
     return success_response({
-        "valid": bool(billing.get("billable_candles", 0) > 0),
+        "plan_limits": {**limit_state, "can_run": limit_violation is None,
+                        "blocked_code": limit_violation[1]["code"] if limit_violation else None},
+        "valid": bool(billing.get("billable_candles", 0) > 0) and not (trading_costs and not trading_costs["valid"]),
+        "trading_costs": trading_costs,
         "rule_engine_version": FUNDED_RULE_ENGINE_VERSION,
         "profile_id": str(profile.id),
         "strategy_id": strategy.id,
@@ -252,6 +379,11 @@ def _run_payload(row):
     data = {c.name: getattr(row, c.name) for c in row.__table__.columns}
     data["id"] = str(row.id)
     return data
+
+
+def daily_snapshot_payload(row) -> dict:
+    """Serialized FundedBacktestDailySnapshot, shared by /{run_id}/days and the history calendar."""
+    return {c.name: getattr(row, c.name) for c in row.__table__.columns}
 
 
 def _coalesce_daily_snapshots(days):
@@ -309,6 +441,10 @@ async def _persist_output(db: AsyncSession, run: FundedBacktestRun, output):
             balance_before_trade=item["balance_before_trade"], equity_before_trade=item["equity_before_trade"], account_return_pct_before_trade=item["account_return_pct_before_trade"],
             selected_risk_tier_id=tier_id, selected_risk_tier_name=item.get("selected_risk_tier_name"), requested_risk_pct=item["requested_risk_pct"], effective_risk_pct=item["effective_risk_pct"], requested_risk_amount=item["requested_risk_amount"], actual_risk_amount=item.get("actual_risk_amount"),
             quantity_mode=item.get("quantity_mode"), calculated_lot_size=item.get("calculated_lot_size"), calculated_quantity=item.get("calculated_quantity"), pnl=item.get("pnl"), r_multiple=item.get("r_multiple"),
+            gross_pnl=item.get("gross_pnl"), spread_cost=item.get("spread_cost"), commission_cost=item.get("commission_cost"),
+            slippage_cost=item.get("slippage_cost"), total_cost=item.get("total_cost"),
+            intended_entry_price=item.get("intended_entry_price"), fill_entry_price=item.get("fill_entry_price"),
+            intended_exit_price=item.get("intended_exit_price"), fill_exit_price=item.get("fill_exit_price"),
             balance_after_trade=item.get("balance_after_trade"), equity_after_trade=item.get("equity_after_trade"), daily_pnl_after_trade=item.get("daily_pnl_after_trade"), daily_dd_pct_used=item.get("daily_dd_pct_used"), max_dd_pct_used=item.get("max_dd_pct_used"),
             qualifying_day_state=item.get("qualifying_day_state"), consistency_contribution=item.get("consistency_contribution"), rule_event=item.get("rule_event"), account_state_after_trade=item.get("account_state_after_trade"),
         ))
@@ -334,7 +470,7 @@ async def _persist_output(db: AsyncSession, run: FundedBacktestRun, output):
         ))
 
 
-@router.post("/run", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/run", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_feature("funded_backtesting"))])
 async def run_funded_backtest(
     payload: FundedRunRequest,
     background_tasks: BackgroundTasks,
@@ -342,6 +478,13 @@ async def run_funded_backtest(
     db: AsyncSession = Depends(get_db),
 ):
     profile, strategy, instrument = await _validate_run_references(db, payload, current_user)
+    # Invalid trading costs can never execute: reject before a run row is created or queued.
+    cost_check = await _check_funded_trading_costs(db, payload, instrument)
+    gate = BacktestService.preview_gate_error((payload.runtime_config or {}).get("costs"), cost_check)
+    if gate is not None:
+        raise HTTPException(status_code=gate[0], detail=gate[1])
+    # AC-3 funded plan limits: authoritative, under a per-user lock held until the run row commits.
+    limit_state = await enforce_funded_limits(db, current_user["user_id"], payload)
     # Keep the Run request lightweight for multi-year scopes. The Funded Studio
     # already performs an authoritative billing/data Preview before Run. Exact
     # selected-candle billing is repeated inside the background worker before
@@ -413,6 +556,13 @@ async def run_funded_backtest(
         "trades_processed": 0,
         "execution_mode": dispatch_mode,
         "message": "Funded backtest started in the background. You can leave this page while it continues.",
+        "plan_limits": {
+            **limit_state,
+            "used_today": limit_state["used_today"] + 1,
+            "remaining_today": max(limit_state["remaining_today"] - 1, 0) if limit_state["remaining_today"] is not None else None,
+            "active_runs": limit_state["active_runs"] + 1,
+            "remaining_concurrent": max(limit_state["remaining_concurrent"] - 1, 0) if limit_state["remaining_concurrent"] is not None else None,
+        },
     }, "Funded backtest queued")
 
 
@@ -453,6 +603,22 @@ async def _execute_funded_backtest_run(
     if run is None:
         raise RuntimeError(f"Funded backtest run {run_id} no longer exists")
     instrument_spec = BacktestService._instrument_to_spec(instrument)
+
+    # Credits are consumed before the source run, so re-check trading costs first:
+    # data or Market Master settings may have changed since the run was queued.
+    cost_check = await _check_funded_trading_costs(db, payload, instrument, instrument_spec)
+    gate = BacktestService.preview_gate_error((payload.runtime_config or {}).get("costs"), cost_check)
+    if gate is not None:
+        run.status = "SIMULATION_ERROR"
+        run.failure_reason = gate[1]["message"]
+        run.summary_json = {
+            "status": "SIMULATION_ERROR",
+            "technical_error": gate[1]["message"],
+            "error_code": gate[1]["code"],
+            "engine_version": FUNDED_RULE_ENGINE_VERSION,
+        }
+        await db.commit()
+        raise HTTPException(status_code=gate[0], detail={**gate[1], "funded_backtest_id": str(run.id)})
 
     consumption: dict[str, Any] | None = None
     try:
@@ -551,6 +717,9 @@ async def _execute_funded_backtest_run(
                 safety_buffer_pct=payload.safety_buffer_pct, configured_max_risk_pct=payload.configured_max_risk_pct,
                 rule_timezone=((profile_snapshot.get("rules_json") or {}).get("rule_timezone") or "UTC"),
                 historical_end_date=payload.end_date,
+                # The exact settings the source run resolved and validated: same spread-aware
+                # trade generation, costs charged once at funded size.
+                cost_settings=(source.runtime_config or {}).get("costs"),
             )
         finally:
             simulator_heartbeat_task.cancel()
@@ -652,7 +821,7 @@ async def _execute_funded_backtest_run(
 
 @router.get("/runs")
 @router.get("")
-async def list_runs(current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db), page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=200), status_filter: str | None = Query(None, alias="status"), profile_id: UUID | None = None, strategy_id: str | None = None, instrument_id: int | None = None):
+async def list_runs(current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db), page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=200), status_filter: str | None = Query(None, alias="status"), profile_id: UUID | None = None, strategy_id: str | None = None, instrument_id: int | None = None, start_date_from: date | None = None, start_date_to: date | None = None):
     stmt = select(FundedBacktestRun)
     count_stmt = select(func.count()).select_from(FundedBacktestRun)
     filters = [] if _is_admin(current_user) else [FundedBacktestRun.user_id == current_user["user_id"]]
@@ -660,6 +829,8 @@ async def list_runs(current_user: dict = Depends(get_current_user), db: AsyncSes
     if profile_id: filters.append(FundedBacktestRun.profile_id == profile_id)
     if strategy_id: filters.append(FundedBacktestRun.strategy_id == strategy_id)
     if instrument_id: filters.append(FundedBacktestRun.instrument_id == instrument_id)
+    if start_date_from: filters.append(FundedBacktestRun.start_date >= start_date_from)
+    if start_date_to: filters.append(FundedBacktestRun.end_date <= start_date_to)
     for f in filters:
         stmt = stmt.where(f); count_stmt = count_stmt.where(f)
     total = int((await db.execute(count_stmt)).scalar_one() or 0)
@@ -685,9 +856,54 @@ async def list_runs(current_user: dict = Depends(get_current_user), db: AsyncSes
             "risk_mode": summary.get("risk_mode") or (x.risk_plan_snapshot or {}).get("mode"),
             "estimated_payout_amount": (summary.get("payout") or {}).get("estimated_payout_amount"),
             "engine_version": summary.get("engine_version") or x.rule_engine_version,
+            # Funded-size trading-cost totals as the simulator stored them (absent when the run
+            # used no cost model); never derived from the Standard source run.
+            **{key: summary[key] for key in FUNDED_COST_SUMMARY_KEYS if key in summary},
         })
         items.append(payload)
-    return success_response({"items": items, "page": page, "page_size": page_size, "total": total, "status_counts": status_counts})
+    return success_response({"items": items, "page": page, "page_size": page_size, "total": total, "status_counts": status_counts,
+                             "summary": await _funded_list_summary(db, filters)})
+
+
+async def _funded_list_summary(db: AsyncSession, filters: list) -> dict:
+    """AC-3: statistics over the complete filtered run set (``status_counts`` above is unchanged).
+
+    Final-balance PnL is only summed within one account currency; runs without a known currency
+    are counted separately. Non-numeric summary values are ignored rather than cast.
+    """
+    from sqlalchemy import Float, case, cast as sa_cast
+
+    def _num(key: str):
+        field = FundedBacktestRun.summary_json[key]
+        return case((func.jsonb_typeof(field) == "number", sa_cast(field.astext, Float)), else_=None)
+
+    currency = func.upper(func.nullif(func.trim(FundedBacktestRun.funded_profile_snapshot["profile"]["account_currency"].astext), ""))
+    base = select(
+        func.upper(FundedBacktestRun.status).label("status"),
+        _num("return_pct").label("return_pct"),
+        _num("max_drawdown_pct").label("max_drawdown_pct"),
+        (FundedBacktestRun.final_balance - FundedBacktestRun.initial_capital).label("pnl"),
+        currency.label("currency"),
+    )
+    for f in filters:
+        base = base.where(f)
+    sub = base.subquery()
+    totals = (await db.execute(select(func.count(), func.avg(sub.c.return_pct), func.avg(sub.c.max_drawdown_pct),
+                                      func.coalesce(func.sum(case((sub.c.status == "PASSED", 1), else_=0)), 0)))).one()
+    statuses = (await db.execute(select(sub.c.status, func.count()).group_by(sub.c.status))).all()
+    currencies = (await db.execute(select(sub.c.currency, func.count(), func.coalesce(func.sum(sub.c.pnl), 0))
+                                   .where(sub.c.currency.isnot(None), sub.c.pnl.isnot(None)).group_by(sub.c.currency))).all()
+    unknown = int((await db.execute(select(func.count()).select_from(sub).where(sub.c.currency.is_(None), sub.c.pnl.isnot(None)))).scalar() or 0)
+    rnd = lambda v: round(float(v), 4) if v is not None else None  # noqa: E731
+    return {
+        "total_runs": int(totals[0] or 0),
+        "status_breakdown": {str(name or "UNKNOWN"): int(n) for name, n in statuses},
+        "avg_return_pct": rnd(totals[1]),
+        "avg_max_drawdown_pct": rnd(totals[2]),
+        "passed_runs": int(totals[3] or 0),
+        "pnl_by_currency": [{"currency": c, "runs": int(n), "net_profit": rnd(t)} for c, n, t in sorted(currencies, key=lambda r: str(r[0]))],
+        "unknown_currency_runs": unknown,
+    }
 
 
 async def _run_report(run, db):
@@ -843,7 +1059,7 @@ async def get_funded_trade_chart_context(
 async def get_run_days(run_id: UUID, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     await _load_owned_run(db, run_id, current_user)
     rows = (await db.execute(select(FundedBacktestDailySnapshot).where(FundedBacktestDailySnapshot.funded_backtest_id == run_id).order_by(FundedBacktestDailySnapshot.trading_date))).scalars().all()
-    return success_response([{c.name: getattr(x, c.name) for c in x.__table__.columns} for x in rows])
+    return success_response([daily_snapshot_payload(x) for x in rows])
 
 
 @router.get("/{run_id}/events")
@@ -881,11 +1097,11 @@ async def _all_report_rows(run_id: UUID, db: AsyncSession):
     return rows(phases), rows(trades), rows(days), rows(events)
 
 
-@router.get("/{run_id}/export/trades.csv")
+@router.get("/{run_id}/export/trades.csv", dependencies=[Depends(require_feature("advanced_exports"))])
 async def export_funded_trades_csv(run_id: UUID, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     await _load_owned_run(db, run_id, current_user)
     _, trades, _, _ = await _all_report_rows(run_id, db)
-    fields = ["trade_number","funded_phase_id","entry_time","exit_time","side","entry_price","stop_loss","target","exit_price","selected_risk_tier_name","requested_risk_pct","effective_risk_pct","actual_risk_amount","calculated_lot_size","calculated_quantity","pnl","r_multiple","balance_before_trade","balance_after_trade","daily_dd_pct_used","max_dd_pct_used","account_state_after_trade"]
+    fields = ["trade_number","funded_phase_id","entry_time","exit_time","side","entry_price","stop_loss","target","exit_price","selected_risk_tier_name","requested_risk_pct","effective_risk_pct","actual_risk_amount","calculated_lot_size","calculated_quantity","intended_entry_price","fill_entry_price","intended_exit_price","fill_exit_price","pnl","gross_pnl","spread_cost","commission_cost","slippage_cost","total_cost","r_multiple","balance_before_trade","balance_after_trade","daily_dd_pct_used","max_dd_pct_used","account_state_after_trade"]
     out = io.StringIO()
     writer = csv.DictWriter(out, fieldnames=fields, extrasaction="ignore")
     writer.writeheader()
@@ -902,7 +1118,7 @@ async def export_funded_trades_csv(run_id: UUID, current_user: dict = Depends(ge
     return StreamingResponse(io.BytesIO(content), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="funded-backtest-{run_id}-trades.csv"'})
 
 
-@router.get("/{run_id}/export/excel")
+@router.get("/{run_id}/export/excel", dependencies=[Depends(require_feature("advanced_exports"))])
 async def export_funded_excel(run_id: UUID, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     run = await _load_owned_run(db, run_id, current_user)
     report = await _run_report(run, db)
@@ -911,7 +1127,7 @@ async def export_funded_excel(run_id: UUID, current_user: dict = Depends(get_cur
     return StreamingResponse(io.BytesIO(content), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f'attachment; filename="funded-backtest-{run_id}.xlsx"'})
 
 
-@router.get("/{run_id}/export/pdf")
+@router.get("/{run_id}/export/pdf", dependencies=[Depends(require_feature("advanced_exports"))])
 async def export_funded_pdf(run_id: UUID, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     run = await _load_owned_run(db, run_id, current_user)
     report = await _run_report(run, db)

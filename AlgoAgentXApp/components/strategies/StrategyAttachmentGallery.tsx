@@ -126,10 +126,10 @@ function ScreenshotLightbox({
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-background/80 p-3 backdrop-blur-2xl sm:p-5" role="dialog" aria-modal="true">
       <div className="absolute inset-0" onClick={onClose} />
-      <div className="relative flex max-h-[94vh] w-full max-w-6xl flex-col overflow-hidden rounded-3xl border border-white/10 bg-[#19072f]/95 shadow-2xl shadow-black/50">
+      <div className="relative flex max-h-[94vh] w-full max-w-6xl flex-col overflow-hidden rounded-3xl border border-white/10 bg-navy-800/95 shadow-2xl shadow-black/50">
         <div className="flex items-center justify-between gap-3 border-b border-white/10 bg-white/5 px-4 py-3 sm:px-5">
           <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-primary/20 text-primary">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-primary/20 text-violet-300">
               <ImageIcon className="h-5 w-5" />
             </div>
             <div className="min-w-0">
@@ -212,7 +212,7 @@ export function StrategyAttachmentGallery({
   if (!items.length) {
     return (
       <div className="rounded-2xl border border-dashed border-border/60 bg-card/20 p-6 text-center text-sm text-muted-foreground">
-        <ImageIcon className="mx-auto mb-2 h-6 w-6 text-primary/70" />
+        <ImageIcon className="mx-auto mb-2 h-6 w-6 text-violet-300/70" />
         {emptyText || "No screenshots uploaded yet."}
       </div>
     );

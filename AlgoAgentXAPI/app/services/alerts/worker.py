@@ -192,13 +192,36 @@ async def _cloud_broker_quote_loop() -> None:
         await asyncio.sleep(2)
 
 
+async def _platform_monitor_loop() -> None:
+    """AC-6: evaluate platform health and notify admins (deduplicated) on the existing
+    notification service. Read-only towards infrastructure; never restarts anything."""
+    import os
+
+    from ..platform_monitoring import evaluate_and_alert
+    from ..ai.providers import get_provider_router
+
+    if os.getenv("PLATFORM_MONITOR_ALERTS_ENABLED", "true").strip().lower() in {"0", "false", "no", "off"}:
+        return
+    interval = max(60, int(os.getenv("PLATFORM_MONITOR_INTERVAL_SECONDS", "300") or 300))
+    await asyncio.sleep(30)  # let workers publish their first heartbeats after a deploy
+    while True:
+        try:
+            async with async_session() as db:
+                result = await evaluate_and_alert(db, get_provider_router())
+            if result.get("sent"):
+                logger.warning("Platform monitor alerts sent=%s overall=%s", result.get("sent"), result.get("overall"))
+        except Exception as exc:  # noqa: BLE001 - monitoring must never stop the alert worker
+            logger.warning("Platform monitor cycle failed: %s", type(exc).__name__)
+        await asyncio.sleep(interval)
+
+
 async def run_alert_worker() -> None:
     logger.debug("Starting AlgoAgentX alert worker")
     await check_db_connection()
     await redis_manager.initialize()
     if not redis_manager.is_available:
         logger.error("Redis unavailable at startup; worker will keep reconnecting")
-    await asyncio.gather(_heartbeat_loop(), _delivery_loop(), _live_trade_notification_loop(), _quote_loop(), _cloud_broker_quote_loop())
+    await asyncio.gather(_heartbeat_loop(), _delivery_loop(), _live_trade_notification_loop(), _quote_loop(), _cloud_broker_quote_loop(), _platform_monitor_loop())
 
 
 def main() -> None:

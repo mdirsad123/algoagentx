@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge"
 import { RefreshCw } from "lucide-react"
 import { toast } from "sonner"
 import { formatDateIST, formatDateTimeIST } from "@/lib/timezone";
+import { SubscriptionAnalyticsCard } from "@/components/admin/SubscriptionAnalyticsCard";
 
 export default function AdminSubscriptionsPage() {
   const [items, setItems] = useState<Subscription[]>([])
@@ -57,6 +58,8 @@ export default function AdminSubscriptionsPage() {
         </div>
         <Button onClick={() => load(skip)} variant="outline" className="rounded-xl border-border/60 bg-card/20 text-foreground hover:bg-card/40"><RefreshCw className="mr-2 h-4 w-4" />Refresh</Button>
       </div>
+
+      <SubscriptionAnalyticsCard />
 
       <div className="rounded-xl border border-border/50 bg-card/30 p-4 shadow-xl backdrop-blur-xl">
         <div className="mb-4 flex flex-wrap gap-3">

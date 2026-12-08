@@ -36,8 +36,8 @@ function syncLocalProfile(profile: Profile) {
 
 function StatCard({ icon: Icon, label, value }: { icon: any; label: string; value: string | number }) {
   return (
-    <div className="rounded-2xl border border-white/10 bg-white/[0.06] p-4 shadow-lg shadow-purple-950/20">
-      <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-white/10 text-fuchsia-200">
+    <div className="rounded-2xl border border-white/10 bg-white/[0.06] p-4 shadow-lg shadow-black/20">
+      <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-white/10 text-purple-200">
         <Icon className="h-5 w-5" />
       </div>
       <div className="text-2xl font-semibold text-white">{value}</div>
@@ -116,7 +116,7 @@ export default function ProfileClient({ admin = false }: { admin?: boolean }) {
           <div className="grid gap-6 xl:grid-cols-[1.1fr_0.9fr]">
             <GlassCard className="rounded-3xl border border-white/10 p-6 hover:scale-100">
               <div className="mb-6 flex flex-wrap items-center gap-4">
-                <div className="flex h-20 w-20 items-center justify-center rounded-3xl bg-gradient-to-br from-fuchsia-500 via-violet-500 to-blue-500 text-2xl font-bold text-white shadow-2xl shadow-fuchsia-900/40">
+                <div className="flex h-20 w-20 items-center justify-center rounded-3xl bg-gradient-to-br from-brand-purple to-brand-violet text-2xl font-bold text-white shadow-2xl shadow-black/40">
                   {initials(displayName, profile?.email)}
                 </div>
                 <div className="min-w-0 flex-1">
@@ -135,7 +135,7 @@ export default function ProfileClient({ admin = false }: { admin?: boolean }) {
                 <div className="space-y-2"><Label className="text-purple-100/80">Company</Label><Input value={form.company} onChange={(e) => setForm((p) => ({ ...p, company: e.target.value }))} placeholder="Optional company" className="border-white/10 bg-white/10 text-white placeholder:text-purple-100/40" /></div>
               </div>
               <div className="mt-6 flex flex-wrap gap-3">
-                <Button onClick={saveProfile} disabled={saving} className="rounded-xl bg-gradient-to-r from-fuchsia-500 to-blue-500 text-white shadow-lg shadow-fuchsia-950/30 hover:opacity-95">{saving ? "Saving..." : "Save changes"}</Button>
+                <Button onClick={saveProfile} disabled={saving} className="rounded-xl bg-gradient-to-r from-brand-purple to-brand-violet text-white shadow-lg shadow-black/30 hover:opacity-95">{saving ? "Saving..." : "Save changes"}</Button>
                 <Button variant="outline" onClick={loadProfile} className="rounded-xl border-white/15 bg-white/5 text-white hover:bg-white/10 hover:text-white"><RefreshCw className="mr-2 h-4 w-4" />Refresh</Button>
               </div>
             </GlassCard>
@@ -143,7 +143,7 @@ export default function ProfileClient({ admin = false }: { admin?: boolean }) {
             <GlassCard className="rounded-3xl border border-white/10 p-6 hover:scale-100">
               <h3 className="mb-4 text-lg font-semibold text-white">Security summary</h3>
               <div className="space-y-3 text-sm">
-                <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-white/5 p-4 text-purple-100/85"><Mail className="h-4 w-4 text-fuchsia-300" />{profile?.email || "Not available"}</div>
+                <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-white/5 p-4 text-purple-100/85"><Mail className="h-4 w-4 text-purple-300" />{profile?.email || "Not available"}</div>
                 <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-white/5 p-4 text-purple-100/85"><ShieldCheck className="h-4 w-4 text-blue-300" />Role: {role}</div>
                 <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-white/5 p-4 text-purple-100/85"><CalendarDays className="h-4 w-4 text-emerald-300" />Joined: {formatDate(profile?.created_at)}</div>
                 <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-white/5 p-4 text-purple-100/85"><Phone className="h-4 w-4 text-cyan-300" />Last login: {formatDate(profile?.last_login_at)}</div>

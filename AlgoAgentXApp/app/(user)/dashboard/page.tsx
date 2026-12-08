@@ -5,22 +5,28 @@ import Link from "next/link";
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
+  Award,
   BarChart3,
   Bot,
   Briefcase,
-  CircleDollarSign,
+  CheckCircle2,
   Clock,
+  Coins,
   CreditCard,
   FileText,
   History,
+  Layers,
+  Lock,
   PlayCircle,
   PlugZap,
   RefreshCw,
   Rocket,
-  ShieldCheck,
+  Target,
+  LifeBuoy,
   TrendingUp,
   Wallet,
-  Zap,
+  XCircle,
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -30,6 +36,13 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { useUser } from "@/contexts/user-context";
 import { apiGet } from "@/lib/axios";
 import { formatDateTimeIST } from "@/lib/timezone";
+import { cn } from "@/lib/utils";
+
+/* -------------------------------------------------------------------------- */
+/* API contract (null = unavailable, never a fake zero)                       */
+/* -------------------------------------------------------------------------- */
+
+type Nullable<T> = T | null | undefined;
 
 interface BrokerAccountItem {
   id: string;
@@ -38,17 +51,6 @@ interface BrokerAccountItem {
   mode: string;
   status: string;
   last_sync_at: string | null;
-}
-
-interface RecentBacktestItem {
-  id: string;
-  strategy_name: string;
-  timeframe: string;
-  status: string;
-  return_pct: number;
-  net_profit: number;
-  total_trades: number;
-  created_at: string | null;
 }
 
 interface RecentOrderItem {
@@ -61,50 +63,75 @@ interface RecentOrderItem {
   created_at: string | null;
 }
 
-interface RecentSignalItem {
+interface BestBacktest {
   id: string;
-  symbol: string;
-  signal: string;
-  price: number;
-  confidence: number;
-  status: string;
-  reason?: string | null;
-  created_at: string | null;
+  kind: "STANDARD" | "FUNDED";
+  strategy_name: string;
+  symbol?: string | null;
+  timeframe?: string | null;
+  return_pct: number;
+  created_at?: string | null;
 }
 
-interface RecentBrokerLogItem {
+interface RunStats {
+  completed: number;
+  failed?: Nullable<number>;
+  average_return_pct: Nullable<number>;
+  win_rate_pct: Nullable<number>;
+  profit_factor: Nullable<number>;
+  max_drawdown_pct: Nullable<number>;
+  total_trades: number;
+  best: BestBacktest | null;
+  passed?: number;
+  rule_failed?: number;
+  pass_rate_pct?: Nullable<number>;
+}
+
+interface TrendWeek {
+  week_start: string;
+  standard: number;
+  funded: number;
+}
+
+interface ActivityEvent {
   id: string;
-  event_type: string;
-  level: string;
-  message: string;
-  created_at: string | null;
+  type: string;
+  tone: "success" | "danger" | "neutral";
+  title: string;
+  detail?: string | null;
+  value_pct?: number | null;
+  href?: string | null;
+  created_at: string;
 }
 
 interface DashboardSummary {
   generated_at?: string;
-  portfolio: {
+  features?: Nullable<{ brokers?: boolean; live_trading?: boolean; alerts?: boolean }>;
+  portfolio: Nullable<{
     total_broker_accounts: number;
     connected_brokers: number;
     active_broker_accounts: number;
     accounts?: BrokerAccountItem[];
-  };
+  }>;
   strategies: {
-    total_strategies: number;
-    my_strategies: number;
-    published_strategies: number;
-    deployed_strategies: number;
-    running_strategies: number;
-    paused_strategies: number;
+    total_strategies: Nullable<number>;
+    my_strategies: Nullable<number>;
+    published_strategies: Nullable<number>;
+    deployed_strategies: Nullable<number>;
+    running_strategies: Nullable<number>;
+    paused_strategies: Nullable<number>;
   };
   backtests: {
-    total_backtests: number;
-    completed_backtests: number;
-    failed_backtests: number;
-    best_return_pct: number;
-    best_strategy_name: string | null;
-    last_backtest_at: string | null;
+    completed_backtests: Nullable<number>;
+    failed_backtests: Nullable<number>;
+    last_backtest_at: Nullable<string>;
+    combined_completed_runs?: Nullable<number>;
+    unique_strategies_tested?: Nullable<number>;
+    standard?: Nullable<RunStats>;
+    funded?: Nullable<RunStats>;
+    activity_trend?: Nullable<TrendWeek[]>;
   };
-  live_trading: {
+  live_trading: Nullable<{
     total_deployments: number;
     running_deployments: number;
     paused_deployments: number;
@@ -114,98 +141,67 @@ interface DashboardSummary {
     today_orders: number;
     today_pnl: number;
     total_pnl: number;
-  };
+  }>;
   billing: {
-    credit_balance: number;
-    active_subscription: boolean;
-    subscription_plan: string | null;
+    credit_balance: Nullable<number>;
+    wallet_credits?: Nullable<number>;
+    subscription_credits?: Nullable<number>;
+    credits_available?: boolean;
+    active_subscription: Nullable<boolean>;
+    subscription_plan: Nullable<string>;
+    subscription_state?: Nullable<string>;
+    billing_period?: Nullable<string>;
+    subscription_end_at?: Nullable<string>;
+    next_refill_at?: Nullable<string>;
+    is_free_plan?: Nullable<boolean>;
   };
   recent: {
-    recent_signals: RecentSignalItem[];
-    recent_backtests: RecentBacktestItem[];
-    recent_orders: RecentOrderItem[];
-    recent_broker_logs: RecentBrokerLogItem[];
+    activity?: ActivityEvent[];
+    recent_orders?: RecentOrderItem[];
   };
 }
 
-const emptySummary: DashboardSummary = {
-  portfolio: {
-    total_broker_accounts: 0,
-    connected_brokers: 0,
-    active_broker_accounts: 0,
-    accounts: [],
-  },
-  strategies: {
-    total_strategies: 0,
-    my_strategies: 0,
-    published_strategies: 0,
-    deployed_strategies: 0,
-    running_strategies: 0,
-    paused_strategies: 0,
-  },
-  backtests: {
-    total_backtests: 0,
-    completed_backtests: 0,
-    failed_backtests: 0,
-    best_return_pct: 0,
-    best_strategy_name: null,
-    last_backtest_at: null,
-  },
-  live_trading: {
-    total_deployments: 0,
-    running_deployments: 0,
-    paused_deployments: 0,
-    live_sync_enabled: false,
-    approval_required: true,
-    open_positions: 0,
-    today_orders: 0,
-    today_pnl: 0,
-    total_pnl: 0,
-  },
-  billing: {
-    credit_balance: 0,
-    active_subscription: false,
-    subscription_plan: null,
-  },
-  recent: {
-    recent_signals: [],
-    recent_backtests: [],
-    recent_orders: [],
-    recent_broker_logs: [],
-  },
-};
+/* -------------------------------------------------------------------------- */
+/* Formatting                                                                 */
+/* -------------------------------------------------------------------------- */
 
-const numberFormatter = new Intl.NumberFormat("en-IN");
-const percentFormatter = new Intl.NumberFormat("en-IN", {
-  maximumFractionDigits: 2,
-  minimumFractionDigits: 0,
-});
-const currencyFormatter = new Intl.NumberFormat("en-IN", {
-  style: "currency",
-  currency: "INR",
-  maximumFractionDigits: 2,
-});
+// Validated categorical pair for the dark dashboard surface (dataviz validator: all checks pass).
+const SERIES = { standard: "#8b5cf6", funded: "#0fa596" } as const;
 
-function formatNumber(value?: number | null) {
-  return numberFormatter.format(Number(value || 0));
+const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const DASH = "—";
+
+const fmtInt = (v: Nullable<number>) => (isNum(v) ? new Intl.NumberFormat("en-IN").format(Math.round(v)) : DASH);
+const fmtPct = (v: Nullable<number>, signed = false) =>
+  isNum(v) ? `${signed && v > 0 ? "+" : ""}${v.toLocaleString("en-IN", { maximumFractionDigits: 2 })}%` : DASH;
+const fmtRatio = (v: Nullable<number>) => (isNum(v) ? v.toLocaleString("en-IN", { maximumFractionDigits: 2 }) : DASH);
+const fmtMoney = (v: Nullable<number>) =>
+  isNum(v)
+    ? `${v > 0 ? "+" : ""}${new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 2 }).format(v)}`
+    : DASH;
+const fmtDate = (v: Nullable<string>) => (v ? formatDateTimeIST(v) : DASH);
+const titleCase = (v: Nullable<string>) =>
+  String(v || "")
+    .replace(/_/g, " ")
+    .toLowerCase()
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+
+function relativeTime(iso: string) {
+  const diff = Date.now() - new Date(iso).getTime();
+  if (!Number.isFinite(diff)) return "";
+  const m = Math.round(diff / 60000);
+  if (m < 1) return "just now";
+  if (m < 60) return `${m}m ago`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.round(h / 24);
+  if (d < 30) return `${d}d ago`;
+  return formatDateTimeIST(iso);
 }
 
-function formatPercent(value?: number | null) {
-  const numeric = Number(value || 0);
-  return `${numeric > 0 ? "+" : ""}${percentFormatter.format(numeric)}%`;
-}
-
-function formatMoney(value?: number | null) {
-  const numeric = Number(value || 0);
-  return `${numeric > 0 ? "+" : ""}${currencyFormatter.format(numeric)}`;
-}
-
-function formatDate(value?: string | null) {
-  return value ? formatDateTimeIST(value) : "No data yet";
-}
 function statusBadgeClass(status?: string) {
   const normalized = String(status || "").toUpperCase();
-  if (["CONNECTED", "ACTIVE", "RUNNING", "COMPLETED", "SUCCESS", "APPROVED", "READY"].includes(normalized)) {
+  if (["CONNECTED", "ACTIVE", "RUNNING", "COMPLETED", "SUCCESS", "APPROVED", "READY", "FILLED"].includes(normalized)) {
     return "border-emerald-400/40 bg-emerald-500/15 text-emerald-200";
   }
   if (["PAUSED", "PENDING", "RECEIVED", "DRAFT"].includes(normalized)) {
@@ -217,109 +213,495 @@ function statusBadgeClass(status?: string) {
   return "border-white/20 bg-white/10 text-purple-100";
 }
 
-function KpiCard({
-  label,
-  value,
-  helper,
-  icon: Icon,
-  tone = "purple",
-}: {
-  label: string;
-  value: React.ReactNode;
-  helper: string;
-  icon: React.ElementType;
-  tone?: "purple" | "green" | "blue" | "amber" | "pink";
-}) {
-  const toneMap = {
-    purple: "from-purple-500 to-fuchsia-500 shadow-purple-500/25",
-    green: "from-emerald-500 to-green-500 shadow-emerald-500/25",
-    blue: "from-blue-500 to-cyan-500 shadow-blue-500/25",
-    amber: "from-amber-500 to-orange-500 shadow-amber-500/25",
-    pink: "from-pink-500 to-rose-500 shadow-pink-500/25",
-  };
+/* -------------------------------------------------------------------------- */
+/* Building blocks                                                            */
+/* -------------------------------------------------------------------------- */
 
+function Panel({ children, className }: { children: React.ReactNode; className?: string }) {
   return (
-    <GlassCard className="col-span-12 sm:col-span-6 xl:col-span-3" depth={2}>
-      <div className="flex h-full items-start justify-between gap-4 p-5">
-        <div>
-          <p className="text-xs font-bold uppercase tracking-[0.16em] text-purple-100/80">{label}</p>
-          <div className="mt-3 text-3xl font-black tracking-tight text-white">{value}</div>
-          <p className="mt-2 text-sm font-medium text-purple-100/75">{helper}</p>
-        </div>
-        <div className={`rounded-2xl bg-gradient-to-br p-3 text-white shadow-xl ${toneMap[tone]}`}>
-          <Icon className="h-6 w-6" />
-        </div>
-      </div>
+    <GlassCard depth={2} hoverEffect={false} className={cn("min-w-0", className)}>
+      <div className="p-5 sm:p-6">{children}</div>
     </GlassCard>
   );
 }
 
-function SectionTitle({ title, subtitle }: { title: string; subtitle?: string }) {
+function SectionTitle({ title, subtitle, action }: { title: string; subtitle?: string; action?: React.ReactNode }) {
   return (
-    <div className="mb-5">
-      <h2 className="text-xl font-black tracking-tight text-white md:text-2xl">{title}</h2>
-      {subtitle ? <p className="mt-1 text-sm font-medium text-purple-100/75">{subtitle}</p> : null}
+    <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
+      <div className="min-w-0">
+        <h2 className="text-base font-semibold tracking-tight text-white sm:text-lg">{title}</h2>
+        {subtitle ? <p className="mt-1 text-sm text-ink-secondary">{subtitle}</p> : null}
+      </div>
+      {action}
+    </div>
+  );
+}
+
+function OverviewCard({
+  label,
+  value,
+  helper,
+  icon: Icon,
+  href,
+}: {
+  label: string;
+  value: React.ReactNode;
+  helper?: React.ReactNode;
+  icon: React.ElementType;
+  href?: string;
+}) {
+  const body = (
+    <div className="flex h-full min-h-[136px] flex-col justify-between gap-3 rounded-2xl border border-white/[0.08] bg-navy-800/80 p-4 shadow-card transition-colors sm:p-5 group-hover:border-brand-lavender/30 group-hover:bg-navy-700/70">
+      <div className="flex min-h-[2.5rem] items-start justify-between gap-2">
+        <p className="pt-0.5 text-xs font-semibold uppercase leading-4 tracking-wider text-ink-secondary">{label}</p>
+        <span className="shrink-0 rounded-xl bg-brand-violet/15 p-2 text-violet-200 ring-1 ring-inset ring-brand-lavender/20">
+          <Icon className="h-4 w-4" />
+        </span>
+      </div>
+      <div>
+        <div className="text-2xl font-bold tracking-tight text-white tabular-nums sm:text-3xl">{value}</div>
+        {helper ? <div className="mt-1 text-xs leading-5 text-ink-muted sm:text-[13px]">{helper}</div> : null}
+      </div>
+    </div>
+  );
+  return href ? (
+    <Link href={href} className="group block h-full rounded-2xl focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400">
+      {body}
+    </Link>
+  ) : (
+    <div className="h-full">{body}</div>
+  );
+}
+
+function MetricTile({
+  label,
+  value,
+  hint,
+  tone = "default",
+}: {
+  label: string;
+  value: React.ReactNode;
+  hint?: React.ReactNode;
+  tone?: "default" | "good" | "bad";
+}) {
+  return (
+    <div className="min-w-0 rounded-xl border border-white/10 bg-white/[0.04] p-4">
+      <p className="text-xs font-medium text-purple-100/65">{label}</p>
+      <p
+        className={cn(
+          "mt-1.5 truncate text-xl font-bold tabular-nums",
+          tone === "good" ? "text-emerald-300" : tone === "bad" ? "text-rose-300" : "text-white",
+        )}
+      >
+        {value}
+      </p>
+      {hint ? <p className="mt-1 truncate text-xs text-purple-100/55">{hint}</p> : null}
     </div>
   );
 }
 
 function MetricRow({ label, value }: { label: string; value: React.ReactNode }) {
   return (
-    <div className="flex items-center justify-between rounded-xl border border-white/10 bg-white/[0.06] px-4 py-3">
-      <span className="text-sm font-semibold text-purple-100/75">{label}</span>
-      <span className="text-sm font-black text-white">{value}</span>
+    <div className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.04] px-4 py-3">
+      <span className="text-sm text-purple-100/70">{label}</span>
+      <span className="text-sm font-semibold tabular-nums text-white">{value}</span>
     </div>
   );
 }
 
-function EmptyState({ message }: { message: string }) {
+function EmptyState({ icon: Icon = BarChart3, title, message, action }: { icon?: React.ElementType; title: string; message?: string; action?: React.ReactNode }) {
   return (
-    <div className="rounded-xl border border-dashed border-white/20 bg-white/[0.04] p-5 text-center text-sm font-semibold text-purple-100/70">
-      {message}
+    <div className="flex flex-col items-center rounded-xl border border-dashed border-white/15 bg-white/[0.03] px-5 py-8 text-center">
+      <Icon className="h-6 w-6 text-purple-200/70" />
+      <p className="mt-3 text-sm font-semibold text-white">{title}</p>
+      {message ? <p className="mt-1 max-w-sm text-sm text-purple-100/60">{message}</p> : null}
+      {action ? <div className="mt-4">{action}</div> : null}
     </div>
   );
 }
 
-function ActionCard({ href, title, subtitle, icon: Icon }: { href: string; title: string; subtitle: string; icon: React.ElementType }) {
+function Unavailable({ what }: { what: string }) {
+  return (
+    <div className="flex items-center gap-3 rounded-xl border border-amber-400/20 bg-amber-500/[0.06] px-4 py-3 text-sm text-amber-100/90">
+      <AlertTriangle className="h-4 w-4 shrink-0" />
+      <span>{what} is temporarily unavailable. Please refresh in a moment.</span>
+    </div>
+  );
+}
+
+function AccessRestricted({ feature, verifyFailed }: { feature: string; verifyFailed?: boolean }) {
+  return (
+    <div className="flex flex-col items-center rounded-xl border border-white/10 bg-white/[0.03] px-5 py-8 text-center">
+      <span className="rounded-2xl bg-white/[0.06] p-3 ring-1 ring-inset ring-white/10">
+        <Lock className="h-5 w-5 text-purple-200" />
+      </span>
+      <p className="mt-3 text-sm font-semibold text-white">{verifyFailed ? "Access could not be verified" : "Access Restricted"}</p>
+      <p className="mt-1 max-w-sm text-sm text-purple-100/60">
+        {verifyFailed
+          ? `We could not confirm your ${feature} access right now. Please refresh to try again.`
+          : `${feature} is available only to accounts authorized by an administrator. Contact support if you need access.`}
+      </p>
+      {!verifyFailed ? (
+        <Button asChild variant="outline" size="sm" className="mt-4 border-white/15 bg-white/[0.05] text-white hover:bg-white/10 hover:text-white">
+          <Link href="/support-tickets">Contact Support</Link>
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+function ActionCard({ href, title, subtitle, icon: Icon, locked }: { href: string; title: string; subtitle: string; icon: React.ElementType; locked?: boolean }) {
+  const inner = (
+    <div className="flex items-center justify-between gap-4">
+      <div className="min-w-0">
+        <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
+          {title}
+          {locked ? <Lock className="h-3.5 w-3.5 text-purple-200/70" aria-label="Restricted" /> : null}
+        </h3>
+        <p className="mt-1 text-xs text-purple-100/65 sm:text-sm">{locked ? "Requires administrator authorization" : subtitle}</p>
+      </div>
+      <span className={cn("shrink-0 rounded-xl p-2.5 text-white", locked ? "bg-white/10" : "bg-gradient-to-br from-brand-purple to-brand-violet shadow-lg shadow-purple-500/20")}>
+        <Icon className="h-4 w-4" />
+      </span>
+    </div>
+  );
+  if (locked) {
+    return <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-4 opacity-70 sm:p-5">{inner}</div>;
+  }
   return (
     <Link
       href={href}
-      className="group rounded-2xl border border-white/15 bg-white/[0.07] p-5 transition-all duration-300 hover:-translate-y-1 hover:border-purple-300/50 hover:bg-white/[0.10] hover:shadow-2xl hover:shadow-purple-950/30"
+      className="group rounded-2xl border border-white/10 bg-white/[0.05] p-4 transition-colors hover:border-purple-300/40 hover:bg-white/[0.08] focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400 sm:p-5"
     >
-      <div className="flex items-center justify-between gap-4">
-        <div>
-          <h3 className="text-base font-black text-white transition-colors group-hover:text-purple-100">{title}</h3>
-          <p className="mt-1 text-sm font-medium text-purple-100/70">{subtitle}</p>
+      {inner}
+    </Link>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Activity trend chart: stacked weekly bars, legend, hover tooltip, table    */
+/* -------------------------------------------------------------------------- */
+
+function ActivityTrend({ weeks }: { weeks: TrendWeek[] }) {
+  const [hover, setHover] = useState<number | null>(null);
+  const max = Math.max(1, ...weeks.map((w) => w.standard + w.funded));
+  const niceMax = max <= 4 ? max : Math.ceil(max / 2) * 2;
+  const total = weeks.reduce((s, w) => s + w.standard + w.funded, 0);
+  const label = (iso: string) => new Date(`${iso}T00:00:00Z`).toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "UTC" });
+
+  if (total === 0) {
+    return <EmptyState icon={Activity} title="No completed runs in the last 12 weeks" message="Your weekly backtest activity will appear here." />;
+  }
+
+  return (
+    <div>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-4 text-xs text-purple-100/80" aria-label="Legend">
+          <span className="flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm" style={{ background: SERIES.standard }} /> Standard
+          </span>
+          <span className="flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm" style={{ background: SERIES.funded }} /> Funded
+          </span>
         </div>
-        <div className="rounded-2xl bg-gradient-to-br from-purple-500 to-fuchsia-500 p-3 text-white shadow-lg shadow-purple-500/25 transition-transform group-hover:scale-110">
-          <Icon className="h-5 w-5" />
+        <p className="text-xs text-purple-100/60">Completed runs per week · last 12 weeks</p>
+      </div>
+
+      <div className="relative">
+        {/* recessive grid */}
+        <div className="pointer-events-none absolute inset-x-0 top-0 h-40">
+          {[0, 0.5, 1].map((t) => (
+            <div key={t} className="absolute inset-x-0 border-t border-white/[0.06]" style={{ top: `${t * 100}%` }} />
+          ))}
+          <span className="absolute -top-2 right-0 bg-transparent text-[10px] tabular-nums text-purple-100/45">{niceMax}</span>
         </div>
+
+        <div className="relative flex h-40 items-end gap-1 pr-5 sm:gap-2" onMouseLeave={() => setHover(null)}>
+          {weeks.map((w, i) => {
+            const sum = w.standard + w.funded;
+            const hStd = (w.standard / niceMax) * 100;
+            const hFund = (w.funded / niceMax) * 100;
+            return (
+              <button
+                type="button"
+                key={w.week_start}
+                onMouseEnter={() => setHover(i)}
+                onFocus={() => setHover(i)}
+                onBlur={() => setHover(null)}
+                aria-label={`Week of ${label(w.week_start)}: ${w.standard} standard, ${w.funded} funded`}
+                className={cn("relative flex h-full flex-1 flex-col justify-end rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400", hover === i && "bg-white/[0.04]")}
+              >
+                {/* funded on top, 2px surface gap between segments, rounded data end only */}
+                {w.funded > 0 ? (
+                  <span className={"mx-auto block w-full max-w-[22px] rounded-t"} style={{ height: `${hFund}%`, background: SERIES.funded }} />
+                ) : null}
+                {w.funded > 0 && w.standard > 0 ? <span className="block h-[2px] shrink-0" /> : null}
+                {w.standard > 0 ? (
+                  <span className={cn("mx-auto block w-full max-w-[22px]", w.funded > 0 ? "" : "rounded-t")} style={{ height: `${hStd}%`, background: SERIES.standard }} />
+                ) : null}
+                {sum === 0 ? <span className="mx-auto block h-[2px] w-full max-w-[22px] rounded bg-white/10" /> : null}
+              </button>
+            );
+          })}
+        </div>
+
+        {hover !== null ? (
+          <div
+            role="status"
+            className="pointer-events-none absolute -top-2 z-10 w-40 -translate-x-1/2 -translate-y-full rounded-lg border border-white/15 bg-navy-800 px-3 py-2 text-xs shadow-xl"
+            style={{ left: `min(max(${((hover + 0.5) / weeks.length) * 100}%, 80px), calc(100% - 80px))` }}
+          >
+            <p className="font-semibold text-white">Week of {label(weeks[hover].week_start)}</p>
+            <p className="mt-1 flex items-center justify-between text-purple-100/80">
+              <span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-sm" style={{ background: SERIES.standard }} />Standard</span>
+              <span className="tabular-nums text-white">{weeks[hover].standard}</span>
+            </p>
+            <p className="flex items-center justify-between text-purple-100/80">
+              <span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-sm" style={{ background: SERIES.funded }} />Funded</span>
+              <span className="tabular-nums text-white">{weeks[hover].funded}</span>
+            </p>
+          </div>
+        ) : null}
+
+        <div className="mt-2 flex justify-between pr-5 text-[10px] text-purple-100/50">
+          <span>{label(weeks[0].week_start)}</span>
+          <span className="hidden sm:inline">{label(weeks[Math.floor(weeks.length / 2)].week_start)}</span>
+          <span>{label(weeks[weeks.length - 1].week_start)}</span>
+        </div>
+      </div>
+
+      <table className="sr-only">
+        <caption>Completed backtest runs per week</caption>
+        <thead>
+          <tr><th>Week starting</th><th>Standard</th><th>Funded</th></tr>
+        </thead>
+        <tbody>
+          {weeks.map((w) => (
+            <tr key={w.week_start}><td>{w.week_start}</td><td>{w.standard}</td><td>{w.funded}</td></tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Backtest performance (Standard and Funded never blended)                   */
+/* -------------------------------------------------------------------------- */
+
+function BestBacktestCard({ best }: { best: BestBacktest | null }) {
+  if (!best) return null;
+  const href = best.kind === "FUNDED" ? `/funded-backtest-report/${best.id}` : `/backtest-report/${best.id}`;
+  return (
+    <Link href={href} className="group flex flex-wrap items-center justify-between gap-3 rounded-xl border border-purple-400/25 bg-purple-500/[0.08] p-4 transition-colors hover:bg-purple-500/[0.12]">
+      <div className="flex min-w-0 items-center gap-3">
+        <span className="rounded-xl bg-purple-500/20 p-2.5 text-purple-100"><Award className="h-5 w-5" /></span>
+        <div className="min-w-0">
+          <p className="text-xs font-semibold uppercase tracking-wider text-purple-100/70">Best Backtest</p>
+          <p className="truncate font-semibold text-white">{best.strategy_name}</p>
+          <p className="truncate text-xs text-purple-100/60">
+            {[best.symbol, best.timeframe, best.created_at ? fmtDate(best.created_at) : null].filter(Boolean).join(" · ")}
+          </p>
+        </div>
+      </div>
+      <div className="flex items-center gap-2">
+        <span className={cn("text-xl font-bold tabular-nums", best.return_pct >= 0 ? "text-emerald-300" : "text-rose-300")}>{fmtPct(best.return_pct, true)}</span>
+        <ArrowRight className="h-4 w-4 text-purple-100/60 transition-transform group-hover:translate-x-0.5" />
       </div>
     </Link>
   );
 }
 
-function DashboardSkeleton() {
+function RunStatsGrid({ stats, kind }: { stats: RunStats; kind: "standard" | "funded" }) {
+  const avg = stats.average_return_pct;
   return (
-    <div className="space-y-6">
-      <div className="h-40 animate-pulse rounded-3xl border border-white/10 bg-white/[0.07]" />
-      <div className="grid grid-cols-12 gap-5">
-        {Array.from({ length: 8 }).map((_, index) => (
-          <div key={index} className="col-span-12 h-32 animate-pulse rounded-2xl border border-white/10 bg-white/[0.07] sm:col-span-6 xl:col-span-3" />
-        ))}
-      </div>
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <div className="h-80 animate-pulse rounded-3xl border border-white/10 bg-white/[0.07]" />
-        <div className="h-80 animate-pulse rounded-3xl border border-white/10 bg-white/[0.07]" />
+    <div className="space-y-4">
+      <BestBacktestCard best={stats.best} />
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
+        <MetricTile label="Average Return" value={fmtPct(avg, true)} tone={isNum(avg) ? (avg >= 0 ? "good" : "bad") : "default"} hint="Mean per completed run" />
+        <MetricTile label="Win Rate" value={fmtPct(stats.win_rate_pct)} hint="Winning trades / all trades" />
+        <MetricTile label="Profit Factor" value={fmtRatio(stats.profit_factor)} hint="Median across runs" />
+        <MetricTile label="Max Drawdown" value={isNum(stats.max_drawdown_pct) ? `-${fmtPct(stats.max_drawdown_pct)}` : DASH} tone={isNum(stats.max_drawdown_pct) ? "bad" : "default"} hint="Worst single run" />
+        <MetricTile label="Total Trades" value={fmtInt(stats.total_trades)} hint={`${fmtInt(stats.completed)} completed run${stats.completed === 1 ? "" : "s"}`} />
+        {kind === "funded" ? (
+          <MetricTile label="Challenge Pass Rate" value={fmtPct(stats.pass_rate_pct)} hint={`${fmtInt(stats.passed)} passed · ${fmtInt(stats.rule_failed)} rule breaches`} />
+        ) : (
+          <MetricTile label="Failed Runs" value={fmtInt(stats.failed)} hint="Not included in metrics" />
+        )}
       </div>
     </div>
   );
 }
 
+function BacktestPerformance({ backtests }: { backtests: DashboardSummary["backtests"] }) {
+  const [tab, setTab] = useState<"standard" | "funded">("standard");
+  const stats = tab === "standard" ? backtests.standard : backtests.funded;
+  const emptyRuns = stats && stats.completed === 0;
+
+  return (
+    <Panel>
+      <SectionTitle
+        title="Backtest Performance"
+        subtitle="Calculated from completed runs only. Standard and Funded results are shown separately."
+        action={
+          <div role="tablist" aria-label="Backtest type" className="inline-flex rounded-lg border border-white/10 bg-white/[0.04] p-1">
+            {(["standard", "funded"] as const).map((key) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={tab === key}
+                onClick={() => setTab(key)}
+                className={cn(
+                  "flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition-colors sm:text-sm",
+                  tab === key ? "bg-purple-500/80 text-white" : "text-purple-100/70 hover:text-white",
+                )}
+              >
+                <span className="h-2 w-2 rounded-sm" style={{ background: SERIES[key] }} />
+                {key === "standard" ? "Standard" : "Funded"}
+                {backtests[key] ? <span className="tabular-nums opacity-80">({fmtInt(backtests[key]?.completed)})</span> : null}
+              </button>
+            ))}
+          </div>
+        }
+      />
+
+      {!stats ? (
+        <Unavailable what={tab === "standard" ? "Standard backtest data" : "Funded backtest data"} />
+      ) : emptyRuns ? (
+        <EmptyState
+          title={tab === "standard" ? "No completed backtests yet" : "No completed funded backtests yet"}
+          message={tab === "standard" ? "Run your first backtest to see performance metrics here." : "Test a strategy against prop-firm challenge rules to see results here."}
+          action={
+            <Button asChild size="sm" className="bg-gradient-to-r from-brand-purple to-brand-violet text-white hover:opacity-90">
+              <Link href={tab === "standard" ? "/backtest" : "/funded-backtest"}>
+                <PlayCircle className="mr-2 h-4 w-4" /> {tab === "standard" ? "Run Backtest" : "Run Funded Backtest"}
+              </Link>
+            </Button>
+          }
+        />
+      ) : (
+        <RunStatsGrid stats={stats} kind={tab} />
+      )}
+
+      <div className="mt-6 border-t border-white/10 pt-5">
+        <h3 className="mb-4 text-sm font-semibold text-white">Backtest activity</h3>
+        {backtests.activity_trend ? <ActivityTrend weeks={backtests.activity_trend} /> : <Unavailable what="Activity trend" />}
+      </div>
+
+      <div className="mt-5 flex flex-wrap gap-3">
+        <Button asChild className="bg-gradient-to-r from-brand-purple to-brand-violet text-white hover:opacity-90">
+          <Link href="/backtest"><BarChart3 className="mr-2 h-4 w-4" /> Run Backtest</Link>
+        </Button>
+        <Button asChild variant="outline" className="border-white/15 bg-white/[0.05] text-white hover:bg-white/10 hover:text-white">
+          <Link href={tab === "funded" ? "/funded-history" : "/backtest-history"}><History className="mr-2 h-4 w-4" /> View History</Link>
+        </Button>
+      </div>
+    </Panel>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Recent activity (user-facing events only)                                  */
+/* -------------------------------------------------------------------------- */
+
+function ActivityIcon({ event }: { event: ActivityEvent }) {
+  const t = event.type;
+  const Icon = t.startsWith("CREDITS")
+    ? Coins
+    : t.startsWith("SUBSCRIPTION")
+      ? CreditCard
+      : t.startsWith("STRATEGY_REQUEST")
+        ? Bot
+        : event.tone === "danger"
+          ? XCircle
+          : t.includes("CANCELLED")
+            ? Clock
+            : CheckCircle2;
+  const tone =
+    event.tone === "success" ? "bg-emerald-500/15 text-emerald-300" : event.tone === "danger" ? "bg-rose-500/15 text-rose-300" : "bg-white/10 text-purple-100";
+  return (
+    <span className={cn("flex h-9 w-9 shrink-0 items-center justify-center rounded-xl", tone)}>
+      <Icon className="h-4 w-4" />
+    </span>
+  );
+}
+
+function RecentActivity({ events }: { events: ActivityEvent[] | undefined }) {
+  return (
+    <Panel>
+      <SectionTitle title="Recent Activity" subtitle="Backtests, credits, subscription and strategy request updates" />
+      {!events ? (
+        <Unavailable what="Recent activity" />
+      ) : events.length === 0 ? (
+        <EmptyState icon={Activity} title="No activity yet" message="Completed backtests, credit usage and plan changes will appear here." />
+      ) : (
+        <ol className="space-y-1">
+          {events.map((e) => {
+            const content = (
+              <div className="flex items-start gap-3 rounded-xl px-2 py-2.5 transition-colors group-hover:bg-white/[0.05] sm:px-3">
+                <ActivityIcon event={e} />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-start justify-between gap-3">
+                    <p className="min-w-0 truncate text-sm font-medium text-white">{e.title}</p>
+                    {isNum(e.value_pct) ? (
+                      <span className={cn("shrink-0 text-sm font-semibold tabular-nums", e.value_pct >= 0 ? "text-emerald-300" : "text-rose-300")}>{fmtPct(e.value_pct, true)}</span>
+                    ) : null}
+                  </div>
+                  <p className="mt-0.5 truncate text-xs text-purple-100/55" title={fmtDate(e.created_at)}>
+                    {[e.detail, relativeTime(e.created_at)].filter(Boolean).join(" · ")}
+                  </p>
+                </div>
+              </div>
+            );
+            return (
+              <li key={e.id}>
+                {e.href ? (
+                  <Link href={e.href} className="group block rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400">
+                    {content}
+                  </Link>
+                ) : (
+                  <div className="group">{content}</div>
+                )}
+              </li>
+            );
+          })}
+        </ol>
+      )}
+    </Panel>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Skeleton                                                                   */
+/* -------------------------------------------------------------------------- */
+
+function DashboardSkeleton() {
+  return (
+    <div className="space-y-6" aria-busy="true" aria-label="Loading dashboard">
+      <div className="h-28 animate-pulse rounded-2xl border border-white/10 bg-white/[0.06]" />
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+        {Array.from({ length: 5 }).map((_, i) => (
+          <div key={i} className={cn("h-32 animate-pulse rounded-2xl border border-white/10 bg-white/[0.06]", i === 0 && "col-span-2 lg:col-span-1")} />
+        ))}
+      </div>
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-[1.6fr_1fr]">
+        <div className="h-[480px] animate-pulse rounded-2xl border border-white/10 bg-white/[0.06]" />
+        <div className="h-[480px] animate-pulse rounded-2xl border border-white/10 bg-white/[0.06]" />
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Page                                                                       */
+/* -------------------------------------------------------------------------- */
+
 export default function UserDashboardPage() {
   const { user } = useUser();
-  const [summary, setSummary] = useState<DashboardSummary>(emptySummary);
+  const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const displayName = useMemo(() => {
@@ -327,295 +709,278 @@ export default function UserDashboardPage() {
     return raw.includes("@") ? raw.split("@")[0] : raw;
   }, [user]);
 
-  const fetchSummary = useCallback(async () => {
+  const fetchSummary = useCallback(async (mode: "initial" | "refresh" = "initial") => {
+    if (mode === "initial") setLoading(true);
+    else setRefreshing(true);
     try {
-      setLoading(true);
-      setError(null);
       const data = await apiGet<DashboardSummary>("/api/v1/dashboard/user-summary");
-      setSummary({ ...emptySummary, ...data, recent: { ...emptySummary.recent, ...(data?.recent || {}) } });
+      setSummary(data);
+      setError(null);
     } catch (err: any) {
-      setSummary(emptySummary);
+      // Keep the last good data on a failed refresh; never substitute zeros.
       setError(err?.message || "Dashboard summary could not be loaded.");
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, []);
 
   useEffect(() => {
-    fetchSummary();
+    void fetchSummary("initial");
   }, [fetchSummary]);
 
-  const connectedBrokerText = `${formatNumber(summary.portfolio.connected_brokers)} connected broker${summary.portfolio.connected_brokers === 1 ? "" : "s"}`;
-  const pnlPositive = Number(summary.live_trading.today_pnl || 0) >= 0;
+  const header = (
+    <PageHeader
+      title={`Welcome back, ${displayName}`}
+      subtitle="Your strategy research overview: credits, backtest results and recent activity in one place."
+      actions={
+        summary ? (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void fetchSummary("refresh")}
+            disabled={refreshing}
+            className="border-white/15 bg-white/[0.05] text-white hover:bg-white/10 hover:text-white"
+          >
+            <RefreshCw className={cn("mr-2 h-4 w-4", refreshing && "animate-spin")} /> Refresh
+          </Button>
+        ) : null
+      }
+    />
+  );
 
-  return (
-    <>
-      <PageHeader title="Dashboard" subtitle="Manage your trading workspace" />
-
-      {loading ? (
+  if (loading) {
+    return (
+      <div className="space-y-5 sm:space-y-6">
+        {header}
         <DashboardSkeleton />
-      ) : error ? (
-        <GlassCard depth={2}>
-          <div className="flex flex-col items-start gap-4 p-6 md:flex-row md:items-center md:justify-between">
+      </div>
+    );
+  }
+
+  if (!summary) {
+    return (
+      <div className="space-y-5 sm:space-y-6">
+        {header}
+        <Panel>
+          <div className="flex flex-col items-start gap-4 md:flex-row md:items-center md:justify-between">
             <div className="flex items-start gap-4">
-              <div className="rounded-2xl bg-rose-500/20 p-3 text-rose-200">
-                <AlertTriangle className="h-6 w-6" />
-              </div>
+              <span className="rounded-2xl bg-rose-500/20 p-3 text-rose-200"><AlertTriangle className="h-6 w-6" /></span>
               <div>
-                <h2 className="text-xl font-black text-white">Unable to load dashboard</h2>
-                <p className="mt-1 text-sm font-medium text-purple-100/75">{error}</p>
+                <h2 className="text-lg font-bold text-white">Unable to load your dashboard</h2>
+                <p className="mt-1 text-sm text-purple-100/70">{error || "Please try again."}</p>
               </div>
             </div>
-            <Button onClick={fetchSummary} className="bg-gradient-to-r from-purple-500 to-fuchsia-500 text-white hover:opacity-90">
+            <Button onClick={() => void fetchSummary("initial")} className="bg-gradient-to-r from-brand-purple to-brand-violet text-white hover:opacity-90">
               <RefreshCw className="mr-2 h-4 w-4" /> Retry
             </Button>
           </div>
-        </GlassCard>
-      ) : (
-        <div className="space-y-6">
-          <GlassCard className="overflow-hidden" depth={3}>
-            <div className="relative p-6 md:p-8">
-              <div className="absolute inset-0 bg-[radial-gradient(circle_at_15%_20%,rgba(168,85,247,0.28),transparent_28%),radial-gradient(circle_at_85%_10%,rgba(16,185,129,0.20),transparent_30%)]" />
-              <div className="relative flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
-                <div>
-                  <Badge className="mb-4 border-emerald-400/30 bg-emerald-500/15 text-emerald-100">
-                    Real data workspace
-                  </Badge>
-                  <h1 className="text-3xl font-black tracking-tight text-white md:text-4xl">Welcome back, {displayName}</h1>
-                  <p className="mt-2 max-w-2xl text-base font-medium text-purple-100/80">
-                    Monitor brokers, deployments, backtests, credits, and recent trading activity from one user workspace.
-                  </p>
-                </div>
+        </Panel>
+      </div>
+    );
+  }
 
-                <div className="grid min-w-full grid-cols-1 gap-3 sm:grid-cols-3 lg:min-w-[520px]">
-                  <div className="rounded-2xl border border-white/15 bg-white/[0.08] p-4">
-                    <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-purple-100/70">
-                      <Zap className="h-4 w-4" /> Live Sync
-                    </div>
-                    <p className={`mt-2 text-lg font-black ${summary.live_trading.live_sync_enabled ? "text-emerald-300" : "text-amber-200"}`}>
-                      {summary.live_trading.live_sync_enabled ? "ON" : "OFF"}
-                    </p>
-                  </div>
-                  <div className="rounded-2xl border border-white/15 bg-white/[0.08] p-4">
-                    <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-purple-100/70">
-                      <ShieldCheck className="h-4 w-4" /> Execution
-                    </div>
-                    <p className="mt-2 text-lg font-black text-white">
-                      {summary.live_trading.approval_required ? "Approval Required" : "Approved"}
-                    </p>
-                  </div>
-                  <div className="rounded-2xl border border-white/15 bg-white/[0.08] p-4">
-                    <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-purple-100/70">
-                      <PlugZap className="h-4 w-4" /> Brokers
-                    </div>
-                    <p className="mt-2 text-lg font-black text-white">{connectedBrokerText}</p>
-                  </div>
-                </div>
-              </div>
+  const { billing, backtests, strategies } = summary;
+  const featureCheckFailed = summary.features == null;
+  const brokersEnabled = summary.features?.brokers === true;
+  const liveEnabled = summary.features?.live_trading === true;
+  const live = summary.live_trading;
+  const portfolio = summary.portfolio;
+
+  const subState = String(billing.subscription_state || "").toUpperCase();
+  const subActive = subState === "ACTIVE" || subState === "TRIAL";
+  const planLabel = billing.subscription_plan ? titleCase(billing.subscription_plan) : null;
+  const subscriptionValue = planLabel ?? (billing.credits_available ? "No plan" : DASH);
+  const subscriptionHelper = !billing.credits_available ? (
+    "Subscription status unavailable"
+  ) : subActive ? (
+    <>
+      {subState === "TRIAL" ? "Trial" : "Active"}
+      {billing.billing_period && billing.billing_period !== "NONE" ? ` · ${titleCase(billing.billing_period)}` : ""}
+      {billing.subscription_end_at && !billing.is_free_plan ? ` · until ${new Date(billing.subscription_end_at).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" })}` : ""}
+    </>
+  ) : planLabel ? (
+    <span className="text-amber-200">{titleCase(subState) || "Inactive"} · Renew to restore plan credits</span>
+  ) : (
+    "Choose a plan to get monthly credits"
+  );
+
+  const std = backtests.standard;
+  const fund = backtests.funded;
+
+  return (
+    <div className="space-y-5 sm:space-y-6">
+      {header}
+
+      <div className="space-y-5 sm:space-y-6">
+        {error ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/25 bg-amber-500/[0.08] px-4 py-3 text-sm text-amber-100">
+            <span className="flex items-center gap-2"><AlertTriangle className="h-4 w-4" /> Showing the last loaded data. Refresh failed: {error}</span>
+            <button type="button" className="font-semibold underline-offset-2 hover:underline" onClick={() => void fetchSummary("refresh")}>Retry</button>
+          </div>
+        ) : null}
+
+        {/* Account overview */}
+        <section aria-labelledby="overview-heading">
+          <h2 id="overview-heading" className="sr-only">Account overview</h2>
+          <div className="grid auto-rows-fr grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-5">
+            <div className="col-span-2 lg:col-span-1">
+              <OverviewCard
+                label="Available Credits"
+                icon={Wallet}
+                href="/credits"
+                value={billing.credits_available ? fmtInt(billing.credit_balance) : DASH}
+                helper={
+                  billing.credits_available
+                    ? `${fmtInt(billing.subscription_credits)} plan · ${fmtInt(billing.wallet_credits)} wallet`
+                    : "Credit balance unavailable"
+                }
+              />
             </div>
-          </GlassCard>
-
-          <div className="grid grid-cols-12 gap-5">
-            <KpiCard label="Connected Brokers" value={formatNumber(summary.portfolio.connected_brokers)} helper={`${formatNumber(summary.portfolio.total_broker_accounts)} total accounts`} icon={PlugZap} tone="green" />
-            <KpiCard label="Total Strategies" value={formatNumber(summary.strategies.total_strategies)} helper={`${formatNumber(summary.strategies.my_strategies)} custom / ${formatNumber(summary.strategies.published_strategies)} published`} icon={Bot} tone="purple" />
-            <KpiCard label="Deployed Strategies" value={formatNumber(summary.strategies.deployed_strategies)} helper="Linked to live/paper execution" icon={Rocket} tone="blue" />
-            <KpiCard label="Running Strategies" value={formatNumber(summary.strategies.running_strategies)} helper={`${formatNumber(summary.strategies.paused_strategies)} paused`} icon={Activity} tone="green" />
-            <KpiCard label="Total Backtests" value={formatNumber(summary.backtests.total_backtests)} helper={`${formatNumber(summary.backtests.completed_backtests)} completed / ${formatNumber(summary.backtests.failed_backtests)} failed`} icon={BarChart3} tone="blue" />
-            <KpiCard label="Best Return" value={formatPercent(summary.backtests.best_return_pct)} helper={summary.backtests.best_strategy_name || "No best strategy yet"} icon={TrendingUp} tone="green" />
-            <KpiCard label="Today P&L" value={<span className={pnlPositive ? "text-emerald-300" : "text-rose-300"}>{formatMoney(summary.live_trading.today_pnl)}</span>} helper={`Total P&L ${formatMoney(summary.live_trading.total_pnl)}`} icon={CircleDollarSign} tone={pnlPositive ? "green" : "pink"} />
-            <KpiCard label="Credit Balance" value={formatNumber(summary.billing.credit_balance)} helper={summary.billing.active_subscription ? `${summary.billing.subscription_plan || "Active"} subscription` : "No active subscription"} icon={Wallet} tone="amber" />
+            <OverviewCard label="Subscription" icon={CreditCard} href="/pricing" value={<span className="truncate">{subscriptionValue}</span>} helper={subscriptionHelper} />
+            <OverviewCard
+              label="Completed Backtests"
+              icon={BarChart3}
+              href="/backtest-history"
+              value={fmtInt(backtests.combined_completed_runs ?? backtests.completed_backtests)}
+              helper={std || fund ? `${std ? fmtInt(std.completed) : DASH} standard · ${fund ? fmtInt(fund.completed) : DASH} funded` : "Unavailable"}
+            />
+            <OverviewCard label="Strategies Tested" icon={Target} value={fmtInt(backtests.unique_strategies_tested)} helper="Unique strategies with completed runs" />
+            <OverviewCard
+              label="Strategies Available"
+              icon={Layers}
+              href="/strategies"
+              value={fmtInt(strategies.total_strategies)}
+              helper={isNum(strategies.total_strategies) ? `${fmtInt(strategies.published_strategies)} library · ${fmtInt(strategies.my_strategies)} yours` : "Unavailable"}
+            />
           </div>
+        </section>
 
-          <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
-            <GlassCard depth={2}>
-              <div className="p-6">
-                <SectionTitle title="Live Trading Status" subtitle="Execution controls and live workspace health" />
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <MetricRow label="Running deployments" value={formatNumber(summary.live_trading.running_deployments)} />
-                  <MetricRow label="Paused deployments" value={formatNumber(summary.live_trading.paused_deployments)} />
-                  <MetricRow label="Open positions" value={formatNumber(summary.live_trading.open_positions)} />
-                  <MetricRow label="Today orders" value={formatNumber(summary.live_trading.today_orders)} />
-                  <MetricRow label="Live sync" value={summary.live_trading.live_sync_enabled ? "Enabled" : "Disabled"} />
-                  <MetricRow label="Approval mode" value={summary.live_trading.approval_required ? "Required" : "Approved"} />
-                </div>
-                <div className="mt-5 flex flex-wrap gap-3">
-                  <Button asChild className="bg-gradient-to-r from-purple-500 to-fuchsia-500 text-white hover:opacity-90">
-                    <Link href="/live-trading"><PlayCircle className="mr-2 h-4 w-4" /> Go to Live Trading</Link>
-                  </Button>
-                  <Button asChild variant="outline" className="border-white/20 bg-white/[0.07] text-white hover:bg-white/[0.12]">
-                    <Link href="/live-trading">Manage Live Settings</Link>
-                  </Button>
-                  <Button asChild variant="outline" className="border-white/20 bg-white/[0.07] text-white hover:bg-white/[0.12]">
-                    <Link href="/live-trading">View Execution Logs</Link>
-                  </Button>
-                </div>
+        {/* Performance + activity */}
+        <div className="grid grid-cols-1 gap-5 sm:gap-6 xl:grid-cols-[1.6fr_1fr]">
+          <BacktestPerformance backtests={backtests} />
+          <RecentActivity events={summary.recent?.activity} />
+        </div>
+
+        {/* Workspace, brokers, live */}
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2 xl:grid-cols-3">
+          <Panel>
+            <SectionTitle title="Strategy Workspace" subtitle="Your strategies and the shared library" />
+            {isNum(strategies.total_strategies) ? (
+              <div className="grid grid-cols-1 gap-2.5">
+                <MetricRow label="Available to backtest" value={fmtInt(strategies.total_strategies)} />
+                <MetricRow label="Library strategies" value={fmtInt(strategies.published_strategies)} />
+                <MetricRow label="My strategies" value={fmtInt(strategies.my_strategies)} />
+                {liveEnabled ? <MetricRow label="Deployed / running" value={`${fmtInt(strategies.deployed_strategies)} / ${fmtInt(strategies.running_strategies)}`} /> : null}
               </div>
-            </GlassCard>
+            ) : (
+              <Unavailable what="Strategy information" />
+            )}
+            <div className="mt-5 flex flex-wrap gap-3">
+              <Button asChild className="bg-gradient-to-r from-brand-purple to-brand-violet text-white hover:opacity-90">
+                <Link href="/strategies"><Bot className="mr-2 h-4 w-4" /> View Strategies</Link>
+              </Button>
+              <Button asChild variant="outline" className="border-white/15 bg-white/[0.05] text-white hover:bg-white/10 hover:text-white">
+                <Link href="/strategies">Request Strategy</Link>
+              </Button>
+            </div>
+          </Panel>
 
-            <GlassCard depth={2}>
-              <div className="p-6">
-                <SectionTitle title="Backtest Performance" subtitle="Real backtest summary from your account" />
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <MetricRow label="Total backtests" value={formatNumber(summary.backtests.total_backtests)} />
-                  <MetricRow label="Completed" value={formatNumber(summary.backtests.completed_backtests)} />
-                  <MetricRow label="Failed" value={formatNumber(summary.backtests.failed_backtests)} />
-                  <MetricRow label="Best return" value={formatPercent(summary.backtests.best_return_pct)} />
-                  <MetricRow label="Best strategy" value={summary.backtests.best_strategy_name || "No data yet"} />
-                  <MetricRow label="Last backtest" value={formatDate(summary.backtests.last_backtest_at)} />
+          <Panel>
+            <SectionTitle title="Broker Accounts" subtitle="Broker connections for your account" />
+            {!brokersEnabled ? (
+              <AccessRestricted feature="Broker integration" verifyFailed={featureCheckFailed} />
+            ) : !portfolio ? (
+              <Unavailable what="Broker information" />
+            ) : (
+              <>
+                <div className="mb-3 grid grid-cols-2 gap-2.5">
+                  <MetricTile label="Connected" value={fmtInt(portfolio.connected_brokers)} />
+                  <MetricTile label="Total accounts" value={fmtInt(portfolio.total_broker_accounts)} />
                 </div>
-                <div className="mt-5 flex flex-wrap gap-3">
-                  <Button asChild className="bg-gradient-to-r from-emerald-500 to-green-500 text-white hover:opacity-90">
-                    <Link href="/backtest"><BarChart3 className="mr-2 h-4 w-4" /> Run Backtest</Link>
-                  </Button>
-                  <Button asChild variant="outline" className="border-white/20 bg-white/[0.07] text-white hover:bg-white/[0.12]">
-                    <Link href="/backtest-history"><History className="mr-2 h-4 w-4" /> View Backtest History</Link>
-                  </Button>
-                </div>
-              </div>
-            </GlassCard>
-          </div>
-
-          <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
-            <GlassCard depth={2}>
-              <div className="p-6">
-                <SectionTitle title="Broker Accounts" subtitle="Connected and configured brokers for your login" />
-                <div className="space-y-3">
-                  {(summary.portfolio.accounts || []).length === 0 ? (
-                    <EmptyState message="No broker connected yet. Add MT5, Upstox, or paper account from Brokers." />
+                <div className="space-y-2.5">
+                  {(portfolio.accounts || []).length === 0 ? (
+                    <EmptyState icon={PlugZap} title="No broker connected yet" message="Add a broker account to get started." />
                   ) : (
-                    (summary.portfolio.accounts || []).map((account) => (
-                      <div key={account.id} className="flex flex-col gap-3 rounded-2xl border border-white/12 bg-white/[0.06] p-4 sm:flex-row sm:items-center sm:justify-between">
-                        <div>
-                          <p className="text-base font-black text-white">{account.broker_name} · {account.account_label}</p>
-                          <p className="mt-1 text-sm font-medium text-purple-100/70">{account.mode} • Last sync: {formatDate(account.last_sync_at)}</p>
+                    (portfolio.accounts || []).slice(0, 3).map((account) => (
+                      <div key={account.id} className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.04] p-3">
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-semibold text-white">{account.broker_name} · {account.account_label}</p>
+                          <p className="truncate text-xs text-purple-100/60">{titleCase(account.mode)} · Last sync {fmtDate(account.last_sync_at)}</p>
                         </div>
-                        <Badge className={statusBadgeClass(account.status)}>{account.status}</Badge>
+                        <Badge className={cn("shrink-0", statusBadgeClass(account.status))}>{titleCase(account.status)}</Badge>
                       </div>
                     ))
                   )}
                 </div>
                 <div className="mt-5 flex flex-wrap gap-3">
-                  <Button asChild className="bg-gradient-to-r from-blue-500 to-cyan-500 text-white hover:opacity-90">
-                    <Link href="/brokers"><PlugZap className="mr-2 h-4 w-4" /> Add Broker</Link>
-                  </Button>
-                  <Button asChild variant="outline" className="border-white/20 bg-white/[0.07] text-white hover:bg-white/[0.12]">
-                    <Link href="/brokers">Manage Brokers</Link>
+                  <Button asChild className="bg-gradient-to-r from-brand-purple to-brand-violet text-white hover:opacity-90">
+                    <Link href="/brokers"><PlugZap className="mr-2 h-4 w-4" /> Manage Brokers</Link>
                   </Button>
                 </div>
-              </div>
-            </GlassCard>
+              </>
+            )}
+          </Panel>
 
-            <GlassCard depth={2}>
-              <div className="p-6">
-                <SectionTitle title="Strategy Workspace" subtitle="Your templates, published strategies, and deployments" />
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <MetricRow label="My strategies" value={formatNumber(summary.strategies.my_strategies)} />
-                  <MetricRow label="Published strategies" value={formatNumber(summary.strategies.published_strategies)} />
-                  <MetricRow label="Deployed strategies" value={formatNumber(summary.strategies.deployed_strategies)} />
-                  <MetricRow label="Running strategies" value={formatNumber(summary.strategies.running_strategies)} />
+          <Panel className="lg:col-span-2 xl:col-span-1">
+            <SectionTitle title="Live Trading Status" subtitle="Deployments and today's execution" />
+            {!liveEnabled ? (
+              <AccessRestricted feature="Live trading" verifyFailed={featureCheckFailed} />
+            ) : !live ? (
+              <Unavailable what="Live trading information" />
+            ) : (
+              <>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <MetricTile label="Running" value={fmtInt(live.running_deployments)} hint={`${fmtInt(live.paused_deployments)} paused`} />
+                  <MetricTile label="Open positions" value={fmtInt(live.open_positions)} />
+                  <MetricTile label="Today's orders" value={fmtInt(live.today_orders)} />
+                  <MetricTile
+                    label="Today's P&L"
+                    value={fmtMoney(live.today_pnl)}
+                    tone={live.today_pnl > 0 ? "good" : live.today_pnl < 0 ? "bad" : "default"}
+                    hint={`Total ${fmtMoney(live.total_pnl)}`}
+                  />
                 </div>
-                <div className="mt-5 flex flex-wrap gap-3">
-                  <Button asChild className="bg-gradient-to-r from-purple-500 to-fuchsia-500 text-white hover:opacity-90">
-                    <Link href="/strategies"><Bot className="mr-2 h-4 w-4" /> View Strategies</Link>
-                  </Button>
-                  <Button asChild variant="outline" className="border-white/20 bg-white/[0.07] text-white hover:bg-white/[0.12]">
-                    <Link href="/strategies">Request Strategy</Link>
-                  </Button>
+                <div className="mt-3 flex flex-wrap gap-2 text-xs">
+                  <Badge className={live.live_sync_enabled ? statusBadgeClass("ACTIVE") : statusBadgeClass("PAUSED")}>Live sync {live.live_sync_enabled ? "on" : "off"}</Badge>
+                  <Badge className={live.approval_required ? statusBadgeClass("PENDING") : statusBadgeClass("APPROVED")}>{live.approval_required ? "Approval required" : "Approved"}</Badge>
                 </div>
-              </div>
-            </GlassCard>
-          </div>
-
-          <GlassCard depth={2}>
-            <div className="p-6">
-              <SectionTitle title="Recent Activity" subtitle="Latest backtests, orders, signals, and broker logs from your account" />
-              <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
-                <div>
-                  <h3 className="mb-3 flex items-center gap-2 text-sm font-black uppercase tracking-wide text-purple-100/80"><BarChart3 className="h-4 w-4" /> Recent Backtests</h3>
-                  <div className="space-y-3">
-                    {summary.recent.recent_backtests.length === 0 ? <EmptyState message="No backtests yet." /> : summary.recent.recent_backtests.map((item) => (
-                      <div key={item.id} className="rounded-2xl border border-white/12 bg-white/[0.06] p-4">
-                        <div className="flex items-start justify-between gap-3">
-                          <div>
-                            <p className="font-black text-white">{item.strategy_name}</p>
-                            <p className="text-xs font-semibold text-purple-100/65">{item.timeframe} • {formatDate(item.created_at)}</p>
-                          </div>
-                          <Badge className={statusBadgeClass(item.status)}>{item.status}</Badge>
-                        </div>
-                        <div className="mt-3 flex items-center justify-between text-sm font-bold text-purple-100/80">
-                          <span>Return {formatPercent(item.return_pct)}</span>
-                          <span>{formatNumber(item.total_trades)} trades</span>
-                        </div>
+                {(summary.recent?.recent_orders || []).length > 0 ? (
+                  <div className="mt-4 space-y-2">
+                    <p className="text-xs font-semibold uppercase tracking-wider text-purple-100/60">Recent orders</p>
+                    {(summary.recent?.recent_orders || []).slice(0, 3).map((o) => (
+                      <div key={o.id} className="flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-sm">
+                        <span className="min-w-0 truncate text-white"><Briefcase className="mr-1.5 inline h-3.5 w-3.5 text-purple-200" />{o.symbol} · {o.side} · {fmtInt(o.qty)}</span>
+                        <Badge className={cn("shrink-0", statusBadgeClass(o.status))}>{titleCase(o.status)}</Badge>
                       </div>
                     ))}
                   </div>
+                ) : null}
+                <div className="mt-5">
+                  <Button asChild className="bg-gradient-to-r from-brand-purple to-brand-violet text-white hover:opacity-90">
+                    <Link href="/live-trading"><PlayCircle className="mr-2 h-4 w-4" /> Go to Live Trading</Link>
+                  </Button>
                 </div>
-
-                <div>
-                  <h3 className="mb-3 flex items-center gap-2 text-sm font-black uppercase tracking-wide text-purple-100/80"><Briefcase className="h-4 w-4" /> Recent Orders</h3>
-                  <div className="space-y-3">
-                    {summary.recent.recent_orders.length === 0 ? <EmptyState message="No live orders yet." /> : summary.recent.recent_orders.map((item) => (
-                      <div key={item.id} className="rounded-2xl border border-white/12 bg-white/[0.06] p-4">
-                        <div className="flex items-start justify-between gap-3">
-                          <div>
-                            <p className="font-black text-white">{item.symbol} · {item.side}</p>
-                            <p className="text-xs font-semibold text-purple-100/65">Qty {formatNumber(item.qty)} • {formatMoney(item.price)}</p>
-                          </div>
-                          <Badge className={statusBadgeClass(item.status)}>{item.status}</Badge>
-                        </div>
-                        <p className="mt-2 text-xs font-semibold text-purple-100/65">{formatDate(item.created_at)}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <div>
-                  <h3 className="mb-3 flex items-center gap-2 text-sm font-black uppercase tracking-wide text-purple-100/80"><Activity className="h-4 w-4" /> Signals & Logs</h3>
-                  <div className="space-y-3">
-                    {summary.recent.recent_signals.length === 0 && summary.recent.recent_broker_logs.length === 0 ? <EmptyState message="No recent signals or logs." /> : null}
-                    {summary.recent.recent_signals.map((item) => (
-                      <div key={item.id} className="rounded-2xl border border-white/12 bg-white/[0.06] p-4">
-                        <div className="flex items-start justify-between gap-3">
-                          <div>
-                            <p className="font-black text-white">{item.symbol} · {item.signal}</p>
-                            <p className="text-xs font-semibold text-purple-100/65">{formatMoney(item.price)} • Confidence {formatPercent(item.confidence)}</p>
-                          </div>
-                          <Badge className={statusBadgeClass(item.status)}>{item.status}</Badge>
-                        </div>
-                        <p className="mt-2 text-xs font-semibold text-purple-100/65">{formatDate(item.created_at)}</p>
-                      </div>
-                    ))}
-                    {summary.recent.recent_signals.length === 0 ? summary.recent.recent_broker_logs.slice(0, 3).map((item) => (
-                      <div key={item.id} className="rounded-2xl border border-white/12 bg-white/[0.06] p-4">
-                        <div className="flex items-start justify-between gap-3">
-                          <p className="font-black text-white">{item.event_type}</p>
-                          <Badge className={statusBadgeClass(item.level)}>{item.level}</Badge>
-                        </div>
-                        <p className="mt-2 text-sm font-medium text-purple-100/75">{item.message}</p>
-                        <p className="mt-2 text-xs font-semibold text-purple-100/65">{formatDate(item.created_at)}</p>
-                      </div>
-                    )) : null}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </GlassCard>
-
-          <GlassCard depth={2}>
-            <div className="p-6">
-              <SectionTitle title="Quick Actions" subtitle="Continue your trading workflow" />
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-                <ActionCard href="/brokers" title="Connect Broker" subtitle="Add or test broker accounts" icon={PlugZap} />
-                <ActionCard href="/backtest" title="Run Backtest" subtitle="Validate strategy performance" icon={BarChart3} />
-                <ActionCard href="/live-trading" title="Deploy Strategy" subtitle="Manage live/paper deployments" icon={Rocket} />
-                <ActionCard href="/reports" title="View Reports" subtitle="Open analytics and summaries" icon={FileText} />
-                <ActionCard href="/pricing" title="Buy Credits / Pricing" subtitle="Upgrade plan or recharge credits" icon={CreditCard} />
-                <ActionCard href="/support-tickets" title="Support Ticket" subtitle="Ask support for help" icon={Clock} />
-              </div>
-            </div>
-          </GlassCard>
+              </>
+            )}
+          </Panel>
         </div>
-      )}
-    </>
+
+        {/* Quick actions */}
+        <Panel>
+          <SectionTitle title="Quick Actions" subtitle="Continue your workflow" />
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            <ActionCard href="/backtest" title="Run Backtest" subtitle="Validate strategy performance" icon={BarChart3} />
+            <ActionCard href="/funded-backtest" title="Funded Backtest" subtitle="Test against challenge rules" icon={TrendingUp} />
+            <ActionCard href="/reports" title="View Reports" subtitle="Open analytics and summaries" icon={FileText} />
+            <ActionCard href="/backtest-history" title="Backtest History" subtitle="Review past runs and reports" icon={History} />
+            <ActionCard href="/pricing" title="Buy Credits / Pricing" subtitle="Upgrade plan or recharge credits" icon={CreditCard} />
+            <ActionCard href="/brokers" title="Connect Broker" subtitle="Add or test broker accounts" icon={PlugZap} locked={!brokersEnabled} />
+            <ActionCard href="/live-trading" title="Deploy Strategy" subtitle="Manage live/paper deployments" icon={Rocket} locked={!liveEnabled} />
+            <ActionCard href="/support-tickets" title="Support Ticket" subtitle="Ask support for help" icon={LifeBuoy} />
+          </div>
+        </Panel>
+      </div>
+    </div>
   );
 }

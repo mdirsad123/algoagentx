@@ -5,8 +5,26 @@ from typing import Annotated
 from app.core.dependencies import get_current_user, get_db
 from app.schemas.users import UserResponse, UserUpdate
 from app.services.user_service import UserService
+from app.services.feature_access import get_feature_states
+from app.utils.api_response import success_response
 
 router = APIRouter(tags=["users"])
+
+
+@router.get("/me/features")
+async def get_current_user_features(
+    current_user: Annotated[dict, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """Effective feature access for the authenticated user (global mode + individual setting).
+
+    Read-only; changed only by admins. Mirrors the backend API gates for ordinary users.
+    """
+    # ``features`` stays a plain boolean map (admin layer AND plan layer), so older clients keep
+    # working; ``states`` explains why a feature is unavailable (upgrade vs. access restricted).
+    payload = await get_feature_states(db, current_user.get("user_id"))
+    return success_response(payload)
+
 
 @router.get("/me", response_model=UserResponse)
 async def get_current_user_profile(

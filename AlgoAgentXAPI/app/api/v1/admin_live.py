@@ -30,6 +30,7 @@ from ...services.live.strategy_runner import run_strategy_for_deployment
 from ...services.live.compatibility_service import run_live_compatibility_check, compatibility_failed
 from ...services.live.broker_sync_service import clamp_live_sync_interval, sync_deployment_broker_state
 from ...services.live.trading_safety import get_platform_trading_settings
+from ...services.live_trading.operations_overview import build_operations_overview
 from .live_common import dump_list, dump_one
 
 router = APIRouter()
@@ -261,6 +262,14 @@ async def _write_admin_action(
         message=f"Admin action {action.replace('_', ' ').lower()}" + (f": {reason}" if reason else ""),
         metadata_json={"admin_user_id": str(admin_user_id), "reason": reason, **(metadata_json or {})},
     ))
+
+
+@router.get("/operations-overview")
+async def get_trading_operations_overview(db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_admin_user)):
+    """Read-only Trading Operations overview built from existing monitoring sources."""
+    data = await build_operations_overview(db)
+    await db.commit()
+    return success_response(data)
 
 
 @router.get("/deployments")

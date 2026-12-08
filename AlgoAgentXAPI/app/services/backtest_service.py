@@ -21,6 +21,17 @@ from ..services.backtest_advanced_filters import apply_advanced_filters, build_f
 from engine.backtest_engine import BacktestParams, BacktestResult, run_backtest_engine
 from .trading.runtime_config_service import resolve_runtime_config, validate_runtime_config
 from .trading.guardrails import validate_backtest_guardrails, RISK_ENGINE_VERSION, PNL_ENGINE_VERSION
+from .trading.cost_model import CostModelError
+from .trading.cost_settings import (
+    COST_MODEL_VERSION,
+    PREVIEW_FINGERPRINT_KEY,
+    PREVIEW_STALE_CODE,
+    normalize_costs_section,
+    resolve_cost_settings,
+    validate_costs_for_execution,
+    validate_costs_section,
+)
+from .market_data.price_basis import resolve_dataset_price_basis
 from ..core.logging_config import get_activity_logger
 
 logger = logging.getLogger(__name__)
@@ -41,6 +52,20 @@ class InvalidDateRangeError(BacktestError):
 
 class StrategyNotFoundError(BacktestError):
     pass
+
+
+@dataclass(frozen=True)
+class PinnedStrategyView:
+    """Read-only view of one verified version of a user-authored strategy.
+
+    Returned instead of the live Strategy row so nothing downstream (runtime config
+    resolution) can read content that changed after the version was pinned.
+    """
+    id: str
+    name: str
+    default_runtime_config: dict[str, Any] | None
+    creation_method: str | None
+    strategy_version: dict[str, Any]
 
 
 @dataclass
@@ -124,6 +149,7 @@ class BacktestService:
         progress_callback=None,
         activity_label: str = "BACKTEST",
         warmup_candles: int = 0,
+        strategy_pin: dict[str, Any] | None = None,
     ) -> BacktestServiceResponse:
         if start_date > end_date:
             raise InvalidDateRangeError(f"Start date {start_date} must not be after end date {end_date}")
@@ -188,7 +214,9 @@ class BacktestService:
                 "No selected-period candles remain after applying advanced filters. Please widen the selected period or filters."
             )
 
-        strategy, strategy_class, strategy_params, strategy_name = await BacktestService._get_strategy_details(db, strategy_id)
+        strategy, strategy_class, strategy_params, strategy_name = await BacktestService._get_strategy_details(
+            db, strategy_id, strategy_pin=strategy_pin,
+        )
         strategy_preset = await BacktestService._get_strategy_preset(db, strategy_preset_id, strategy_id)
         resolved_runtime_config = resolve_runtime_config(
             strategy=strategy,
@@ -217,6 +245,14 @@ class BacktestService:
                 f"Only {warmup_count:,} of {warmup_requested:,} requested warmup candles were available. "
                 "Historical context may differ from a full-history replay."
             )
+        if isinstance(resolved_runtime_config.get("costs"), dict):
+            # Resolve once, validate before execution, and persist the exact settings.
+            resolved_costs = await BacktestService._resolve_costs(
+                db, resolved_runtime_config["costs"], instrument, instrument_spec,
+                timeframe=resolved_timeframe, start_date=start_date, end_date=end_date,
+            )
+            guardrail_warnings.extend(resolved_costs.get("warnings") or [])
+            resolved_runtime_config["costs"] = resolved_costs
         merged_strategy_params = dict(strategy_params or {})
         if isinstance(resolved_runtime_config.get("strategy_params"), dict):
             merged_strategy_params.update(resolved_runtime_config.get("strategy_params") or {})
@@ -294,6 +330,12 @@ class BacktestService:
             "rejected_trade_count": int(getattr(result, "rejected_trade_count", 0) or 0),
             "rejection_reasons": getattr(result, "rejection_reasons", {}) or {},
         })
+        result.summary.setdefault("cost_model", resolved_runtime_config.get("costs") or {"enabled": False, "model_version": COST_MODEL_VERSION})
+        strategy_version = getattr(strategy, "strategy_version", None)
+        if isinstance(strategy_version, dict):
+            # Persisted with the report (professional_summary): which exact verified
+            # version produced these trades. Reproducible from the verification snapshot.
+            result.summary["strategy_version"] = dict(strategy_version)
 
         return BacktestServiceResponse(
             result=result,
@@ -310,6 +352,203 @@ class BacktestService:
             rejected_trade_count=int(getattr(result, "rejected_trade_count", 0) or 0),
             rejection_reasons=getattr(result, "rejection_reasons", {}) or {},
         )
+
+    @staticmethod
+    async def _resolve_costs(
+        db: AsyncSession,
+        costs_section: dict[str, Any],
+        instrument: Instrument | None,
+        instrument_spec: dict[str, Any],
+        *,
+        timeframe: str,
+        start_date: date,
+        end_date: date,
+    ) -> dict[str, Any]:
+        check = await BacktestService.check_trading_costs(
+            db, costs_section, instrument, instrument_spec,
+            timeframe=timeframe, start_date=start_date, end_date=end_date,
+        )
+        if not check["valid"]:
+            raise BacktestError(check["errors"][0])
+        return check["resolved"]
+
+    @staticmethod
+    def trading_costs_fingerprint(
+        resolved: dict[str, Any],
+        instrument: Any,
+        *,
+        timeframe: str,
+        start_date: date,
+        end_date: date,
+        provenance: dict[str, Any] | None,
+    ) -> str:
+        """Hash of everything that decides the executed cost settings.
+
+        Covers the resolved values (including any instrument default applied) and their
+        sources, slippage policy, model version, the effective price basis, the instrument's
+        declared basis, the request scope and the dataset's per-feed provenance. Computed
+        only by the backend.
+        """
+        import hashlib
+        import json
+
+        def num(value: Any) -> Any:
+            return None if value is None else str(Decimal(str(value)).normalize())
+
+        material = {
+            "model_version": resolved.get("model_version"),
+            "price_basis": resolved.get("price_basis"),
+            "spread_price": num(resolved.get("spread_price")),
+            "commission_per_lot_round_turn": num(resolved.get("commission_per_lot_round_turn")),
+            "slippage_price": num(resolved.get("slippage_price")),
+            "slippage_on": resolved.get("slippage_on"),
+            "sources": dict(sorted((resolved.get("sources") or {}).items())),
+            "candle_counts_by_basis": dict(sorted((resolved.get("candle_counts_by_basis") or {}).items())),
+            "provenance": {key: dict(value) for key, value in sorted((provenance or {}).items())},
+            # Instrument defaults that are applied appear above as resolved values with source
+            # INSTRUMENT_DEFAULT; defaults the user overrode cannot change the run, so they are
+            # deliberately not part of the fingerprint.
+            "instrument": {
+                "id": getattr(instrument, "id", None),
+                "historical_price_basis": getattr(instrument, "historical_price_basis", None),
+            },
+            "scope": {"timeframe": str(timeframe or "").strip().lower(), "start": str(start_date), "end": str(end_date)},
+        }
+        return hashlib.sha256(json.dumps(material, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    async def check_trading_costs(
+        db: AsyncSession,
+        costs_section: Any,
+        instrument: Instrument | None,
+        instrument_spec: dict[str, Any] | None,
+        *,
+        timeframe: str,
+        start_date: date,
+        end_date: date,
+    ) -> dict[str, Any]:
+        """Resolve and validate a runtime ``costs`` section exactly as execution does, without raising.
+
+        Shared by Run (through ``_resolve_costs``), the Standard/Funded previews and the
+        pre-queue gates, so a preview can never disagree with the run it quotes.
+        Returns ``{"valid", "errors", "resolved"}``; ``resolved`` carries the effective
+        dataset price basis and the settings that would be executed.
+        """
+        if not isinstance(costs_section, dict):
+            return {"valid": True, "errors": [], "resolved": None}
+        section = normalize_costs_section(costs_section)
+        if not section.get("enabled"):
+            return {"valid": True, "errors": [], "resolved": resolve_cost_settings(section, instrument, price_basis=None)}
+        shape_errors = validate_costs_section(section)
+        if shape_errors:
+            return {"valid": False, "errors": [f"Trading costs cannot be applied: {'; '.join(shape_errors)}"], "resolved": None}
+        if instrument is None:
+            return {"valid": False, "errors": ["Trading costs cannot be applied: instrument not found."], "resolved": None}
+        basis = await resolve_dataset_price_basis(
+            db, instrument=instrument, timeframe=timeframe,
+            start=datetime.combine(start_date, time.min), end=datetime.combine(end_date, time.max),
+        )
+        expected = section.pop(PREVIEW_FINGERPRINT_KEY, None)
+        resolved = resolve_cost_settings(section, instrument, price_basis=basis["price_basis"])
+        resolved["candle_counts_by_basis"] = basis["candle_counts_by_basis"]
+        resolved["fingerprint"] = BacktestService.trading_costs_fingerprint(
+            resolved, instrument, timeframe=timeframe, start_date=start_date, end_date=end_date,
+            provenance=basis.get("provenance"),
+        )
+        if expected is not None and expected != resolved["fingerprint"]:
+            # Settings, price basis or data provenance changed since Preview: never run on them.
+            return {
+                "valid": False,
+                "stale": True,
+                "errors": [
+                    "PREVIEW_STALE: trading-cost settings, the candle price basis or the market data changed "
+                    "since Preview. Run Preview again before running."
+                ],
+                "resolved": resolved,
+            }
+        try:
+            validate_costs_for_execution(resolved, instrument_spec or BacktestService._instrument_to_spec(instrument))
+        except CostModelError as exc:
+            return {"valid": False, "errors": [f"Trading costs cannot be applied: {exc}"], "resolved": resolved}
+        return {"valid": True, "errors": [], "resolved": resolved}
+
+    @staticmethod
+    def preview_gate_error(costs_section: Any, check: dict[str, Any] | None) -> tuple[int, dict[str, Any]] | None:
+        """HTTP status and detail that must block Run, or None.
+
+        Enabled costs require the fingerprint of a current Preview; a mismatch is 409
+        PREVIEW_STALE, invalid settings stay 422 TRADING_COSTS_INVALID.
+        """
+        if check is None or not isinstance(costs_section, dict):
+            return None
+        if check.get("stale"):
+            return 409, {"code": PREVIEW_STALE_CODE, "message": check["errors"][0]}
+        if not check.get("valid", True):
+            return 422, {"code": "TRADING_COSTS_INVALID", "message": check["errors"][0]}
+        enabled = bool((check.get("resolved") or {}).get("enabled"))
+        if enabled and not str(costs_section.get(PREVIEW_FINGERPRINT_KEY) or "").strip():
+            return 409, {
+                "code": PREVIEW_STALE_CODE,
+                "message": "PREVIEW_STALE: trading costs need a current Preview. Run Preview again before running.",
+            }
+        return None
+
+    @staticmethod
+    async def dataset_price_basis_preview(
+        db: AsyncSession,
+        instrument: Instrument | None,
+        *,
+        timeframe: str,
+        start_date: date,
+        end_date: date,
+    ) -> dict[str, Any] | None:
+        """Effective candle price basis for a request that sends no costs section.
+
+        Lets the Studio show the verified basis (and only then offer instrument defaults)
+        without enabling costs. Uses the same resolver as Run. None for non lot-based
+        instruments, which never carry a cost model.
+        """
+        if instrument is None or str(getattr(instrument, "quantity_mode", "") or "").strip().upper() != "LOTS":
+            return None
+        basis = await resolve_dataset_price_basis(
+            db, instrument=instrument, timeframe=timeframe,
+            start=datetime.combine(start_date, time.min), end=datetime.combine(end_date, time.max),
+        )
+        return {
+            "enabled": False,
+            "valid": True,
+            "errors": [],
+            "warnings": [],
+            "price_basis": basis["price_basis"],
+            "candle_counts_by_basis": basis["candle_counts_by_basis"],
+            "spread_price": None,
+            "commission_per_lot_round_turn": None,
+            "slippage_price": None,
+            "slippage_on": None,
+            "sources": {},
+            "model_version": COST_MODEL_VERSION,
+        }
+
+    @staticmethod
+    def trading_costs_preview(check: dict[str, Any]) -> dict[str, Any]:
+        """Client-facing summary of ``check_trading_costs`` for preview responses."""
+        resolved = check.get("resolved") or {}
+        return {
+            "enabled": bool(resolved.get("enabled")) or not check.get("valid", True),
+            "valid": bool(check.get("valid", True)),
+            "errors": list(check.get("errors") or []),
+            "warnings": list(resolved.get("warnings") or []),
+            "price_basis": resolved.get("price_basis"),
+            "candle_counts_by_basis": resolved.get("candle_counts_by_basis") or {},
+            "spread_price": resolved.get("spread_price"),
+            "commission_per_lot_round_turn": resolved.get("commission_per_lot_round_turn"),
+            "slippage_price": resolved.get("slippage_price"),
+            "slippage_on": resolved.get("slippage_on"),
+            "sources": resolved.get("sources") or {},
+            "model_version": resolved.get("model_version") or COST_MODEL_VERSION,
+            # Send back unchanged as runtime_config.costs.preview_fingerprint when running.
+            "fingerprint": resolved.get("fingerprint") if check.get("valid", True) else None,
+        }
 
     @staticmethod
     async def _fetch_market_data(
@@ -414,11 +653,36 @@ class BacktestService:
         return combined, selected_count, len(warmup)
 
     @staticmethod
-    async def _get_strategy_details(db: AsyncSession, strategy_id: str) -> Tuple[Strategy, Any, Dict[str, Any], str]:
+    async def _get_strategy_details(
+        db: AsyncSession, strategy_id: str, strategy_pin: dict[str, Any] | None = None,
+    ) -> Tuple[Strategy, Any, Dict[str, Any], str]:
         strategy = await db.get(Strategy, strategy_id)
         if not strategy:
             raise StrategyNotFoundError(f"Strategy with id {strategy_id} not found")
         params = strategy.parameters if isinstance(strategy.parameters, dict) else None
+        if (isinstance(params, dict) and str(params.get("engine_mode") or "").upper() == "USER_SANDBOX") or getattr(strategy, "creation_method", None):
+            # User-authored code: the exact pinned, verified version, executed only inside
+            # the isolated sandbox child process. Never the live row's current content.
+            from .strategy_sandbox.isolated import make_sandboxed_strategy_class
+            from . import user_strategy_service as user_strategies
+
+            try:
+                pin = strategy_pin if strategy_pin is not None else await user_strategies.current_backtest_pin(db, strategy)
+                snapshot = await user_strategies.resolve_pinned_content(db, strategy, pin)
+            except user_strategies.StrategyVersionError as exc:
+                raise StrategyNotFoundError(str(exc)) from exc
+            strategy_class = make_sandboxed_strategy_class(snapshot["source_code"], str(strategy.name))
+            # Runtime defaults come from the pinned version too (resolve_runtime_config
+            # reads only default_runtime_config from this object).
+            pinned_view = PinnedStrategyView(
+                id=str(strategy.id),
+                name=str(strategy.name),
+                default_runtime_config=snapshot.get("default_runtime_config"),
+                creation_method=snapshot.get("creation_method"),
+                strategy_version=dict(pin),
+            )
+            return pinned_view, strategy_class, dict(snapshot.get("strategy_params") or {}), str(strategy.name)
+
         dynamic_requested = bool(
             isinstance(params, dict)
             and str(params.get("source_code") or "").strip()

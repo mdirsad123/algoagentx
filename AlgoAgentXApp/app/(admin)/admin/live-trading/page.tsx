@@ -8,6 +8,9 @@ import { Button } from "@/components/ui/button";
 import { GlassCard } from "@/components/ui/GlassCard";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { PageShell } from "@/components/ui/PageShell";
+import { GlobalFeatureAccessCard } from "@/components/admin/GlobalFeatureAccessCard";
+import { TradingOperationsOverview } from "@/components/admin/TradingOperationsOverview";
+import { LiveSafetySettingsDialog } from "@/components/admin/live/LiveSafetySettingsDialog";
 import { EmptyState } from "@/components/shared/EmptyState";
 import { useToast } from "@/components/shared/toast";
 import { liveTradingApi } from "@/lib/api/live-trading";
@@ -18,7 +21,7 @@ const date = (value?: string | null) => formatDateTimeIST(value);
 const money = (value: unknown) => Number(value || 0).toLocaleString(undefined, { maximumFractionDigits: 2 });
 
 function StatusBadge({ value }: { value?: string }) {
-  const color = value === "RUNNING" ? "border-lime-400/30 bg-lime-400/20 text-lime-100" : value === "PAUSED" ? "border-yellow-400/30 bg-yellow-400/20 text-yellow-100" : value === "ERROR" ? "border-red-400/30 bg-red-400/20 text-red-100" : "border-purple-300/30 bg-purple-400/20 text-purple-100";
+  const color = value === "RUNNING" ? "border-emerald-400/30 bg-emerald-400/20 text-emerald-100" : value === "PAUSED" ? "border-yellow-400/30 bg-yellow-400/20 text-yellow-100" : value === "ERROR" ? "border-red-400/30 bg-red-400/20 text-red-100" : "border-purple-300/30 bg-purple-400/20 text-purple-100";
   return <Badge className={color}>{value || "—"}</Badge>;
 }
 
@@ -26,7 +29,7 @@ function Metric({ label, value, accent = false }: { label: string; value: string
   return (
     <GlassCard className="p-5" hoverEffect={false}>
       <p className="text-sm text-purple-200">{label}</p>
-      <p className={`mt-2 text-3xl font-bold ${accent ? "text-lime-300" : "text-white"}`}>{value}</p>
+      <p className={`mt-2 text-3xl font-bold ${accent ? "text-emerald-300" : "text-white"}`}>{value}</p>
     </GlassCard>
   );
 }
@@ -37,6 +40,7 @@ export default function AdminLiveTradingPage() {
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [filters, setFilters] = useState<{ status: string; mode: string; instrument: string; timeframe: string }>({ status: "", mode: "", instrument: "", timeframe: "" });
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const rows = data?.rows || [];
   const summary = data?.summary;
 
@@ -53,6 +57,17 @@ export default function AdminLiveTradingPage() {
   };
 
   useEffect(() => { load(); }, []);
+
+  // The retired /admin/live-settings URL redirects here with ?settings=open.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("settings") === "open") {
+      setSettingsOpen(true);
+      params.delete("settings");
+      const query = params.toString();
+      window.history.replaceState(null, "", `${window.location.pathname}${query ? `?${query}` : ""}`);
+    }
+  }, []);
 
   const action = async (row: AdminLiveDeploymentRow, type: "force-pause" | "force-stop") => {
     const reason = window.prompt(`Reason for ${type.replace("-", " ")}?`, "Admin control center action") || "Admin control center action";
@@ -117,8 +132,16 @@ export default function AdminLiveTradingPage() {
       <PageHeader
         title="Admin Live Execution Control Center"
         subtitle="Monitor and control all users' PAPER and MT5 DEMO execution. No live chart here."
-        actions={<div className="flex flex-wrap gap-2"><Link href="/admin/live-settings"><Button variant="outline" className="gap-2 border-red-400/30 bg-red-500/10 text-red-100 hover:bg-red-500/20"><ShieldAlert className="h-4 w-4" />Safety Settings</Button></Link><Button onClick={() => emergencyAction("pause-demo")} className="gap-2 bg-yellow-500 text-slate-950 hover:bg-yellow-400"><Pause className="h-4 w-4" />Pause All Demo</Button><Button onClick={() => emergencyAction("stop-all")} variant="outline" className="gap-2 border-red-400/30 bg-red-500/10 text-red-100 hover:bg-red-500/20"><Square className="h-4 w-4" />Stop All</Button><Button onClick={runnerTick} variant="outline" className="gap-2 border-lime-400/30 bg-lime-500/10 text-lime-100 hover:bg-lime-500/20"><RefreshCw className="h-4 w-4" />Runner Tick</Button><Button onClick={load} variant="outline" className="gap-2 border-white/10 bg-white/5 text-white hover:bg-white/10"><RefreshCw className="h-4 w-4" />Refresh</Button></div>}
+        actions={<div className="flex flex-wrap gap-2"><Button onClick={() => setSettingsOpen(true)} variant="outline" className="gap-2 border-red-400/30 bg-red-500/10 text-red-100 hover:bg-red-500/20"><ShieldAlert className="h-4 w-4" />Safety Settings</Button><Button onClick={() => emergencyAction("pause-demo")} className="gap-2 bg-yellow-500 text-slate-950 hover:bg-yellow-400"><Pause className="h-4 w-4" />Pause All Demo</Button><Button onClick={() => emergencyAction("stop-all")} variant="outline" className="gap-2 border-red-400/30 bg-red-500/10 text-red-100 hover:bg-red-500/20"><Square className="h-4 w-4" />Stop All</Button><Button onClick={runnerTick} variant="outline" className="gap-2 border-emerald-400/30 bg-emerald-500/10 text-emerald-100 hover:bg-emerald-500/20"><RefreshCw className="h-4 w-4" />Runner Tick</Button><Button onClick={load} variant="outline" className="gap-2 border-white/10 bg-white/5 text-white hover:bg-white/10"><RefreshCw className="h-4 w-4" />Refresh</Button></div>}
       />
+
+      <GlobalFeatureAccessCard
+        feature="live_trading"
+        title="Global Live Trading User Access"
+        note="Controls who can open Live Trading in the user workspace. It does not bypass safety settings, strategy or execution approval, risk limits, demo/live restrictions, or Emergency Stop / Pause."
+      />
+
+      <TradingOperationsOverview />
 
       <div className="mb-6 grid grid-cols-1 gap-4 md:grid-cols-4 xl:grid-cols-8">
         <Metric label="Total deployments" value={summary?.total_deployments ?? 0} />
@@ -133,18 +156,18 @@ export default function AdminLiveTradingPage() {
 
       <GlassCard className="mb-6 p-5" hoverEffect={false}>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-5">
-          <select value={filters.status} onChange={(e) => setFilters((prev) => ({ ...prev, status: e.target.value }))} className="rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 text-sm text-white outline-none focus:border-lime-300">
+          <select value={filters.status} onChange={(e) => setFilters((prev) => ({ ...prev, status: e.target.value }))} className="rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 text-sm text-white outline-none focus:border-emerald-300">
             <option value="">All Status</option>
             {(["RUNNING", "PAUSED", "STOPPED", "ERROR", "DRAFT"] as DeploymentStatus[]).map((item) => <option key={item} value={item}>{item}</option>)}
           </select>
-          <select value={filters.mode} onChange={(e) => setFilters((prev) => ({ ...prev, mode: e.target.value }))} className="rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 text-sm text-white outline-none focus:border-lime-300">
+          <select value={filters.mode} onChange={(e) => setFilters((prev) => ({ ...prev, mode: e.target.value }))} className="rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 text-sm text-white outline-none focus:border-emerald-300">
             <option value="">All Modes</option>
             {(["PAPER", "DEMO"] as LiveMode[]).map((item) => <option key={item} value={item}>{item}</option>)}
           </select>
-          <input value={filters.instrument} onChange={(e) => setFilters((prev) => ({ ...prev, instrument: e.target.value }))} placeholder="Instrument" className="rounded-lg border border-white/10 bg-white/10 px-3 py-2 text-sm text-white placeholder:text-purple-300 outline-none focus:border-lime-300" />
-          <input value={filters.timeframe} onChange={(e) => setFilters((prev) => ({ ...prev, timeframe: e.target.value }))} placeholder="Timeframe" className="rounded-lg border border-white/10 bg-white/10 px-3 py-2 text-sm text-white placeholder:text-purple-300 outline-none focus:border-lime-300" />
+          <input value={filters.instrument} onChange={(e) => setFilters((prev) => ({ ...prev, instrument: e.target.value }))} placeholder="Instrument" className="rounded-lg border border-white/10 bg-white/10 px-3 py-2 text-sm text-white placeholder:text-purple-300 outline-none focus:border-emerald-300" />
+          <input value={filters.timeframe} onChange={(e) => setFilters((prev) => ({ ...prev, timeframe: e.target.value }))} placeholder="Timeframe" className="rounded-lg border border-white/10 bg-white/10 px-3 py-2 text-sm text-white placeholder:text-purple-300 outline-none focus:border-emerald-300" />
           <div className="flex gap-2">
-            <Button onClick={load} className="flex-1 bg-lime-500 text-slate-950 hover:bg-lime-400">Apply</Button>
+            <Button onClick={load} className="flex-1 bg-brand-purple text-white hover:bg-brand-violet">Apply</Button>
             {activeFilterCount > 0 && <Button onClick={() => setFilters({ status: "", mode: "", instrument: "", timeframe: "" })} variant="outline" className="border-white/10 bg-white/5 text-white hover:bg-white/10">Clear</Button>}
           </div>
         </div>
@@ -181,7 +204,7 @@ export default function AdminLiveTradingPage() {
                     <td className="px-4 py-4">{row.timeframe}</td>
                     <td className="px-4 py-4"><Badge className="border-cyan-400/30 bg-cyan-400/20 text-cyan-100">{row.mode}</Badge></td>
                     <td className="px-4 py-4"><StatusBadge value={row.status} /></td>
-                    <td className="px-4 py-4">{row.auto_trade_enabled ? "ON" : "OFF"}</td><td className="px-4 py-4"><Badge className={row.auto_runner_enabled ? "border-lime-400/30 bg-lime-400/20 text-lime-100" : "border-slate-400/30 bg-slate-400/20 text-slate-100"}>{row.auto_runner_enabled ? "ON" : "OFF"}</Badge><div className="mt-1 text-xs text-purple-300">{row.runner_stale ? "STALE" : date(row.last_runner_at)}</div></td><td className="px-4 py-4"><Badge className={row.live_sync_enabled ? "border-lime-400/30 bg-lime-400/20 text-lime-100" : "border-slate-400/30 bg-slate-400/20 text-slate-100"}>{row.live_sync_enabled ? "ON" : "OFF"}</Badge></td><td className="px-4 py-4">{row.live_sync_interval_seconds || 10}s</td><td className="px-4 py-4">{date(row.last_live_sync_at || row.last_broker_sync_at)}</td><td className="px-4 py-4">{row.live_sync_error_count || 0}</td>
+                    <td className="px-4 py-4">{row.auto_trade_enabled ? "ON" : "OFF"}</td><td className="px-4 py-4"><Badge className={row.auto_runner_enabled ? "border-emerald-400/30 bg-emerald-400/20 text-emerald-100" : "border-slate-400/30 bg-slate-400/20 text-slate-100"}>{row.auto_runner_enabled ? "ON" : "OFF"}</Badge><div className="mt-1 text-xs text-purple-300">{row.runner_stale ? "STALE" : date(row.last_runner_at)}</div></td><td className="px-4 py-4"><Badge className={row.live_sync_enabled ? "border-emerald-400/30 bg-emerald-400/20 text-emerald-100" : "border-slate-400/30 bg-slate-400/20 text-slate-100"}>{row.live_sync_enabled ? "ON" : "OFF"}</Badge></td><td className="px-4 py-4">{row.live_sync_interval_seconds || 10}s</td><td className="px-4 py-4">{date(row.last_live_sync_at || row.last_broker_sync_at)}</td><td className="px-4 py-4">{row.live_sync_error_count || 0}</td>
                     <td className="px-4 py-4">{date(row.last_signal_at)}</td>
                     <td className="px-4 py-4">{date(row.last_heartbeat_at)}</td>
                     <td className="px-4 py-4">{row.open_positions_count}</td>
@@ -189,7 +212,7 @@ export default function AdminLiveTradingPage() {
                     <td className="px-4 py-4">
                       <div className="flex justify-end gap-2">
                         <Link href={`/admin/live-trading/${row.deployment_id}`}><Button size="sm" variant="outline" className="h-8 gap-1 border-white/10 bg-white/5 text-white hover:bg-white/10"><Eye className="h-3.5 w-3.5" />View</Button></Link>
-                        <Button size="sm" disabled={busyId === row.deployment_id} onClick={() => liveSyncAction(row, !row.live_sync_enabled)} variant="outline" className="h-8 border-lime-400/30 bg-lime-500/10 text-lime-100 hover:bg-lime-500/20">{row.live_sync_enabled ? "Disable Sync" : "Enable Sync"}</Button><Button size="sm" disabled={busyId === row.deployment_id} onClick={() => action(row, "force-pause")} className="h-8 gap-1 bg-yellow-500 text-slate-950 hover:bg-yellow-400"><Pause className="h-3.5 w-3.5" />Pause</Button>
+                        <Button size="sm" disabled={busyId === row.deployment_id} onClick={() => liveSyncAction(row, !row.live_sync_enabled)} variant="outline" className="h-8 border-emerald-400/30 bg-emerald-500/10 text-emerald-100 hover:bg-emerald-500/20">{row.live_sync_enabled ? "Disable Sync" : "Enable Sync"}</Button><Button size="sm" disabled={busyId === row.deployment_id} onClick={() => action(row, "force-pause")} className="h-8 gap-1 bg-yellow-500 text-slate-950 hover:bg-yellow-400"><Pause className="h-3.5 w-3.5" />Pause</Button>
                         <Button size="sm" disabled={busyId === row.deployment_id} onClick={() => action(row, "force-stop")} variant="outline" className="h-8 gap-1 border-red-400/30 bg-red-500/10 text-red-100 hover:bg-red-500/20"><Square className="h-3.5 w-3.5" />Stop</Button>
                       </div>
                     </td>
@@ -200,6 +223,7 @@ export default function AdminLiveTradingPage() {
           </div>
         </GlassCard>
       )}
+      <LiveSafetySettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} onChanged={() => void load()} />
     </PageShell>
   );
 }

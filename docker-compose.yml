@@ -1,6 +1,13 @@
 # AlgoAgentX production-style Docker Compose
 # Place this file at project root beside AlgoAgentXAPI/ and AlgoAgentXApp/
 # Run with: docker compose --env-file .env.prod up -d --build
+#
+# PRODUCTION ONLY. Every service connects to postgres_prod. Development infrastructure lives in
+# docker-compose.dev.yml (separate project). The guard on the api service makes this file refuse to
+# load unless ALGOAGENTX_COMPOSE_STACK=production is set, which only .env.prod defines, so running it
+# with --env-file .env.dev fails loudly instead of pointing a dev command at the production database.
+
+name: algoagentx
 
 services:
   postgres_prod:
@@ -14,6 +21,9 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - default
+      - verify_internal
     ports:
       # Remove this port mapping on production if DB should not be reachable publicly.
       - "127.0.0.1:5432:5432"
@@ -30,6 +40,9 @@ services:
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data
+    networks:
+      - default
+      - verify_internal
     ports:
       - "127.0.0.1:6379:6379"
     healthcheck:
@@ -47,6 +60,7 @@ services:
     env_file:
       - .env.prod
     environment:
+      ALGOAGENTX_COMPOSE_STACK: ${ALGOAGENTX_COMPOSE_STACK:?docker-compose.yml is the PRODUCTION stack - use --env-file .env.prod. For development use docker-compose.dev.yml with .env.dev}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres_prod:5432/${POSTGRES_DB}
       REDIS_URL: redis://redis:6379/0
       REDIS_HOST: redis
@@ -59,6 +73,8 @@ services:
       LIVE_LEGACY_RUNNER_ENABLED: "false"
       # Separate appuser-owned volume; old runtime volumes may be root-owned.
       STRATEGY_SOURCE_EXPORT_DIR: /app/strategy_sources
+      # User strategy verification runs in strategy_verify_worker, never in the API.
+      STRATEGY_VERIFY_EXECUTOR: celery
     depends_on:
       postgres_prod:
         condition: service_healthy
@@ -373,6 +389,7 @@ services:
       - .env.prod
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres_prod:5432/${POSTGRES_DB}
+      SERVICE_ROLE: backtest_worker
       REDIS_URL: redis://redis:6379/0
       LIVE_LEGACY_RUNNER_ENABLED: "false"
     command: ["celery", "-A", "app.backtest_celery.backtest_app", "worker", "--loglevel=info", "--concurrency=1", "--prefetch-multiplier=1", "--max-tasks-per-child=1", "--max-memory-per-child=655360", "--without-gossip", "--without-mingle", "-Q", "backtest", "-n", "backtest@%h"]
@@ -389,6 +406,54 @@ services:
       start_period: 40s
     profiles: ["backtest"]
 
+  # Backtest-compatibility verification of USER-AUTHORED strategies (untrusted code).
+  # - Only DATABASE_URL/REDIS_URL are provided: no env_file, so broker/payment/JWT secrets
+  #   never enter this container. The sandbox child additionally gets a scrubbed env.
+  # - Attached only to an internal network: Postgres + Redis reachable, no internet egress.
+  # - Each check runs in a separate child process with hard rlimits (memory/CPU/files) and a
+  #   wall-clock kill; the container limits below bound the worst case.
+  strategy_verify_worker:
+    build:
+      context: ./AlgoAgentXAPI
+      dockerfile: Dockerfile.prod
+    container_name: algoagentx_strategy_verify_worker
+    restart: unless-stopped
+    mem_limit: ${STRATEGY_VERIFY_MEMORY_LIMIT:-1536m}
+    memswap_limit: ${STRATEGY_VERIFY_MEMORY_LIMIT:-1536m}
+    cpus: ${STRATEGY_VERIFY_CPUS:-1.0}
+    pids_limit: 128
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres_prod:5432/${POSTGRES_DB}
+      SERVICE_ROLE: strategy_verify
+      REDIS_URL: redis://redis:6379/0
+      ENV: production
+      LOG_LEVEL: ERROR
+      STRATEGY_SANDBOX_REQUIRE_RLIMITS: "true"
+      STRATEGY_SANDBOX_MEMORY_MB: ${STRATEGY_SANDBOX_MEMORY_MB:-1024}
+      STRATEGY_VERIFY_TIMEOUT_SECONDS: ${STRATEGY_VERIFY_TIMEOUT_SECONDS:-120}
+      STRATEGY_VERIFY_CPU_SECONDS: ${STRATEGY_VERIFY_CPU_SECONDS:-90}
+    networks:
+      - verify_internal
+    command: ["celery", "-A", "app.backtest_celery.backtest_app", "worker", "--loglevel=info", "--concurrency=1", "--prefetch-multiplier=1", "--max-tasks-per-child=20", "--without-gossip", "--without-mingle", "-Q", "strategy_verify", "-n", "strategy_verify@%h"]
+    depends_on:
+      postgres_prod:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.backtest_celery.backtest_app inspect ping --destination=strategy_verify@$${HOSTNAME} --timeout=5"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
   backtest_dispatcher:
     build:
       context: ./AlgoAgentXAPI
@@ -401,6 +466,7 @@ services:
       - .env.prod
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres_prod:5432/${POSTGRES_DB}
+      SERVICE_ROLE: backtest_dispatcher
       REDIS_URL: redis://redis:6379/0
       LIVE_LEGACY_RUNNER_ENABLED: "false"
     command: ["python", "-m", "app.services.backtest_dispatcher"]
@@ -428,6 +494,7 @@ services:
       - .env.prod
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres_prod:5432/${POSTGRES_DB}
+      SERVICE_ROLE: celery_worker
       REDIS_URL: redis://redis:6379/0
       REDIS_HOST: redis
       REDIS_PORT: 6379
@@ -517,8 +584,15 @@ services:
       - .env.prod
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres_prod:5432/${POSTGRES_DB}
+      SERVICE_ROLE: market_data_history_worker
       REDIS_URL: redis://redis:6379/0
       LIVE_LEGACY_RUNNER_ENABLED: "false"
+      # Not needed for broker-history processing; blanked so env_file values never reach this process.
+      RAZORPAY_KEY_ID: ""
+      RAZORPAY_KEY_SECRET: ""
+      RAZORPAY_WEBHOOK_SECRET: ""
+      JWT_SECRET_KEY: ""
+      JWT_REFRESH_TOKEN_KEY: ""
     command: ["celery", "-A", "app.services.market_data.daily_tasks.celery_app", "worker", "--loglevel=info", "--concurrency=1", "--prefetch-multiplier=1", "--without-gossip", "--without-mingle", "-Q", "market_data_daily", "-n", "market_data_history@%h"]
     depends_on:
       postgres_prod:
@@ -526,9 +600,10 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import pathlib; assert 'market_data_daily' in pathlib.Path('/proc/1/cmdline').read_bytes().decode('utf-8','ignore')"]
-      interval: 45s
-      timeout: 5s
+      # Real liveness: the worker must answer a Celery ping on its own node name.
+      test: ["CMD-SHELL", "celery -A app.services.market_data.daily_tasks.celery_app inspect ping --destination=market_data_history@$${HOSTNAME} --timeout=5"]
+      interval: 60s
+      timeout: 10s
       retries: 3
       start_period: 20s
 
@@ -543,8 +618,15 @@ services:
       - .env.prod
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres_prod:5432/${POSTGRES_DB}
+      SERVICE_ROLE: market_data_history_scheduler
       REDIS_URL: redis://redis:6379/0
       LIVE_LEGACY_RUNNER_ENABLED: "false"
+      # Not needed for broker-history processing; blanked so env_file values never reach this process.
+      RAZORPAY_KEY_ID: ""
+      RAZORPAY_KEY_SECRET: ""
+      RAZORPAY_WEBHOOK_SECRET: ""
+      JWT_SECRET_KEY: ""
+      JWT_REFRESH_TOKEN_KEY: ""
     command: ["celery", "-A", "app.services.market_data.daily_tasks.celery_app", "beat", "--loglevel=info", "--schedule=/tmp/market-data-history-beat.db"]
     depends_on:
       postgres_prod:
@@ -558,6 +640,12 @@ services:
       retries: 3
       start_period: 20s
 
+
+networks:
+  default:
+  # No route to the internet; used by strategy_verify_worker.
+  verify_internal:
+    internal: true
 
 volumes:
   postgres_data:

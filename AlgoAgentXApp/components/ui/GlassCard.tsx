@@ -2,7 +2,7 @@ import React from "react";
 import { cn } from "@/lib/utils";
 
 interface GlassCardProps {
-  children: React.ReactNode;
+  children?: React.ReactNode;
   className?: string;
   hoverEffect?: boolean;
   depth?: 1 | 2 | 3 | 4 | 5;
@@ -19,8 +19,8 @@ export const GlassCard: React.FC<GlassCardProps> = ({
   return (
     <div
       className={cn(
-        "glass-card rounded-2xl border border-white/10 bg-white/[0.05] shadow-xl shadow-purple-950/20 backdrop-blur-xl",
-        hoverEffect && "hover:-translate-y-0.5 hover:border-white/20 hover:bg-white/[0.07] hover:shadow-2xl",
+        "glass-card rounded-2xl",
+        hoverEffect && "hover:border-white/[0.16]",
         floating && "float-glass",
         `depth-${depth}`,
         className

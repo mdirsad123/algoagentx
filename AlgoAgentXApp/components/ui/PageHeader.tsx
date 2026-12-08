@@ -23,18 +23,18 @@ export const PageHeader: React.FC<PageHeaderProps> = ({
   return (
     <div
       className={cn(
-        "rounded-3xl border border-white/10 bg-white/[0.035] px-4 py-4 shadow-xl shadow-purple-950/20 backdrop-blur-xl sm:px-5 sm:py-5",
+        "rounded-2xl border border-white/[0.08] bg-gradient-to-br from-navy-800/90 to-navy-900/80 px-4 py-4 shadow-card sm:px-6 sm:py-5",
         floating && "float-glass",
         className
       )}
     >
       <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
         <div className="min-w-0 space-y-1.5">
-          <h1 className="truncate bg-gradient-to-r from-white via-purple-100 to-fuchsia-200 bg-clip-text text-2xl font-black tracking-tight text-transparent sm:text-3xl">
+          <h1 className="truncate text-2xl font-bold tracking-tight text-white sm:text-[1.75rem]">
             {title}
           </h1>
           {helperText && (
-            <p className="max-w-3xl text-sm leading-6 text-purple-100/75 sm:text-base">
+            <p className="max-w-3xl text-sm leading-6 text-ink-secondary">
               {helperText}
             </p>
           )}

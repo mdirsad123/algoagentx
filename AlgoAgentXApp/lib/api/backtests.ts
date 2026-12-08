@@ -32,6 +32,76 @@ export interface StrategyOption {
   code_attached?: boolean | null;
   codeAttached?: boolean | null;
   parameters?: Record<string, unknown> | null;
+  // Backtest picker metadata (server-computed; never includes source code).
+  strategySource?: StrategySource | null;
+  isMine?: boolean | null;
+  isPublic?: boolean | null;
+  userAuthored?: boolean | null;
+  creationMethod?: string | null;
+  authorName?: string | null;
+  /** Verified content hash of a user-authored strategy; echoed on run to detect edits. */
+  strategyVersion?: string | null;
+  verifiedAt?: string | null;
+}
+
+/** MINE: your own created strategy · COMMUNITY: another user's published strategy ·
+ *  TEMPLATE: platform strategy · PRIVATE: your request-built / assigned strategy. */
+export type StrategySource = "MINE" | "COMMUNITY" | "TEMPLATE" | "PRIVATE";
+
+/** The exact verified version a user-authored strategy backtest executes. */
+export interface StrategyVersionPin {
+  strategy_id: string;
+  content_sha256: string;
+  verification_id: string;
+  contract_version?: string | null;
+  creation_method?: string | null;
+}
+
+/** Resolved cost settings stored with a run (runtime_config.costs / summary.cost_model). */
+export interface CostModelSnapshot {
+  enabled?: boolean;
+  model_version?: string;
+  price_basis?: string | null;
+  spread_price?: number | null;
+  commission_per_lot_round_turn?: number | null;
+  slippage_price?: number | null;
+  slippage_on?: string | null;
+  sources?: Record<string, string>;
+  warnings?: string[];
+  candle_counts_by_basis?: Record<string, number>;
+}
+
+/** Run-level cost totals. Present only for runs that used the cost model. */
+export interface RunCostSummaryFields {
+  gross_pnl?: number | null;
+  total_spread_cost?: number | null;
+  total_commission_cost?: number | null;
+  total_slippage_cost?: number | null;
+  total_costs?: number | null;
+  avg_cost_per_trade?: number | null;
+  costs_pct_of_gross_profit?: number | null;
+  cost_model?: CostModelSnapshot | null;
+}
+
+/** Per-trade cost fields. All null for trades that predate the cost model. */
+export interface TradeCostFields {
+  gross_pnl?: number | null;
+  spread_cost?: number | null;
+  commission_cost?: number | null;
+  slippage_cost?: number | null;
+  total_cost?: number | null;
+  intended_entry_price?: number | null;
+  fill_entry_price?: number | null;
+  intended_exit_price?: number | null;
+  fill_exit_price?: number | null;
+}
+
+/** Preview-time trading-cost check: same resolution and validation as Run. */
+export interface TradingCostsPreview extends CostModelSnapshot {
+  valid: boolean;
+  errors: string[];
+  /** Backend fingerprint of the resolved cost configuration; send back unchanged on Run. */
+  fingerprint?: string | null;
 }
 
 export interface InstrumentOption {
@@ -49,6 +119,12 @@ export interface InstrumentOption {
   lot_step?: number | null;
   min_lot?: number | null;
   is_active?: boolean | null;
+  /** Forex/CFD trading-cost defaults from Market Master (price units / account currency per lot round turn). */
+  default_spread_price?: number | null;
+  commission_per_lot_round_turn?: number | null;
+  default_slippage_price?: number | null;
+  /** Admin-declared candle price basis: BID | MID | ASK | UNKNOWN; null means not declared. */
+  historical_price_basis?: string | null;
 }
 
 export interface RuntimePresetOption {
@@ -109,7 +185,7 @@ export interface BacktestPreviewCoverage {
 }
 
 export interface BacktestConfigResponse {
-  strategies: Array<{ id: string; name: string }>;
+  strategies: Array<Pick<StrategyOption, "id" | "name" | "strategySource" | "isMine" | "isPublic" | "userAuthored" | "creationMethod" | "authorName" | "strategyVersion" | "verifiedAt">>;
   instruments: InstrumentOption[];
   timeframes: string[];
   credits?: {
@@ -126,6 +202,11 @@ export interface BacktestConfigResponse {
   limits?: {
     max_backtests_per_day?: number;
     max_date_range_days?: number;
+    max_concurrent_backtests?: number;
+    daily_backtest_count?: number;
+    active_backtests?: number;
+    daily_resets_at?: string;
+    plan_code?: string;
   };
 }
 
@@ -171,6 +252,12 @@ export interface CostPreviewResponse {
   data_coverage?: BacktestPreviewCoverage;
   advanced_filters?: AdvancedFilterPreview;
   warnings?: string[];
+  /** Present when the request carried runtime_config.costs. */
+  trading_costs?: TradingCostsPreview | null;
+  /** Strategy/version the quote was produced for (pricing itself is strategy-independent). */
+  strategy?: (Pick<StrategyOption, "id" | "name" | "strategySource" | "isMine" | "creationMethod" | "authorName"> & {
+    strategy_version?: StrategyVersionPin | null;
+  }) | null;
   balances?: {
     wallet_balance?: number;
     included_balance?: number;
@@ -206,9 +293,12 @@ export interface BacktestRunPayload {
   advanced_filters?: AdvancedBacktestFilters;
   runtime_config?: Record<string, unknown>;
   strategy_preset_id?: string | null;
+  /** Optional: the verified version the user selected; a changed strategy is rejected (409). */
+  strategy_version?: string | null;
 }
 
 export interface BacktestRunResult {
+  strategy_version?: StrategyVersionPin | null;
   backtest_id?: string;
   strategy_name?: string;
   instrument_symbol?: string;
@@ -326,9 +416,11 @@ export interface BacktestRunResponse {
 }
 
 export interface BacktestDetailResponse {
-  summary: {
+  summary: RunCostSummaryFields & {
     id: string;
     strategy_name?: string;
+    /** Exact verified version that produced this report (user-authored strategies only). */
+    strategy_version?: StrategyVersionPin | null;
     instrument_symbol?: string;
     timeframe?: string;
     net_profit?: number;
@@ -426,7 +518,7 @@ export interface BacktestDetailResponse {
     runtime_config_snapshot?: Record<string, unknown> | string | null;
     instrument_spec_snapshot?: Record<string, unknown> | string | null;
     lifecycle_events?: Array<Record<string, unknown>> | string | null;
-  }>;
+  } & TradeCostFields>;
   equity_curve: Array<{
     timestamp?: string;
     equity?: number;
@@ -482,10 +574,12 @@ export interface TradeChartContextResponse {
   };
 }
 
-export interface BacktestHistoryItem {
+export interface BacktestHistoryItem extends RunCostSummaryFields {
   id: string;
   strategy_id?: string | null;
   strategy_name?: string | null;
+  /** Exact verified version that produced this report (user-authored strategies only). */
+  strategy_version?: StrategyVersionPin | null;
   instrument_id?: number | null;
   instrument_symbol?: string | null;
   timeframe?: string | null;
@@ -546,7 +640,266 @@ export interface BacktestHistoryQuery {
   max_drawdown?: number;
 }
 
+export type BacktestHistoryFilterQuery = Omit<BacktestHistoryQuery, "page" | "page_size">;
+
+export interface BacktestHistoryRunRef {
+  id: string;
+  net_profit: number | null;
+  strategy_name?: string | null;
+  instrument_symbol?: string | null;
+  timeframe?: string | null;
+}
+
+/** Complete filtered history (every page). PnL is per currency and never combined. */
+export interface BacktestHistoryAggregate {
+  total_runs: number;
+  completed_runs: number;
+  status_counts: Record<string, number>;
+  profitable_runs: number;
+  losing_runs: number;
+  avg_return_pct: number | null;
+  avg_drawdown: number | null;
+  avg_win_rate: number | null;
+  total_trades: number;
+  winning_trades: number;
+  losing_trades: number;
+  by_currency: Array<{
+    currency: string;
+    currency_symbol: string;
+    runs: number;
+    net_profit: number;
+    profitable_runs: number;
+    losing_runs: number;
+    best_run: BacktestHistoryRunRef | null;
+    worst_run: BacktestHistoryRunRef | null;
+  }>;
+}
+
+export interface BacktestPnlCalendarDay {
+  /** Asia/Kolkata trading day, yyyy-mm-dd. */
+  date: string;
+  pnl: number;
+  trades: number;
+  winning_trades: number;
+  losing_trades: number;
+  /** Distinct backtests contributing; more than 1 means overlapping runs. */
+  backtests: number;
+}
+
+export interface BacktestPnlCalendar {
+  currency: string;
+  currency_symbol: string;
+  completed_runs: number;
+  summary: {
+    total_pnl: number;
+    trading_days: number;
+    profitable_days: number;
+    losing_days: number;
+    flat_days: number;
+    avg_daily_pnl: number | null;
+    best_day: { date: string; pnl: number } | null;
+    worst_day: { date: string; pnl: number } | null;
+    total_trades: number;
+    winning_trades: number;
+    losing_trades: number;
+    overlapping_days: number;
+  };
+  days: BacktestPnlCalendarDay[];
+}
+
+export interface BacktestHistoryAnalyticsResponse {
+  timezone: string;
+  basis: "aggregated_backtest_results" | string;
+  disclaimer: string;
+  range: { from: string | null; to: string | null };
+  history: BacktestHistoryAggregate;
+  calendars: BacktestPnlCalendar[];
+}
+
+export interface BacktestHistoryDayBreakdown {
+  date: string;
+  timezone: string;
+  currency: string;
+  currency_symbol: string;
+  basis: string;
+  summary: { pnl: number; trades: number; winning_trades: number; losing_trades: number; backtests: number };
+  backtests: Array<{
+    backtest_id: string;
+    strategy_name?: string | null;
+    instrument_symbol?: string | null;
+    timeframe?: string | null;
+    pnl: number;
+    trades: number;
+    winning_trades: number;
+    losing_trades: number;
+  }>;
+  trades: Array<{
+    id: string | null;
+    backtest_id: string;
+    strategy_name?: string | null;
+    instrument_symbol?: string | null;
+    timeframe?: string | null;
+    side?: string | null;
+    entry_time?: string | null;
+    exit_time?: string | null;
+    entry_price?: number | null;
+    exit_price?: number | null;
+    quantity?: number | null;
+    lot_size?: number | null;
+    pnl: number;
+    r_multiple?: number | null;
+    exit_reason?: string | null;
+  }>;
+  truncated: boolean;
+}
+
+// ---------------------------------------------------------------- Backtest AI analysis (Phase 4/5)
+
+export type BacktestAIEvidenceValue = number | string | boolean | null;
+
+export interface BacktestAIEvidence {
+  metric: string;
+  value: BacktestAIEvidenceValue;
+}
+
+export interface BacktestAIFinding {
+  title: string;
+  detail: string;
+  evidence: BacktestAIEvidence[];
+}
+
+export interface BacktestAIWeakness extends BacktestAIFinding {
+  impact: "high" | "medium" | "low";
+}
+
+export interface BacktestAIPattern extends BacktestAIFinding {
+  affected_trades?: number | null;
+}
+
+export interface BacktestAIExperiment {
+  rank: number;
+  hypothesis: string;
+  change_to_test: string;
+  rationale: string;
+  evidence: BacktestAIEvidence[];
+  how_to_test: string;
+  success_criteria: string;
+  risks: string;
+}
+
+export type BacktestAISampleLevel = "too_small" | "insufficient" | "limited" | "adequate";
+
+export interface BacktestAIAnalysisContent {
+  summary: string;
+  strengths: BacktestAIFinding[];
+  weaknesses: BacktestAIWeakness[];
+  worst_patterns: BacktestAIPattern[];
+  improvement_experiments: BacktestAIExperiment[];
+  confidence: "low" | "medium" | "high";
+  confidence_reason: string;
+  model_confidence?: "low" | "medium" | "high";
+  sample_size: { level: BacktestAISampleLevel; trade_count: number; insufficient: boolean; warnings: string[] };
+  validation_plan: string[];
+  data_gaps: string[];
+  verification?: { items_submitted: number; items_dropped_unverified: number };
+  disclaimer: string;
+}
+
+export interface BacktestAIAnalysisRecord {
+  id: string;
+  backtest_id: string;
+  status: "pending" | "completed" | "failed";
+  cached: boolean;
+  regenerated: boolean;
+  prompt_version: string;
+  input_fingerprint: string;
+  provider: string | null;
+  model: string | null;
+  trade_count: number;
+  sample_size_level: BacktestAISampleLevel | null;
+  credits_charged: number;
+  created_at: string | null;
+  completed_at: string | null;
+  is_current?: boolean;
+  analysis: BacktestAIAnalysisContent | null;
+}
+
+export type BacktestAIAccessReason = "PLAN_NOT_ELIGIBLE" | "SUBSCRIPTION_EXPIRED" | "SUBSCRIPTION_CANCELLED" | "SUBSCRIPTION_INACTIVE";
+
+export interface BacktestAIUpgrade {
+  plan_code: string;
+  limit: number;
+  upgrade_url: string;
+}
+
+/** Server-resolved access + monthly allowance (never computed or trusted from the client). */
+export interface BacktestAIFeatureStatus {
+  feature: string;
+  label: string;
+  enabled: boolean;
+  provider_available: boolean;
+  access: boolean;
+  reason: BacktestAIAccessReason | null;
+  current_plan: string | null;
+  subscription_status: string | null;
+  billing_period?: string | null;
+  limit_period: "month" | "day";
+  limit: number;
+  used: number;
+  remaining: number;
+  period_start: string;
+  resets_at: string;
+  recommended_upgrade: BacktestAIUpgrade | null;
+  credits_per_request: number;
+  charging_enabled: boolean;
+  /** Credits are charged only after the monthly plan allowance is used up (AC-1). */
+  charged_after_allowance?: boolean;
+  /** An admin credit rule lets the user keep going beyond the allowance, paying credits. */
+  overage_available?: boolean;
+}
+
+export interface BacktestAIPlanAllowance {
+  plan_code: string;
+  access: boolean;
+  limit: number;
+  configured: boolean;
+}
+
+export interface BacktestAIAnalysisState {
+  backtest_id: string;
+  analysis: BacktestAIAnalysisRecord | null;
+  in_progress: boolean;
+  eligibility: {
+    eligible: boolean;
+    reason: { code: string; message: string } | null;
+    sample_size: { level: BacktestAISampleLevel; trade_count: number; warnings: string[] };
+  };
+  feature: BacktestAIFeatureStatus;
+  /** Monthly allowance per plan from Admin Pricing Master. */
+  plans: BacktestAIPlanAllowance[];
+}
+
 export const backtestsApi = {
+  /** Saved analysis + eligibility + quota. Never triggers a model request. */
+  async getAIAnalysis(backtestId: string): Promise<BacktestAIAnalysisState | undefined> {
+    const response = await axiosInstance.get<ApiEnvelope<BacktestAIAnalysisState> | BacktestAIAnalysisState>(
+      `/api/v1/backtests/${encodeURIComponent(backtestId)}/ai-analysis`,
+      { timeout: HEAVY_API_TIMEOUT_MS },
+    );
+    return unwrap(response.data);
+  },
+
+  /** Generates an analysis (or returns the cached one for identical data). Call only on an explicit user action. */
+  async generateAIAnalysis(backtestId: string, options: { regenerate?: boolean } = {}): Promise<BacktestAIAnalysisRecord | undefined> {
+    const suffix = options.regenerate ? "/regenerate" : "";
+    const response = await axiosInstance.post<ApiEnvelope<BacktestAIAnalysisRecord> | BacktestAIAnalysisRecord>(
+      `/api/v1/backtests/${encodeURIComponent(backtestId)}/ai-analysis${suffix}`,
+      {},
+      { timeout: HEAVY_API_TIMEOUT_MS },
+    );
+    return unwrap(response.data);
+  },
+
   async downloadExport(backtestId: string, format: "excel" | "pdf", options?: { mode?: "executive" | "full_audit" }): Promise<Blob> {
     const response = await axiosInstance.get(`/api/v1/backtests/${backtestId}/export/${format}`, {
       responseType: "blob",
@@ -637,6 +990,8 @@ export const backtestsApi = {
     end_date: string;
     capital?: number;
     advanced_filters?: AdvancedBacktestFilters;
+    /** Sent so the backend validates runtime_config.costs exactly as Run will. */
+    runtime_config?: Record<string, unknown>;
   }): Promise<CostPreviewResponse> {
     const response = await axiosInstance.post<ApiEnvelope<CostPreviewResponse> | CostPreviewResponse>(
       "/api/v1/backtests/cost-preview",
@@ -705,6 +1060,26 @@ export const backtestsApi = {
       equity_curve: [],
       pnl_calendar: [],
     }) as BacktestDetailResponse;
+  },
+
+  async getHistoryAnalytics(
+    params: BacktestHistoryFilterQuery & { calendar_from?: string; calendar_to?: string } = {},
+  ): Promise<BacktestHistoryAnalyticsResponse | undefined> {
+    const response = await axiosInstance.get<ApiEnvelope<BacktestHistoryAnalyticsResponse> | BacktestHistoryAnalyticsResponse>(
+      "/api/v1/backtests/history/analytics",
+      { params, timeout: HEAVY_API_TIMEOUT_MS },
+    );
+    return unwrap(response.data);
+  },
+
+  async getHistoryDayBreakdown(
+    params: BacktestHistoryFilterQuery & { date: string; currency: string },
+  ): Promise<BacktestHistoryDayBreakdown | undefined> {
+    const response = await axiosInstance.get<ApiEnvelope<BacktestHistoryDayBreakdown> | BacktestHistoryDayBreakdown>(
+      "/api/v1/backtests/history/analytics/day",
+      { params, timeout: HEAVY_API_TIMEOUT_MS },
+    );
+    return unwrap(response.data);
   },
 
   async getHistory(params: BacktestHistoryQuery = {}): Promise<BacktestHistoryResponse> {

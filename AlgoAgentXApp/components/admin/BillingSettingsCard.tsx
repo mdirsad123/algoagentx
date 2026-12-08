@@ -20,6 +20,7 @@ interface BillingSettings {
     crypto: boolean;
   };
   live_trading_requires_subscription: boolean;
+  custom_topup: { enabled: boolean; credits_per_usd: number; min_usd: number; max_usd: number };
 }
 
 const DEFAULT_SETTINGS: BillingSettings = {
@@ -32,6 +33,7 @@ const DEFAULT_SETTINGS: BillingSettings = {
     crypto: true,
   },
   live_trading_requires_subscription: true,
+  custom_topup: { enabled: true, credits_per_usd: 10, min_usd: 5, max_usd: 1000 },
 };
 
 const unwrap = <T,>(payload: any): T => (payload?.success ? payload.data : payload) as T;
@@ -44,7 +46,7 @@ function ToggleRow({ label, checked, onChange }: { label: string; checked: boole
         type="checkbox"
         checked={checked}
         onChange={(event) => onChange(event.target.checked)}
-        className="h-5 w-5 shrink-0 accent-fuchsia-500"
+        className="h-5 w-5 shrink-0 accent-violet-500"
       />
     </label>
   );
@@ -60,7 +62,7 @@ export default function BillingSettingsCard() {
       setLoading(true);
       const response = await axiosInstance.get("/api/v1/admin/billing/settings");
       const data = unwrap<BillingSettings>(response.data);
-      setSettings({ ...DEFAULT_SETTINGS, ...(data || {}), payment_methods: { ...DEFAULT_SETTINGS.payment_methods, ...(data?.payment_methods || {}) } });
+      setSettings({ ...DEFAULT_SETTINGS, ...(data || {}), payment_methods: { ...DEFAULT_SETTINGS.payment_methods, ...(data?.payment_methods || {}) }, custom_topup: { ...DEFAULT_SETTINGS.custom_topup, ...(data?.custom_topup || {}) } });
     } catch (error: any) {
       toast.error(error?.message || "Failed to load billing settings");
     } finally {
@@ -79,6 +81,10 @@ export default function BillingSettingsCard() {
 
     if (inrRate <= 0) return toast.error("INR conversion rate must be greater than 0");
     if (gst < 0 || gst > 50) return toast.error("GST percent must be between 0 and 50");
+    const ct = settings.custom_topup;
+    if (ct.credits_per_usd <= 0) return toast.error("Credits per USD must be greater than 0");
+    if (ct.min_usd < 5) return toast.error("Custom top-up minimum must be at least $5");
+    if (ct.max_usd < ct.min_usd) return toast.error("Custom top-up maximum must be at least the minimum");
     if (!methods.razorpay_upi && !methods.card && !methods.crypto) {
       return toast.error("At least one payment method must remain enabled");
     }
@@ -91,9 +97,10 @@ export default function BillingSettingsCard() {
         gst_percent: gst,
         payment_methods: methods,
         live_trading_requires_subscription: settings.live_trading_requires_subscription,
+        custom_topup: ct,
       });
       const data = unwrap<BillingSettings>(response.data);
-      setSettings({ ...DEFAULT_SETTINGS, ...(data || {}), payment_methods: { ...DEFAULT_SETTINGS.payment_methods, ...(data?.payment_methods || {}) } });
+      setSettings({ ...DEFAULT_SETTINGS, ...(data || {}), payment_methods: { ...DEFAULT_SETTINGS.payment_methods, ...(data?.payment_methods || {}) }, custom_topup: { ...DEFAULT_SETTINGS.custom_topup, ...(data?.custom_topup || {}) } });
       toast.success("Billing settings saved");
     } catch (error: any) {
       toast.error(error?.message || "Failed to save billing settings");
@@ -170,6 +177,50 @@ export default function BillingSettingsCard() {
           </div>
 
 
+          <div className="space-y-3 rounded-xl border border-border/50 bg-card/20 p-3">
+            <ToggleRow
+              label="Allow custom wallet top-up (USD amount)"
+              checked={settings.custom_topup.enabled}
+              onChange={(value) => setSettings((prev) => ({ ...prev, custom_topup: { ...prev.custom_topup, enabled: value } }))}
+            />
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <label className="space-y-1 text-sm text-muted-foreground">
+              <span>Credits per $1</span>
+              <Input
+                type="number"
+                min={0}
+                step="1"
+                value={settings.custom_topup.credits_per_usd}
+                onChange={(event) => setSettings((prev) => ({ ...prev, custom_topup: { ...prev.custom_topup, credits_per_usd: Number(event.target.value || 0) } }))}
+                className="rounded-xl border-border/50 bg-card/20 text-foreground"
+              />
+            </label>
+            <label className="space-y-1 text-sm text-muted-foreground">
+              <span>Minimum USD (≥ 5)</span>
+              <Input
+                type="number"
+                min={0}
+                step="0.01"
+                value={settings.custom_topup.min_usd}
+                onChange={(event) => setSettings((prev) => ({ ...prev, custom_topup: { ...prev.custom_topup, min_usd: Number(event.target.value || 0) } }))}
+                className="rounded-xl border-border/50 bg-card/20 text-foreground"
+              />
+            </label>
+            <label className="space-y-1 text-sm text-muted-foreground">
+              <span>Maximum USD</span>
+              <Input
+                type="number"
+                min={0}
+                step="0.01"
+                value={settings.custom_topup.max_usd}
+                onChange={(event) => setSettings((prev) => ({ ...prev, custom_topup: { ...prev.custom_topup, max_usd: Number(event.target.value || 0) } }))}
+                className="rounded-xl border-border/50 bg-card/20 text-foreground"
+              />
+            </label>
+            </div>
+            <p className="text-xs text-muted-foreground">Credits = floor(USD × credits per $1). Validated server-side; credited only after a verified payment.</p>
+          </div>
+
           <ToggleRow
             label="Require active subscription for live trading"
             checked={settings.live_trading_requires_subscription !== false}
@@ -180,7 +231,7 @@ export default function BillingSettingsCard() {
             type="button"
             onClick={() => void save()}
             disabled={saving}
-            className="w-full rounded-2xl bg-gradient-to-r from-emerald-500 via-teal-500 to-blue-500 py-5 text-white shadow-xl shadow-emerald-950/30"
+            className="w-full rounded-2xl bg-gradient-to-r from-brand-purple to-brand-violet py-5 text-white shadow-xl shadow-glow"
           >
             <Save className="mr-2 h-4 w-4" />
             {saving ? "Saving billing settings..." : "Save billing settings"}

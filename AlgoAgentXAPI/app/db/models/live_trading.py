@@ -1,7 +1,7 @@
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
 from sqlalchemy.orm import relationship
-from sqlalchemy.sql import func
+from sqlalchemy.sql import func, text
 
 from ..base import Base
 
@@ -662,6 +662,11 @@ class AdminLiveAction(Base):
 
 class PlatformTradingSettings(Base):
     __tablename__ = "platform_trading_settings"
+    # Singleton: a unique index on a constant expression allows at most ONE row, so concurrent API
+    # and worker processes can never create a second settings row (and a second kill switch).
+    __table_args__ = (
+        Index("uq_platform_trading_settings_singleton", text("(true)"), unique=True),
+    )
 
     id = Column(PG_UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
     paper_trading_enabled = Column(Boolean, nullable=False, server_default="true")

@@ -96,7 +96,7 @@ function ToggleRow({ label, checked, onChange, description }: { label: string; c
   return (
     <label className="flex cursor-pointer items-center justify-between gap-4 rounded-2xl border border-white/10 bg-white/[0.06] p-4 text-sm text-purple-100/85 transition hover:bg-white/10">
       <span><span className="block font-medium text-white/90">{label}</span>{description && <span className="mt-0.5 block text-xs text-purple-100/55">{description}</span>}</span>
-      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} className="h-5 w-5 shrink-0 accent-fuchsia-500" />
+      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} className="h-5 w-5 shrink-0 accent-violet-500" />
     </label>
   );
 }
@@ -198,14 +198,14 @@ export default function SettingsClient({ admin = false }: { admin?: boolean }) {
 
             <GlassCard className="rounded-3xl border border-white/10 p-6 hover:scale-100">
               <div className="mb-5 flex items-center justify-between">
-                <div><h3 className="flex items-center gap-2 text-lg font-semibold text-white"><KeyRound className="h-5 w-5 text-fuchsia-300" />Security</h3><p className="mt-1 text-sm text-purple-100/65">Change password safely with current password verification.</p></div>
+                <div><h3 className="flex items-center gap-2 text-lg font-semibold text-white"><KeyRound className="h-5 w-5 text-purple-300" />Security</h3><p className="mt-1 text-sm text-purple-100/65">Change password safely with current password verification.</p></div>
                 <Button type="button" variant="outline" onClick={() => setShowPassword((v) => !v)} className="rounded-xl border-white/15 bg-white/5 text-white hover:bg-white/10 hover:text-white">{showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}</Button>
               </div>
               <div className="space-y-4">
                 <div className="space-y-2"><Label className="text-purple-100/80">Current password</Label><Input type={passwordType} value={password.current_password} onChange={(e) => setPassword((p) => ({ ...p, current_password: e.target.value }))} placeholder="Current password" className="border-white/10 bg-white/10 text-white placeholder:text-purple-100/40" /></div>
                 <div className="space-y-2"><Label className="text-purple-100/80">New password</Label><Input type={passwordType} value={password.new_password} onChange={(e) => setPassword((p) => ({ ...p, new_password: e.target.value }))} placeholder="At least 8 characters" className="border-white/10 bg-white/10 text-white placeholder:text-purple-100/40" /></div>
                 <div className="space-y-2"><Label className="text-purple-100/80">Confirm new password</Label><Input type={passwordType} value={password.confirm_password} onChange={(e) => setPassword((p) => ({ ...p, confirm_password: e.target.value }))} placeholder="Confirm new password" className="border-white/10 bg-white/10 text-white placeholder:text-purple-100/40" /></div>
-                <Button onClick={changePassword} disabled={savingPassword} className="w-full rounded-xl bg-gradient-to-r from-fuchsia-500 to-blue-500 text-white shadow-lg shadow-fuchsia-950/30">{savingPassword ? "Updating..." : "Update password"}</Button>
+                <Button onClick={changePassword} disabled={savingPassword} className="w-full rounded-xl bg-gradient-to-r from-brand-purple to-brand-violet text-white shadow-lg shadow-black/30">{savingPassword ? "Updating..." : "Update password"}</Button>
               </div>
             </GlassCard>
 
@@ -224,7 +224,7 @@ export default function SettingsClient({ admin = false }: { admin?: boolean }) {
 
           <div className="space-y-6">
             <GlassCard className="rounded-3xl border border-white/10 p-6 hover:scale-100">
-              <h3 className="flex items-center gap-2 text-lg font-semibold text-white"><BellRing className="h-5 w-5 text-fuchsia-300" />In-app notification preferences</h3>
+              <h3 className="flex items-center gap-2 text-lg font-semibold text-white"><BellRing className="h-5 w-5 text-purple-300" />In-app notification preferences</h3>
               <div className="mt-5 grid gap-3 md:grid-cols-2">
                 {Object.entries(notificationLabels).map(([key, label]) => <ToggleRow key={key} label={label} checked={!!settings.notifications[key]} onChange={(v) => updateToggle("notifications", key, v)} />)}
               </div>
@@ -249,7 +249,7 @@ export default function SettingsClient({ admin = false }: { admin?: boolean }) {
                 <div className="mt-5 grid gap-3">
                   {Object.entries(safetyLabels).map(([key, label]) => <ToggleRow key={key} label={label} checked={!!settings.safety[key]} onChange={(v) => updateToggle("safety", key, v)} />)}
                 </div>
-                <button onClick={() => window.location.assign("/live-trading")} className="mt-4 text-sm font-medium text-fuchsia-200 hover:text-white">Open advanced live trading controls →</button>
+                <button onClick={() => window.location.assign("/live-trading")} className="mt-4 text-sm font-medium text-purple-200 hover:text-white">Open advanced live trading controls →</button>
               </GlassCard>
             )}
 
@@ -262,7 +262,7 @@ export default function SettingsClient({ admin = false }: { admin?: boolean }) {
               </GlassCard>
             )}
 
-            <Button onClick={saveSettings} disabled={savingPreferences} className="w-full rounded-2xl bg-gradient-to-r from-fuchsia-500 to-blue-500 py-6 text-white shadow-xl shadow-fuchsia-950/30"><Save className="mr-2 h-5 w-5" />{savingPreferences ? "Saving settings..." : "Save all preferences"}</Button>
+            <Button onClick={saveSettings} disabled={savingPreferences} className="w-full rounded-2xl bg-gradient-to-r from-brand-purple to-brand-violet py-6 text-white shadow-xl shadow-black/30"><Save className="mr-2 h-5 w-5" />{savingPreferences ? "Saving settings..." : "Save all preferences"}</Button>
           </div>
         </div>
       )}

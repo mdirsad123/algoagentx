@@ -28,23 +28,35 @@ def _selected_ctrader_account(row: BrokerAccount | None) -> dict | None:
     return selected if isinstance(selected, dict) else None
 
 
+_PLATFORM_DEFAULTS = dict(
+    paper_trading_enabled=True,
+    demo_trading_enabled=True,
+    live_trading_enabled=False,
+    global_kill_switch=False,
+    broker_auto_sync_enabled=True,
+    min_broker_sync_interval_seconds=5,
+    default_broker_sync_interval_seconds=10,
+    max_broker_sync_interval_seconds=300,
+)
+
+
 async def get_platform_trading_settings(db: AsyncSession) -> PlatformTradingSettings:
+    """Return THE platform settings row, creating it atomically on first use.
+
+    The table is a singleton (unique index ``uq_platform_trading_settings_singleton``). A missing
+    row is created with ``INSERT ... ON CONFLICT DO NOTHING``: when API and worker processes race,
+    PostgreSQL makes the loser wait for the winner's transaction and then insert nothing, so both
+    read the same single row. The old read-then-insert could create duplicates.
+    """
     row = (await db.execute(select(PlatformTradingSettings).limit(1))).scalar_one_or_none()
     if row is not None:
         return row
-    row = PlatformTradingSettings(
-        paper_trading_enabled=True,
-        demo_trading_enabled=True,
-        live_trading_enabled=False,
-        global_kill_switch=False,
-        broker_auto_sync_enabled=True,
-        min_broker_sync_interval_seconds=5,
-        default_broker_sync_interval_seconds=10,
-        max_broker_sync_interval_seconds=300,
-    )
-    db.add(row)
-    await db.flush()
-    return row
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    await db.execute(pg_insert(PlatformTradingSettings).values(**_PLATFORM_DEFAULTS).on_conflict_do_nothing())
+    return (await db.execute(
+        select(PlatformTradingSettings).limit(1).execution_options(populate_existing=True)
+    )).scalar_one()
 
 
 def day_start_utc() -> datetime:
@@ -62,11 +74,44 @@ async def write_live_log(db: AsyncSession, deployment: StrategyDeployment, event
     ))
 
 
-async def check_platform_mode_allowed(db: AsyncSession, mode: str) -> SafetyDecision:
+KILL_SWITCH_ON_REASON = "Global kill switch is ON. Trading execution is paused for all deployments."
+KILL_SWITCH_UNVERIFIED_REASON = "Global kill switch state could not be verified. New orders are blocked until it can be read."
+
+
+async def read_kill_switch_state(db: AsyncSession) -> bool:
+    """Read the committed kill-switch flag from the database, bypassing the session cache.
+
+    ``populate_existing`` refreshes an already-loaded settings row, so a long-lived worker session
+    cannot act on a stale OFF value after an admin has switched it ON. No row means the platform
+    default (OFF). Database errors propagate: callers must treat them as "cannot verify".
+    """
+    value = (await db.execute(
+        select(PlatformTradingSettings.global_kill_switch)
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )).scalar_one_or_none()
+    return bool(value) if value is not None else False
+
+
+async def check_new_order_gate(db: AsyncSession) -> SafetyDecision:
+    """Fail-safe gate for NEW order submissions: blocked when ON or when the state is unreadable."""
+    try:
+        if await read_kill_switch_state(db):
+            return SafetyDecision(False, KILL_SWITCH_ON_REASON)
+    except Exception:  # noqa: BLE001 - any failure to verify must block new risk
+        return SafetyDecision(False, KILL_SWITCH_UNVERIFIED_REASON)
+    return SafetyDecision(True)
+
+
+async def check_platform_mode_allowed(db: AsyncSession, mode: str, *, risk_reducing: bool = False) -> SafetyDecision:
+    """Platform-wide gate. ``risk_reducing`` (an EXIT of an open position) is never stopped by the
+    kill switch: the switch blocks new orders only, it must not trap existing exposure."""
+    if not risk_reducing:
+        gate = await check_new_order_gate(db)
+        if not gate.allowed:
+            return gate
     settings = await get_platform_trading_settings(db)
     mode = (mode or "").upper()
-    if settings.global_kill_switch:
-        return SafetyDecision(False, "Global kill switch is ON. Trading execution is paused for all deployments.")
     # LIVE is not globally blocked here. Provider-specific LIVE switches and approval checks run in the approval/execution gate.
     if mode == "PAPER" and not settings.paper_trading_enabled:
         return SafetyDecision(False, "Paper trading is disabled by platform trading settings.")
@@ -96,8 +141,21 @@ async def check_global_order_limits(db: AsyncSession, deployment: StrategyDeploy
     return SafetyDecision(True)
 
 
-async def check_execution_safety(db: AsyncSession, deployment: StrategyDeployment, signal: Optional[LiveSignal] = None) -> SafetyDecision:
-    mode_check = await check_platform_mode_allowed(db, deployment.mode)
+async def check_execution_safety(
+    db: AsyncSession,
+    deployment: StrategyDeployment,
+    signal: Optional[LiveSignal] = None,
+    *,
+    reversal_close_only: bool = False,
+) -> SafetyDecision:
+    """``reversal_close_only`` is set by the execution engine ONLY for a BUY/SELL that has opposite
+    exposure to flatten while the kill switch is ON: its close legs may run, and the engine's
+    pre-entry gate (``check_new_order_gate``) still refuses the new entry. Every other check here
+    (deployment status, auto-trade, broker connection, platform mode flags, order caps) applies."""
+    risk_reducing = reversal_close_only or (
+        signal is not None and str(getattr(signal, "signal_type", "") or "").upper() == "EXIT"
+    )
+    mode_check = await check_platform_mode_allowed(db, deployment.mode, risk_reducing=risk_reducing)
     if not mode_check.allowed:
         return mode_check
     if deployment.status != "RUNNING":

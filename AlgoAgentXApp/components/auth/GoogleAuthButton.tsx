@@ -45,13 +45,27 @@ export default function GoogleAuthButton({ rememberMe = false, className = '' }:
                 credential: response.credential,
                 remember_me: rememberMe,
               })
-              const { access_token, user } = res.data
-              setAuthSession(access_token, user, { rememberMe })
-              axiosInstance.defaults.headers['Authorization'] = `Bearer ${access_token}`
+              if (res.data?.requires_otp) {
+                // Admin accounts: Google is only the first factor; the email OTP is required.
+                window.sessionStorage.setItem('algoagentx_admin_otp_challenge', JSON.stringify({
+                  otp_session_id: res.data.otp_session_id,
+                  email: 'your admin email',
+                  remember_me: false,
+                  resend_cooldown_seconds: Number(res.data?.resend_cooldown_seconds || 60),
+                  created_at: Date.now(),
+                }))
+                showToast(res.data?.message || 'OTP sent to admin email', 'success')
+                router.push('/auth/admin-login?otp=1')
+                return
+              }
+              // Session is an HttpOnly cookie set by the API; keep display data + CSRF only.
+              const { user, csrf_token, remember_me } = res.data
+              setAuthSession(user, { csrfToken: csrf_token, rememberMe: Boolean(remember_me) })
               showToast('Google login successful!', 'success')
               router.push(user?.role === 'admin' ? '/admin/dashboard' : '/dashboard')
             } catch (error: any) {
-              showToast(error?.response?.data?.detail || error?.message || 'Google login failed', 'error')
+              const detail = error?.response?.data?.detail
+              showToast((typeof detail === 'string' && detail) || detail?.message || error?.message || 'Google login failed', 'error')
             } finally {
               setLoading(false)
             }

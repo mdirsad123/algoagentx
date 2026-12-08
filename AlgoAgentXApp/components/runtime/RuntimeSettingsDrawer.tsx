@@ -35,7 +35,7 @@ export function RuntimeSettingsDrawer(props: Props) {
   if (!props.open) return null;
   return <div className="fixed inset-0 z-[120] flex items-stretch justify-end bg-black/55 backdrop-blur-sm">
     <button type="button" aria-label="Close strategy settings overlay" className="absolute inset-0 cursor-default" onClick={props.onClose} />
-    <aside className="relative z-[121] flex h-[100dvh] w-full max-w-[min(48rem,calc(100vw-0.75rem))] flex-col overflow-hidden border-l border-border/60 bg-[#211042]/95 shadow-2xl backdrop-blur-xl sm:max-w-3xl">
+    <aside className="relative z-[121] flex h-[100dvh] w-full max-w-[min(48rem,calc(100vw-0.75rem))] flex-col overflow-hidden border-l border-border/60 bg-navy-800/95 shadow-2xl backdrop-blur-xl sm:max-w-3xl">
       <div className="flex items-start justify-between gap-3 border-b border-border/50 px-3 py-3 sm:px-5 sm:py-4">
         <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h2 className="text-lg font-semibold text-foreground sm:text-xl">{props.title || "Strategy Runtime Settings"}</h2>{props.badgeLabel && <Badge className="border-primary/50 bg-primary/20 text-primary-foreground">{props.badgeLabel}</Badge>}</div><p className="mt-1 text-sm text-muted-foreground">{props.subtitle || "Configure risk, SL/TP, execution and dynamic strategy inputs."}</p></div>
         <Button type="button" variant="ghost" size="sm" className="rounded-xl" onClick={props.onClose}><X className="h-5 w-5" /></Button>

@@ -1,0 +1,98 @@
+[
+  {
+    "id": "faq-what-is-backtesting",
+    "title": "What is backtesting and why should I do it?",
+    "url": "/#faq",
+    "tags": ["backtest", "basics"],
+    "approved": true,
+    "body": "Backtesting runs a strategy's rules against historical market data to show how it would have behaved. It helps you understand win rate, drawdown and risk before any capital is involved. Past performance does not guarantee future results."
+  },
+  {
+    "id": "faq-which-strategies",
+    "title": "Which strategies can I backtest?",
+    "url": "/#faq",
+    "tags": ["backtest", "strategies"],
+    "approved": true,
+    "body": "Any strategy published in the strategy library, plus your own strategies once they have passed verification. You can also submit a custom strategy request from your dashboard."
+  },
+  {
+    "id": "faq-markets-timeframes",
+    "title": "Which markets and timeframes are supported?",
+    "url": "/#faq",
+    "tags": ["markets", "instruments", "timeframes"],
+    "approved": true,
+    "body": "The Supported Markets section lists the instruments and timeframes currently enabled for backtesting. The list is maintained by the platform team and reflects live configuration."
+  },
+  {
+    "id": "faq-credits",
+    "title": "How do credits work?",
+    "url": "/credits",
+    "tags": ["credits", "billing", "backtest cost"],
+    "approved": true,
+    "body": "Each backtest consumes credits based on its size, such as timeframe and date range. The exact cost is shown before you run a test. Subscription plans include credits, and top-ups are available from the Credits page."
+  },
+  {
+    "id": "faq-plans",
+    "title": "What is the difference between Free, Monthly and Yearly plans?",
+    "url": "/pricing",
+    "tags": ["plans", "subscription", "pricing", "upgrade"],
+    "approved": true,
+    "body": "The Free plan lets you explore the platform. Monthly and Yearly plans include more credits and higher limits. Current prices, included credits and plan limits (such as daily backtests and maximum date range) are shown on the Pricing page. If you hit a plan limit, the message you see names the limit; upgrading to a plan with a higher limit removes it."
+  },
+  {
+    "id": "faq-broker-live-access",
+    "title": "Is broker integration or live trading available to every account?",
+    "url": "/#faq",
+    "tags": ["broker", "live trading", "access", "permission"],
+    "approved": true,
+    "body": "No. Broker integration and live trading are restricted features, enabled only for eligible accounts that are individually authorized by an administrator. They are not part of standard plans. If a broker, alerts or live trading page says the feature is not available for your account, contact support through a support ticket to ask about eligibility."
+  },
+  {
+    "id": "kb-support-tickets",
+    "title": "How do I contact human support (support tickets)?",
+    "url": "/support-tickets",
+    "tags": ["support", "ticket", "contact", "human", "help"],
+    "approved": true,
+    "body": "Open the Support Tickets page and create a ticket with a subject, a category (for example Technical, Billing, Broker, Live Trading, Backtest or Strategy) and a description of the problem. You can attach files of type JPG, PNG, WEBP, PDF, TXT, CSV, XLSX, DOCX or ZIP, up to 10 MB each. You receive a notification when the support team replies. You can reply to your ticket at any time; replying to a closed ticket reopens it. Accounts on plans with priority or dedicated support have their tickets queued at a higher priority. No specific response time is guaranteed."
+  },
+  {
+    "id": "kb-support-ai-assistant",
+    "title": "What can the AlgoAgentX Support Assistant do?",
+    "url": "/support-tickets",
+    "tags": ["assistant", "ai", "support", "privacy", "escalate"],
+    "approved": true,
+    "body": "The Support Assistant answers questions using AlgoAgentX help articles and documentation only, and shows the articles it used. It cannot see your account, trades, broker connections, payments or other private data, and it cannot place or change orders, change your plan, issue refunds or perform any account action. If it cannot find a reliable answer, it offers to hand the conversation to the human support team: with your explicit consent it creates a support ticket containing the conversation. Your assistant conversations are private to you and are deleted automatically after 90 days without activity; you can also delete a conversation yourself at any time. Do not share passwords, one-time codes, API keys or card numbers in the chat."
+  },
+  {
+    "id": "kb-email-verification",
+    "title": "I did not receive my email verification link",
+    "url": "/auth/verify-email",
+    "tags": ["email", "verification", "signup", "account", "login"],
+    "approved": true,
+    "body": "New accounts must verify their email address before signing in. The verification link is valid for 24 hours. If it has expired or did not arrive, request a new link from the verification page; check your spam or junk folder first. To prevent abuse, only a few verification emails can be requested per hour, so wait before requesting again if you reach the limit."
+  },
+  {
+    "id": "kb-password-reset",
+    "title": "How do I reset my password?",
+    "url": "/auth/forgot-password",
+    "tags": ["password", "reset", "forgot", "login", "account"],
+    "approved": true,
+    "body": "Use the Forgot Password page and enter your account email. If the account exists, you receive a reset link that is valid for 30 minutes and can be used once. Only a few reset emails can be requested per hour. After a password reset, you are signed out of your other sessions and need to sign in again."
+  },
+  {
+    "id": "kb-login-locked",
+    "title": "I am told I have made too many sign-in attempts",
+    "url": "/auth/login",
+    "tags": ["login", "sign in", "locked", "too many attempts", "rate limit"],
+    "approved": true,
+    "body": "After repeated failed sign-in attempts, sign-in is temporarily blocked for that account to protect it. Wait about 15 minutes and try again, or reset your password from the Forgot Password page. If your account has been deactivated, you will see a message saying so; contact support through a support ticket in that case."
+  },
+  {
+    "id": "kb-strategy-verification",
+    "title": "Why must my own strategy be verified before I can backtest it?",
+    "url": "/strategies",
+    "tags": ["strategy", "verification", "custom strategy", "upload", "python"],
+    "approved": true,
+    "body": "Strategies you write or upload run inside a restricted sandbox. Before a custom strategy can be backtested, it is verified to check that it follows the strategy contract (one class with a generate() method that returns a Position column) and only uses allowed imports and Python features. If verification fails, the error tells you what to fix. The Strategy Authoring Guide explains the contract, allowed imports, warm-up and common compatibility errors."
+  }
+]

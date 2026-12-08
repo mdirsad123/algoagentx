@@ -179,7 +179,7 @@ export default function StrategyRefinementPage() {
             <p className="mt-2 max-w-3xl text-sm text-muted-foreground">Original strategy stays unchanged. Admin will review this as a new V2 refinement request.</p>
           </div>
           <div className="flex flex-wrap gap-2">
-            <Badge className="border-primary/30 bg-primary/10 text-primary">{visibility}</Badge>
+            <Badge className="border-primary/30 bg-primary/10 text-violet-300">{visibility}</Badge>
             {[strategy?.market || parameters.market, strategy?.timeframe || parameters.timeframe, strategy?.strategyType || strategy?.strategy_type || parameters.strategy_type]
               .filter(Boolean)
               .map((item) => (
@@ -232,7 +232,7 @@ export default function StrategyRefinementPage() {
 
         <div className={sectionCardClass}>
           <div className="flex items-center gap-2">
-            <ImageIcon className="h-4 w-4 text-primary" />
+            <ImageIcon className="h-4 w-4 text-violet-300" />
             <h3 className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">Screenshots</h3>
           </div>
           <p className="mt-2 text-sm text-muted-foreground">Optional but recommended. Maximum 6 images, PNG/JPG/WEBP, 5 MB each.</p>

@@ -2,6 +2,8 @@ import { getApiBaseUrl } from "@/lib/api-base";
 import axiosInstance from "@/lib/axios";
 import { HEAVY_API_TIMEOUT_MS } from "@/lib/api-timeouts";
 import type {
+  LiveApprovalRequestPayload,
+  LiveTradingApproval,
   BrokerAccount,
   LiveMode,
   BrokerAccountPayload,
@@ -27,6 +29,9 @@ import type {
   RunStrategyResponse,
   PlatformTradingSettings,
   PlatformTradingSettingsPayload,
+  KillSwitchActionPayload,
+  KillSwitchStatus,
+  TradingOperationsOverview,
   BrokerProvider,
   BrokerProviderPayload,
   LiveSyncStatus,
@@ -630,8 +635,19 @@ export const liveTradingApi = {
     return unwrap(response.data);
   },
 
-  async setKillSwitch(enabled: boolean): Promise<PlatformTradingSettings> {
-    const response = await axiosInstance.post<Envelope<PlatformTradingSettings>>(`/api/v1/admin/live-settings/kill-switch/${enabled ? "on" : "off"}`);
+  // Requires a typed confirmation, a reason and a recent admin MFA sign-in; every change is audited.
+  async setKillSwitch(enabled: boolean, payload: KillSwitchActionPayload): Promise<PlatformTradingSettings & { kill_switch: KillSwitchStatus }> {
+    const response = await axiosInstance.post<Envelope<PlatformTradingSettings & { kill_switch: KillSwitchStatus }>>(`/api/v1/admin/live-settings/kill-switch/${enabled ? "on" : "off"}`, payload);
+    return unwrap(response.data);
+  },
+
+  async getKillSwitchStatus(limit = 10): Promise<KillSwitchStatus> {
+    const response = await axiosInstance.get<Envelope<KillSwitchStatus>>("/api/v1/admin/live-settings/kill-switch", { params: { limit } });
+    return unwrap(response.data);
+  },
+
+  async getTradingOperationsOverview(): Promise<TradingOperationsOverview> {
+    const response = await axiosInstance.get<Envelope<TradingOperationsOverview>>("/api/v1/admin/live/operations-overview");
     return unwrap(response.data);
   },
 
@@ -642,6 +658,37 @@ export const liveTradingApi = {
 
   async pauseAllDemoLive(): Promise<{ affected: number }> {
     const response = await axiosInstance.post<Envelope<{ affected: number }>>("/api/v1/admin/live-trading/pause-all-demo");
+    return unwrap(response.data);
+  },
+
+  // Per-broker live approvals (backend app/api/v1/live_approvals.py, mounted at /live-approvals
+  // and /admin/live-approvals when enabled in the API router).
+  async listLiveApprovals(): Promise<LiveTradingApproval[]> {
+    const response = await axiosInstance.get<Envelope<LiveTradingApproval[]>>("/api/v1/live-approvals");
+    return toArray<LiveTradingApproval>(unwrap(response.data));
+  },
+
+  async requestLiveApproval(payload: LiveApprovalRequestPayload): Promise<LiveTradingApproval> {
+    const response = await axiosInstance.post<Envelope<LiveTradingApproval>>("/api/v1/live-approvals/request", payload);
+    return unwrap(response.data);
+  },
+
+  async adminListLiveApprovals(status?: string): Promise<LiveTradingApproval[]> {
+    const response = await axiosInstance.get<Envelope<LiveTradingApproval[]>>("/api/v1/admin/live-approvals", {
+      params: status ? { status } : undefined,
+    });
+    return toArray<LiveTradingApproval>(unwrap(response.data));
+  },
+
+  async adminDecideLiveApproval(
+    approvalId: string,
+    action: "approve" | "reject" | "revoke",
+    payload: Record<string, unknown>,
+  ): Promise<LiveTradingApproval> {
+    const response = await axiosInstance.post<Envelope<LiveTradingApproval>>(
+      `/api/v1/admin/live-approvals/${encodeURIComponent(approvalId)}/${action}`,
+      payload,
+    );
     return unwrap(response.data);
   },
 

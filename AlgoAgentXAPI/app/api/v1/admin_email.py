@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.dependencies import get_current_user, get_db
+from app.core.dependencies import get_admin_user, get_db
 from app.services import email_service
 
 router = APIRouter()
@@ -20,7 +20,7 @@ class TestEmailRequest(BaseModel):
 
 
 @router.get("/settings/status")
-async def email_settings_status(current_user: dict = Depends(get_current_user)):
+async def email_settings_status(current_user: dict = Depends(get_admin_user)):
     _require_admin(current_user)
     status = email_service.smtp_status()
     username = getattr(email_service, "_smtp_username")()
@@ -29,7 +29,7 @@ async def email_settings_status(current_user: dict = Depends(get_current_user)):
 
 
 @router.post("/test")
-async def send_test_email(payload: TestEmailRequest, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def send_test_email(payload: TestEmailRequest, current_user: dict = Depends(get_admin_user), db: AsyncSession = Depends(get_db)):
     _require_admin(current_user)
     html = email_service.build_notification_html(
         "AlgoAgentX test email",

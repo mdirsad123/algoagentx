@@ -49,31 +49,43 @@ def _should_log_activity_request(method: str, path: str, now: float) -> bool:
     return True
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    """Middleware to add security headers to all responses."""
-    
+    """Security headers on every response; API responses are never cached."""
+
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         response = await call_next(request)
-        
-        # Add security headers
+
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
-        response.headers["X-XSS-Protection"] = "1; mode=block"
+        # The legacy XSS auditor is itself exploitable; modern guidance is to disable it.
+        response.headers["X-XSS-Protection"] = "0"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        
-        # Add HSTS for production and staging
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
+        response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        response.headers["Cross-Origin-Resource-Policy"] = "same-site"
+
+        path = request.url.path or ""
+        if path.startswith("/api/") and "cache-control" not in {k.lower() for k in response.headers.keys()}:
+            # Authenticated, per-user data: never store in browser or shared caches.
+            response.headers["Cache-Control"] = "no-store, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+        if path.startswith("/api/v1/auth/"):
+            response.headers["Cache-Control"] = "no-store, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+
         if settings.is_production or settings.is_staging:
-            hsts_value = f"max-age={settings.hsts_max_age}"
-            if settings.hsts_include_subdomains:
-                hsts_value += "; includeSubDomains"
-            if settings.hsts_preload:
-                hsts_value += "; preload"
-            response.headers["Strict-Transport-Security"] = hsts_value
-        
-        # Add CSP (Content Security Policy) - basic implementation
-        if settings.is_production or settings.is_staging:
-            csp_value = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self';"
-            response.headers["Content-Security-Policy"] = csp_value
-        
+            if request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https":
+                hsts_value = f"max-age={settings.hsts_max_age}"
+                if settings.hsts_include_subdomains:
+                    hsts_value += "; includeSubDomains"
+                if settings.hsts_preload:
+                    hsts_value += "; preload"
+                response.headers["Strict-Transport-Security"] = hsts_value
+
+        # The API serves JSON/files only: nothing it returns should run script or be framed.
+        if not path.startswith(("/docs", "/redoc", "/openapi.json")):
+            response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+
         return response
 
 

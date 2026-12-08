@@ -291,6 +291,8 @@ def test_deferred_skip_is_recorded_once_with_reason(monkeypatch):
 
     async def no_prior(db, key): return None
     monkeypatch.setattr(ee, '_existing_order_for_client_id', no_prior)
+    async def gate_open(db): return SimpleNamespace(allowed=True, reason=None)
+    monkeypatch.setattr(ee, 'check_new_order_gate', gate_open)  # AC-4A kill-switch gate (FakeDB has no row)
     dep, sig = deployment(), signal()
     primary = SimpleNamespace(id=uuid4(), signal_id=SIGNAL_ID, symbol='NAS100.X',
                               created_at=datetime.now(timezone.utc) - timedelta(seconds=20),

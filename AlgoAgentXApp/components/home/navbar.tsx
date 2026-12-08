@@ -46,15 +46,15 @@ export default function HomeNavbar() {
               href={item.url}
               className={`${
                 pathname === item.url
-                  ? "inline-flex items-center justify-center py-2.5 text-primary border-b-2 border-primary group"
+                  ? "inline-flex items-center justify-center py-2.5 text-violet-300 border-b-2 border-primary group"
                   : "inline-flex items-center justify-center py-2.5 border-b-2 border-transparent  rounded-t-lg text-opacity-80 hover:text-opacity-100 hover:border-muted-foreground/30 group"
               }`}
             >
               <item.icon
                 className={`${
                   pathname === item.url
-                    ? "w-4 h-4 me-2 text-primary"
-                    : "w-4 h-4 me-2 text-gray-400 group-hover:text-gray-500 dark:text-gray-500 dark:group-hover:text-gray-300"
+                    ? "w-4 h-4 me-2 text-violet-300"
+                    : "w-4 h-4 me-2 text-gray-400 group-hover:text-gray-500 dark:text-ink-muted dark:group-hover:text-gray-300"
                 }`}
               />
               {/* {t(`dashboard.${item.id}` as keyof typeof defineLocale)} */}

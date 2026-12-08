@@ -24,6 +24,9 @@ class User(Base):
     last_login_at = Column(DateTime(timezone=True), nullable=True)
     last_login_provider = Column(String(50), nullable=True)
     failed_login_count = Column(Integer, nullable=False, default=0, server_default="0")
+    # Bumped to revoke every session at once (password reset/change, role change,
+    # deactivation). Sessions carry the value they were issued with (claim "sv").
+    session_version = Column(Integer, nullable=False, default=0, server_default="0")
 
 
     # Relationships

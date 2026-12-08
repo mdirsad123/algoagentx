@@ -2,10 +2,11 @@
 Jobs API for background task management with Redis fallback support.
 """
 
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List, Optional
-from ...core.dependencies import get_current_user, get_db
+from ...core.dependencies import get_admin_user, get_current_user, get_db
 from ...services.job_service import JobService
 from ...core.redis_manager import redis_manager
 from ...tasks import cleanup_old_jobs_task
@@ -95,7 +96,7 @@ async def cleanup_old_jobs(
     batch_size: int = 100,
     background_tasks: BackgroundTasks = None,
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(get_admin_user)
 ):
     """
     Clean up old job records to prevent database bloat.
@@ -106,10 +107,11 @@ async def cleanup_old_jobs(
         batch_size: Number of records to delete in each batch (default: 100)
         background_tasks: FastAPI background tasks for async cleanup
     """
-    # Check if user has admin privileges (you may need to implement this check)
-    # For now, we'll allow it for any authenticated user, but in production
-    # you should restrict this to admin users only
-    
+    # Admin only (get_admin_user). It previously accepted any authenticated user,
+    # letting anyone purge every user's job history. Keep a minimum retention.
+    if days_to_keep < 7:
+        raise HTTPException(status_code=400, detail="days_to_keep must be at least 7")
+
     if background_tasks:
         # Run cleanup in background
         background_tasks.add_task(
@@ -140,7 +142,7 @@ async def cleanup_old_jobs(
 @router.get("/system/status")
 async def get_system_status(
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(get_admin_user)
 ):
     """
     Get system status including Redis availability and job queue health.
@@ -189,7 +191,7 @@ async def get_system_status(
             "by_status": job_stats
         },
         "fallback_mode": not (is_celery_available() and redis_manager.is_available),
-        "timestamp": "2026-02-06T20:38:00Z"  # Would be current time in production
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
 

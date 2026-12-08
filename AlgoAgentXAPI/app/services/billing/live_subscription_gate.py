@@ -92,14 +92,52 @@ async def get_active_paid_subscription(db: AsyncSession, user_id: str) -> tuple[
     return row[0], row[1]
 
 
+async def _live_plan_state(db: AsyncSession, user_id: str) -> dict[str, Any]:
+    """Whether the user's active plan includes Live Trading (central plan entitlements)."""
+    from app.services.subscriptions.entitlements import (
+        ENT_LIVE_TRADING,
+        get_user_entitlements,
+        minimum_plan_for,
+    )
+
+    entitlements = await get_user_entitlements(db, user_id)
+    return {
+        "plan_code": entitlements.plan_code,
+        "subscription_active": entitlements.subscription_active,
+        "plan_includes_live": bool(entitlements.subscription_active and entitlements.allows(ENT_LIVE_TRADING)),
+        "required_plan": await minimum_plan_for(db, ENT_LIVE_TRADING),
+    }
+
+
+def _plan_title(code: str | None) -> str:
+    return str(code or "").strip().title() or "Pro"
+
+
 async def build_live_trading_access_status(db: AsyncSession, user_id: str) -> dict[str, Any]:
     requires_subscription = await live_trading_requires_subscription(db)
     recommended_coupon = await get_recommended_coupon_code(db)
     # Always resolve paid-subscription state because Funded / Prop Live Trading
     # is subscriber-only even if an admin later relaxes the generic live gate.
     sub, plan = await get_active_paid_subscription(db, user_id)
-    allowed = (not requires_subscription) or bool(sub)
-    funded_allowed = bool(sub)
+    plan_state = await _live_plan_state(db, user_id)
+    # An active paid plan is not enough: the plan itself must include Live Trading
+    # (e.g. BASIC includes Brokers and Alerts, but not Live Trading).
+    eligible = bool(sub) and plan_state["plan_includes_live"]
+    allowed = (not requires_subscription) or eligible
+    funded_allowed = eligible
+    required_plan = plan_state["required_plan"]
+    if allowed:
+        code = None
+        message = "Live trading access enabled"
+    elif sub:
+        code = "UPGRADE_REQUIRED"
+        message = (
+            f"Your {_plan_title(plan_state['plan_code'])} plan does not include Live Trading. "
+            f"Upgrade to {_plan_title(required_plan)} or higher to deploy live strategies."
+        )
+    else:
+        code = "SUBSCRIPTION_REQUIRED"
+        message = f"An active {_plan_title(required_plan)}, Premium or Ultimate subscription is required to deploy live strategies."
     subscription_payload = None if not sub else {
         "id": str(sub.id),
         "status": sub.status,
@@ -107,31 +145,42 @@ async def build_live_trading_access_status(db: AsyncSession, user_id: str) -> di
         "billing_period": getattr(plan, "billing_period", None),
         "end_at": sub.end_at.isoformat() if sub.end_at else None,
     }
+    funded_message = (
+        "Funded / Prop Live Trading access enabled"
+        if funded_allowed
+        else f"An active {_plan_title(required_plan)} or higher subscription is required for Funded / Prop Live Trading."
+    )
     return {
         "allowed": allowed,
         "requires_subscription": requires_subscription,
-        "code": None if allowed else "SUBSCRIPTION_REQUIRED",
-        "message": "Live trading access enabled" if allowed else "Active subscription required to deploy live strategies.",
+        "code": code,
+        "message": message,
+        "current_plan": plan_state["plan_code"],
+        "required_plan": required_plan,
+        "upgrade_url": "/pricing",
         "recommended_coupon": recommended_coupon,
         "subscription": subscription_payload,
         "funded_live": {
             "allowed": funded_allowed,
             "requires_subscription": True,
-            "code": None if funded_allowed else "FUNDED_LIVE_SUBSCRIPTION_REQUIRED",
-            "message": "Funded / Prop Live Trading access enabled" if funded_allowed else "Active paid subscription required for Funded / Prop Live Trading.",
+            "code": None if funded_allowed else ("FUNDED_LIVE_UPGRADE_REQUIRED" if sub else "FUNDED_LIVE_SUBSCRIPTION_REQUIRED"),
+            "message": funded_message,
             "subscription": subscription_payload,
         },
     }
 
 
 async def require_active_paid_subscription_for_funded_live_trading(db: AsyncSession, user_id: str) -> None:
-    sub, _plan = await get_active_paid_subscription(db, user_id)
-    if sub is not None:
+    status = await build_live_trading_access_status(db, user_id)
+    funded = status.get("funded_live") or {}
+    if funded.get("allowed"):
         return
     raise HTTPException(status_code=402, detail={
-        "code": "FUNDED_LIVE_SUBSCRIPTION_REQUIRED",
-        "message": "Active paid subscription required for Funded / Prop Live Trading.",
-        "recommended_coupon": await get_recommended_coupon_code(db),
+        "code": funded.get("code") or "FUNDED_LIVE_SUBSCRIPTION_REQUIRED",
+        "message": funded.get("message") or "Active paid subscription required for Funded / Prop Live Trading.",
+        "required_plan": status.get("required_plan"),
+        "upgrade_url": "/pricing",
+        "recommended_coupon": status.get("recommended_coupon"),
     })
 
 
@@ -140,7 +189,10 @@ async def require_active_subscription_for_live_trading(db: AsyncSession, user_id
     if status.get("allowed"):
         return
     raise HTTPException(status_code=402, detail={
-        "code": "SUBSCRIPTION_REQUIRED",
-        "message": "Active subscription required to deploy live strategies.",
+        "code": status.get("code") or "SUBSCRIPTION_REQUIRED",
+        "message": status.get("message") or "Active subscription required to deploy live strategies.",
+        "current_plan": status.get("current_plan"),
+        "required_plan": status.get("required_plan"),
+        "upgrade_url": "/pricing",
         "recommended_coupon": status.get("recommended_coupon"),
     })

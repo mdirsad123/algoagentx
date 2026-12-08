@@ -24,6 +24,8 @@ from ...db.models import (
     UserSubscription,
 )
 from ...services.subscriptions import SubscriptionLifecycleService, SubscriptionLifecycleState
+from ...services.credits.starter_credits import SOURCE_FREE_ACTIVATION, ensure_starter_credits
+from ...services.subscriptions.entitlements import classify_plan_change, plan_rank, resolve_plan_features
 from ...utils.api_response import success_response
 from ...services.billing.coupon_service import record_coupon_redemption
 
@@ -143,7 +145,10 @@ def _serialize_plan(row: Plan) -> dict:
         "price_usd": _price_usd_from_plan(row),
         "price_inr": int(row.price_inr or 0),
         "included_credits": int(row.included_credits or 0),
-        "features": row.features or {},
+        # Effective entitlements (stored values over central plan defaults), so pricing pages,
+        # checkout and the backend enforcement all read the same numbers.
+        "features": resolve_plan_features(code, row.features or {}),
+        "rank": plan_rank(code),
         "is_active": bool(row.is_active),
         "plan_key": _plan_key(code, period),
     }
@@ -437,6 +442,24 @@ async def _activate_or_refill_subscription(
         db.add(subscription)
         await db.flush()
 
+    try:
+        from ...services.notification_service import NotificationService
+
+        await NotificationService.create_notification_safely(
+            db,
+            str(user_id),
+            f"{str(plan.code).title()} subscription active",
+            f"Payment verified. Your {str(plan.code).title()} plan is active until {subscription.end_at.date().isoformat()}. "
+            "Paused live deployments are not resumed automatically: start them again to re-run approvals and safety checks.",
+            "SUBSCRIPTION",
+            severity="success",
+            entity_type="subscription_lifecycle",
+            entity_id=f"activated:{payment.id}",
+            action_url="/pricing",
+            send_email=False,
+        )
+    except Exception:
+        pass
     payment.subscription_id = str(subscription.id)
     payment.plan_id = plan.id
     payment.plan_code = str(plan.code)
@@ -462,7 +485,11 @@ def _serialize_subscription(sub: UserSubscription | None, plan: Plan | None = No
         "end_at": sub.end_at.isoformat() if sub.end_at else None,
         "renews": bool(sub.renews),
         "razorpay_subscription_id": sub.razorpay_subscription_id,
-        "included_credits_total": int(sub.included_credits_total or getattr(plan, "included_credits", 0) or 0),
+        "included_credits_total": int(
+            sub.included_credits_total
+            if sub.included_credits_total is not None
+            else (getattr(plan, "included_credits", 0) or 0)
+        ),
         "included_credits_remaining": int(sub.included_credits_remaining or 0),
         "next_credit_refill_at": sub.next_credit_refill_at.isoformat() if sub.next_credit_refill_at else None,
         "next_refill_reset_at": sub.next_credit_refill_at.isoformat() if sub.next_credit_refill_at else None,
@@ -544,10 +571,13 @@ async def get_available_plans(db: AsyncSession = Depends(get_db)):
         "yearly": [p for p in plans if p["billing_period"] == "YEARLY"],
         "paid": [p for p in plans if p["code"] != "FREE"],
     }
-    grouped["free"] = sorted(grouped["free"], key=lambda item: int(item.get("price_inr") or 0))
-    grouped["monthly"] = sorted(grouped["monthly"], key=lambda item: int(item.get("price_inr") or 0))
-    grouped["yearly"] = sorted(grouped["yearly"], key=lambda item: int(item.get("price_inr") or 0))
-    grouped["paid"] = sorted(grouped["paid"], key=lambda item: (item.get("billing_period", ""), int(item.get("price_inr") or 0)))
+    def _order(item: dict) -> tuple:
+        return (int(item.get("rank") or 0), float(item.get("price_usd") or 0))
+
+    grouped["free"] = sorted(grouped["free"], key=_order)
+    grouped["monthly"] = sorted(grouped["monthly"], key=_order)
+    grouped["yearly"] = sorted(grouped["yearly"], key=_order)
+    grouped["paid"] = sorted(grouped["paid"], key=lambda item: (item.get("billing_period", ""), *_order(item)))
     return success_response(grouped)
 
 
@@ -618,6 +648,14 @@ async def upgrade_subscription_compat(
             await db.commit()
             return success_response(_serialize_subscription(active_sub, free_plan), "Already on free plan")
 
+    # The FREE allocation is a one-time starter grant (wallet credits, idempotent per
+    # user), never a per-activation refill. Previously every re-activation of a
+    # cancelled/expired FREE subscription reset included credits to the full FREE
+    # allowance, so cancel -> activate FREE could mint unlimited free credits.
+    # Evaluate the grant before the subscription row changes so a user's earlier
+    # FREE history is detected (they get a zero-amount marker, not a second grant).
+    starter = await ensure_starter_credits(db, user_id, source=SOURCE_FREE_ACTIVATION)
+
     now = _now_utc()
     existing_latest = await _get_latest_subscription(db, user_id)
     if existing_latest and str(getattr(existing_latest, "status", "")).upper() in {
@@ -637,8 +675,8 @@ async def upgrade_subscription_compat(
         sub.plan_code_snapshot = str(free_plan.code)
         sub.billing_period_snapshot = str(free_plan.billing_period)
         sub.plan_price_inr = int(free_plan.price_inr or 0)
-        sub.included_credits_total = int(free_plan.included_credits or 0)
-        sub.included_credits_remaining = int(free_plan.included_credits or 0)
+        sub.included_credits_total = 0
+        sub.included_credits_remaining = 0
         sub.last_credit_refill_at = now
         sub.next_credit_refill_at = _next_refill_at(now, str(free_plan.billing_period or "MONTHLY"))
         sub.last_refill_cycle_key = None
@@ -655,8 +693,8 @@ async def upgrade_subscription_compat(
             plan_code_snapshot=str(free_plan.code),
             billing_period_snapshot=str(free_plan.billing_period),
             plan_price_inr=int(free_plan.price_inr or 0),
-            included_credits_total=int(free_plan.included_credits or 0),
-            included_credits_remaining=int(free_plan.included_credits or 0),
+            included_credits_total=0,
+            included_credits_remaining=0,
             last_credit_refill_at=now,
             next_credit_refill_at=_next_refill_at(now, str(free_plan.billing_period or "MONTHLY")),
             source_payment_id=None,
@@ -666,7 +704,13 @@ async def upgrade_subscription_compat(
     await db.flush()
     await db.commit()
     await db.refresh(sub)
-    return success_response(_serialize_subscription(sub, free_plan), "Free subscription activated")
+    data = _serialize_subscription(sub, free_plan) or {}
+    data["starter_credits"] = {
+        "granted": starter.granted,
+        "amount": starter.amount if starter.granted else 0,
+        "already_provisioned": starter.already_provisioned or not starter.granted,
+    }
+    return success_response(data, "Free subscription activated")
 
 
 @router.get("/razorpay/config")
@@ -709,6 +753,9 @@ async def create_subscription_checkout(
     ).scalars().first()
     if not plan:
         raise HTTPException(status_code=404, detail="Plan not found")
+    plan_change = await classify_plan_change(db, user_id, str(plan.code), _normalize_billing_period(plan.billing_period))
+    if not plan_change.get("allowed", True):
+        raise HTTPException(status_code=409, detail={"code": "DOWNGRADE_AT_RENEWAL", **plan_change})
     if int(plan.price_inr or 0) <= 0:
         raise HTTPException(status_code=400, detail="Selected plan does not require paid checkout")
 
@@ -1006,10 +1053,22 @@ async def cancel_subscription(
     if not sub:
         raise HTTPException(status_code=404, detail="Subscription not found")
 
+    now = _now_utc()
+    is_paid = str(sub.plan_code_snapshot or "").upper() not in {"", "FREE"}
+    if is_paid and str(sub.status or "").upper() in {"ACTIVE", "TRIAL", "TRIALING"} and sub.end_at and sub.end_at > now:
+        # The period is already paid for (one-time order, no mandate to cancel): keep access
+        # until it ends and simply do not renew. The lifecycle sweep expires it at end_at.
+        sub.renews = False
+        await db.commit()
+        return success_response(
+            {"id": str(sub.id), "status": sub.status, "renews": False, "cancel_at_period_end": True,
+             "access_until": sub.end_at.isoformat()},
+            f"Renewal cancelled. Your plan stays active until {sub.end_at.date().isoformat()}.",
+        )
     sub.status = "CANCELED"
     sub.renews = False
     await db.commit()
-    return success_response({"id": str(sub.id), "status": sub.status}, "Subscription canceled successfully")
+    return success_response({"id": str(sub.id), "status": sub.status, "cancel_at_period_end": False}, "Subscription canceled successfully")
 
 
 @router.post("/razorpay/webhook")
@@ -1162,8 +1221,12 @@ async def razorpay_subscription_webhook(
             await db.commit()
             return success_response({"event": event, "status": "failed"}, "Plan metadata missing")
 
+        # Checkout metadata carries the exact charged amount (coupons/tax) and the
+        # coupon to record. It was previously referenced here without being loaded,
+        # so every captured subscription webhook raised NameError and rolled back.
+        checkout_metadata = await _billing_order_metadata(db, payment.billing_order_id)
         fetched_amount = int(entity.get("amount") or 0)
-        expected_amount = int(payment.amount_inr or 0) * 100
+        expected_amount = _expected_payment_paise(payment, checkout_metadata)
         if fetched_amount != expected_amount:
             payment.status = "FAILED"
             payment.failure_reason = "amount_mismatch"

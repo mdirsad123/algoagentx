@@ -1,7 +1,8 @@
 "use client";
 
+import { PlanUsageNotice } from "@/components/feature-access/PlanUsageNotice";
 import { useEffect, useMemo, useState } from "react";
-import { Check, CheckCircle2, ChevronsUpDown, CircleAlert, Edit3, Loader2, Pause, Play, RefreshCw, Send, Trash2, WifiOff } from "lucide-react";
+import { BellRing, Check, CheckCircle2, ChevronsUpDown, CircleAlert, Edit3, Loader2, Pause, Play, RefreshCw, Send, Trash2, WifiOff } from "lucide-react";
 import { PageShell } from "@/components/ui/PageShell";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { GlassCard } from "@/components/ui/GlassCard";
@@ -21,8 +22,8 @@ import { useToast } from "@/components/shared/toast";
 import type { AlertEvent, AlertHealth, AlertPayload, AlertType, PriceAlert, TelegramChannel, WhatsAppChannel } from "@/types/alerts";
 import type { BrokerAccount, BrokerSymbol, MarketInstrument } from "@/types/live-trading";
 
-const alertSelectTriggerClass = "mt-2 border-white/20 bg-[#241044]/95 text-white shadow-sm hover:bg-[#2d1554] focus:ring-violet-400/60";
-const alertSelectContentClass = "z-[150] border-white/20 bg-[#241044] text-white shadow-2xl";
+const alertSelectTriggerClass = "mt-2 border-white/20 bg-navy-800/95 text-white shadow-sm hover:bg-navy-800 focus:ring-violet-400/60";
+const alertSelectContentClass = "z-[150] border-white/20 bg-navy-800 text-white shadow-2xl";
 const alertSelectItemClass = "text-white focus:bg-violet-600/40 focus:text-white";
 
 
@@ -419,6 +420,7 @@ export default function AlertsPage() {
   return (
     <PageShell>
       <PageHeader title="Real-Time Alerts" description="Live tick/quote monitoring independent of candle close, backtests, strategy evaluation and browser refresh." />
+      <PlanUsageNotice endpoint="/api/v1/alerts/plan-usage" noun="active alerts" />
 
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-6">
         {[
@@ -471,9 +473,9 @@ export default function AlertsPage() {
                 </PopoverTrigger>
                 <PopoverContent
                   align="start"
-                  className="z-[150] w-[var(--radix-popover-trigger-width)] min-w-[320px] border-white/20 bg-[#241044] p-0 text-white shadow-2xl"
+                  className="z-[150] w-[var(--radix-popover-trigger-width)] min-w-[320px] border-white/20 bg-navy-800 p-0 text-white shadow-2xl"
                 >
-                  <Command className="bg-[#241044] text-white">
+                  <Command className="bg-navy-800 text-white">
                     <CommandInput
                       placeholder="Search symbol, e.g. XAUUSDm, BTCUSDm…"
                       className="text-white placeholder:text-white/45"

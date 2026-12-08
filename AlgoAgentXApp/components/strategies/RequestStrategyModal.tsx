@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import Link from "next/link";
 import {
   Modal,
   ModalContent,
@@ -22,6 +23,7 @@ import {
 import { Checkbox } from "@/components/ui/checkbox";
 import { useToast } from "@/components/shared/toast";
 import { X } from "lucide-react";
+import { authFetch, hasSession } from "@/lib/auth/session";
 
 interface RequestStrategyModalProps {
   isOpen: boolean;
@@ -113,6 +115,32 @@ export function RequestStrategyModal({
   onSuccess,
 }: RequestStrategyModalProps) {
   const { showToast } = useToast();
+  // Plan quota for professional strategy requests (FREE: upgrade required; BASIC+: monthly quota).
+  const [quota, setQuota] = useState<{
+    allowed: boolean;
+    can_request: boolean;
+    monthly_limit: number;
+    used_this_month: number;
+    remaining: number;
+    required_plan: string | null;
+    plan_code: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!isOpen || !hasSession()) return;
+    let cancelled = false;
+    authFetch("/api/v1/strategy-requests/quota")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (!cancelled) setQuota(json ? (json.data ?? json) : null);
+      })
+      .catch(() => {
+        if (!cancelled) setQuota(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formData, setFormData] = useState<FormData>({
     strategy_name: "",
@@ -212,9 +240,7 @@ export function RequestStrategyModal({
     setIsSubmitting(true);
 
     try {
-      // Get auth token
-      const token = localStorage.getItem("access_token");
-      if (!token) {
+      if (!hasSession()) {
         showToast("Please log in to submit a strategy request", "error");
         setIsSubmitting(false);
         return;
@@ -237,18 +263,20 @@ export function RequestStrategyModal({
         notes: formData.notes,
       };
 
-      const response = await fetch("/api/v1/strategy-requests/", {
+      const response = await authFetch("/api/v1/strategy-requests/", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify(payload),
       });
 
       if (!response.ok) {
         const errorData = await response.json();
-        throw new Error(errorData.detail || "Failed to submit strategy request");
+        const detail = errorData?.detail;
+        throw new Error(
+          (typeof detail === "string" ? detail : detail?.message) || "Failed to submit strategy request",
+        );
       }
 
       // Success
@@ -296,7 +324,7 @@ export function RequestStrategyModal({
 
   return (
     <Modal open={isOpen} onOpenChange={handleModalClose}>
-        <ModalContent className="max-w-4xl max-h-[90vh] overflow-y-auto bg-gradient-to-br from-[#4f1d95]/95 via-[#341672]/95 to-[#1f2647]/95 backdrop-blur-xl border border-white/20 shadow-2xl shadow-purple-950/50">
+        <ModalContent className="max-w-4xl max-h-[90vh] overflow-y-auto bg-gradient-to-br from-navy-800/95 via-navy-800/95 to-navy-900/95 backdrop-blur-xl border border-white/20 shadow-2xl shadow-black/50">
         <ModalHeader className="border-b border-white/20 pb-4">
           <div className="flex items-center justify-between">
             <div>
@@ -315,6 +343,22 @@ export function RequestStrategyModal({
         </ModalHeader>
 
         <form onSubmit={handleSubmit}>
+          {quota && !quota.allowed ? (
+            <div className="mt-4 rounded-xl border border-amber-300/30 bg-amber-400/10 p-4 text-sm text-amber-100">
+              <div className="font-semibold">Upgrade Required</div>
+              <p className="mt-1 text-amber-100/80">
+                Professional strategy requests are available on the {(quota.required_plan || "BASIC").charAt(0) + (quota.required_plan || "BASIC").slice(1).toLowerCase()} plan and above.
+              </p>
+              <Link href="/pricing" className="mt-2 inline-block font-semibold text-amber-200 underline">
+                View plans
+              </Link>
+            </div>
+          ) : quota ? (
+            <div className={`mt-4 rounded-xl border p-3 text-sm ${quota.can_request ? "border-white/15 bg-white/5 text-purple-100/80" : "border-amber-300/30 bg-amber-400/10 text-amber-100"}`}>
+              {quota.used_this_month} of {quota.monthly_limit} strategy requests used this month
+              {quota.can_request ? ` · ${quota.remaining} remaining` : " · monthly limit reached, resets on the 1st (UTC)"}
+            </div>
+          ) : null}
           <div className="space-y-6 py-4">
             {/* Basic Info Section */}
             <div className="space-y-4">
@@ -554,7 +598,7 @@ export function RequestStrategyModal({
                       onClick={() => handleIndicatorToggle(indicator.value)}
                     className={`px-3 py-1.5 rounded-full text-sm transition-all duration-200 ${
                         formData.indicators.includes(indicator.value)
-                          ? "bg-gradient-to-r from-purple-500 to-pink-500 text-white shadow-lg shadow-purple-500/30"
+                          ? "bg-gradient-to-r from-brand-purple to-brand-violet text-white shadow-lg shadow-purple-500/30"
                           : "bg-white/10 text-purple-100 border border-white/20 hover:border-purple-400/50 hover:bg-white/20"
                       }`}
                     >
@@ -610,8 +654,8 @@ export function RequestStrategyModal({
             </ModalClose>
             <Button
               type="submit"
-              disabled={isSubmitting}
-              className="bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-600 hover:to-pink-600 text-white border-0 min-w-[140px] shadow-lg shadow-purple-500/30 hover:shadow-xl hover:shadow-purple-500/40"
+              disabled={isSubmitting || (quota !== null && !quota.can_request)}
+              className="bg-gradient-to-r from-brand-purple to-brand-violet hover:brightness-110 text-white border-0 min-w-[140px] shadow-lg shadow-purple-500/30 hover:shadow-xl hover:shadow-purple-500/40"
             >
               {isSubmitting ? (
                 <span className="flex items-center gap-2">

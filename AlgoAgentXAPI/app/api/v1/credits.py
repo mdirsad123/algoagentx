@@ -10,6 +10,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core.dependencies import get_admin_user, get_current_user, get_db
+from ...services.credits.management import CreditManagementService
 from ...db.compat import as_uuid_or_str, column_text
 from ...db.models import CreditTransaction, CreditTransactionType, MarketData, Plan, Strategy, User, UserCredit, UserSubscription
 from ...billing.cost_rules import CostRules
@@ -46,6 +47,25 @@ async def _ensure_credit_row(db: AsyncSession, user_id: str) -> UserCredit:
 async def get_credit_balance(current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     row = await _ensure_credit_row(db, str(current_user['user_id']))
     return success_response({'balance': _as_int(row.balance), 'current_balance': _as_int(row.balance), 'user_id': str(current_user['user_id']), 'last_updated': row.updated_at.isoformat() if getattr(row, 'updated_at', None) else None})
+
+
+@router.get('/capacity')
+async def get_credit_capacity_view(current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """Wallet vs. subscription-included vs. total available, from the single ledger calculation.
+
+    Wallet credits (purchased / starter / promotional grants) never expire with a subscription;
+    subscription-included credits exist only while the subscription is active and reset each cycle.
+    """
+    capacity = await CreditManagementService.get_credit_capacity(db, str(current_user['user_id']), for_update=False)
+    next_refill = capacity.get('next_refill_at')
+    return success_response({
+        'wallet_credits': int(capacity.get('wallet_balance') or 0),
+        'subscription_credits': int(capacity.get('included_balance') or 0),
+        'total_available': int(capacity.get('total_available') or 0),
+        'subscription_state': capacity.get('subscription_state'),
+        'next_refill_at': next_refill.isoformat() if next_refill else None,
+        'deduction_order': ['subscription', 'wallet'],
+    })
 
 
 @router.get('/summary')
@@ -183,7 +203,10 @@ async def _adjust(db: AsyncSession, payload: CreditAdjustRequest, tx_type: Credi
     user = (await db.execute(select(User).where(column_text(User.id) == str(payload.user_id)))).scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail='User not found')
-    row = await _ensure_credit_row(db, payload.user_id)
+    # Lock users -> user_credits (same order as every other wallet mutation) so an
+    # admin adjustment cannot lose an update racing a backtest charge or top-up.
+    await CreditManagementService._lock_user(db, str(user.id))
+    row = await CreditManagementService._ensure_credit_row(db, str(user.id), for_update=True)
     current = _as_int(row.balance)
     signed = payload.amount if tx_type != CreditTransactionType.DEBIT else -payload.amount
     new_balance = current + signed

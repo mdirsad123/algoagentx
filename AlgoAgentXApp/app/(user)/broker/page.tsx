@@ -149,17 +149,17 @@ export default function BrokersPage() {
       <GlassCard className="p-6" hoverEffect={false}>
         <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
           <div>
-            <h1 className="text-2xl font-bold text-lime-300">Broker Accounts</h1>
+            <h1 className="text-2xl font-bold text-white">Broker Accounts</h1>
             <p className="mt-2 text-purple-100">Connect one MT5 demo account first. Real LIVE execution is still blocked.</p>
           </div>
-          <Button onClick={openCreate} className="gap-2 bg-lime-500 text-slate-950 hover:bg-lime-400">
+          <Button onClick={openCreate} className="gap-2 bg-brand-purple text-white hover:bg-brand-violet">
             <Plus className="h-4 w-4" /> Add MT5 Demo Account
           </Button>
         </div>
 
         <div className="mt-8 grid grid-cols-1 gap-4 md:grid-cols-3">
           <div className="rounded-xl border border-white/10 bg-white/5 p-4"><p className="text-sm text-purple-200">Total Accounts</p><p className="mt-2 text-2xl font-bold text-white">{brokers.length}</p></div>
-          <div className="rounded-xl border border-white/10 bg-white/5 p-4"><p className="text-sm text-purple-200">Connected</p><p className="mt-2 text-2xl font-bold text-lime-300">{connectedCount}</p></div>
+          <div className="rounded-xl border border-white/10 bg-white/5 p-4"><p className="text-sm text-purple-200">Connected</p><p className="mt-2 text-2xl font-bold text-white">{connectedCount}</p></div>
           <div className="rounded-xl border border-white/10 bg-white/5 p-4"><p className="text-sm text-purple-200">Primary Broker</p><p className="mt-2 text-2xl font-bold text-white">MT5 Demo</p></div>
         </div>
 
@@ -173,14 +173,14 @@ export default function BrokersPage() {
               <Button type="button" variant="ghost" className="text-purple-100 hover:bg-white/10" onClick={() => setShowForm(false)}>Cancel</Button>
             </div>
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-              <label className="text-sm text-purple-100">Account Label<input value={form.account_label} onChange={(e) => setForm({ ...form, account_label: e.target.value })} className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none focus:border-lime-300/60" required /></label>
+              <label className="text-sm text-purple-100">Account Label<input value={form.account_label} onChange={(e) => setForm({ ...form, account_label: e.target.value })} className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none focus:border-emerald-300/60" required /></label>
               <label className="text-sm text-purple-100">Broker Name<input value="MT5" readOnly className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none" /></label>
               <label className="text-sm text-purple-100">Mode<input value="DEMO" readOnly className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none" /></label>
-              <label className="text-sm text-purple-100">Server Name<input value={form.server_name} onChange={(e) => setForm({ ...form, server_name: e.target.value })} placeholder="Exness-MT5Trial17" className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none focus:border-lime-300/60" required /></label>
-              <label className="text-sm text-purple-100">Login ID<input value={form.login_id} onChange={(e) => setForm({ ...form, login_id: e.target.value })} placeholder="463345714" className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none focus:border-lime-300/60" required /></label>
-              <label className="text-sm text-purple-100">Password<input type="password" value={form.encrypted_password} onChange={(e) => setForm({ ...form, encrypted_password: e.target.value })} placeholder={editing ? "Leave blank to keep old password" : "MT5 demo password"} className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none focus:border-lime-300/60" /></label>
+              <label className="text-sm text-purple-100">Server Name<input value={form.server_name} onChange={(e) => setForm({ ...form, server_name: e.target.value })} placeholder="Exness-MT5Trial17" className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none focus:border-emerald-300/60" required /></label>
+              <label className="text-sm text-purple-100">Login ID<input value={form.login_id} onChange={(e) => setForm({ ...form, login_id: e.target.value })} placeholder="463345714" className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none focus:border-emerald-300/60" required /></label>
+              <label className="text-sm text-purple-100">Password<input type="password" value={form.encrypted_password} onChange={(e) => setForm({ ...form, encrypted_password: e.target.value })} placeholder={editing ? "Leave blank to keep old password" : "MT5 demo password"} className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none focus:border-emerald-300/60" /></label>
             </div>
-            <div className="mt-5 flex flex-wrap gap-2"><Button disabled={saving} type="submit" className="bg-lime-500 text-slate-950 hover:bg-lime-400">{saving ? "Saving..." : "Save MT5 Demo"}</Button></div>
+            <div className="mt-5 flex flex-wrap gap-2"><Button disabled={saving} type="submit" className="bg-brand-purple text-white hover:bg-brand-violet">{saving ? "Saving..." : "Save MT5 Demo"}</Button></div>
           </form>
         )}
 

@@ -6,6 +6,8 @@ from decimal import Decimal
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from app.services.trading.cost_model import ExitLeg, calculate_trade_costs
+from app.services.trading.cost_settings import costs_enabled, exit_kind_for_reason, validate_costs_for_execution
 from app.services.trading.pnl_engine import calculate_trade_pnl
 from app.services.trading.risk_engine import calculate_position_size
 
@@ -117,6 +119,7 @@ class FundedBacktestSimulator:
         configured_max_risk_pct: Any | None = None,
         rule_timezone: str = "UTC",
         historical_end_date: date | None = None,
+        cost_settings: dict[str, Any] | None = None,
     ) -> SimulationOutput:
         try:
             rule_tz = ZoneInfo(str(rule_timezone or "UTC"))
@@ -125,6 +128,10 @@ class FundedBacktestSimulator:
         initial = _d(initial_balance)
         if initial <= 0:
             raise ValueError("initial_balance must be greater than 0")
+        # Same resolved cost settings as the source run. Source trades carry intended
+        # (cost-free) prices, so costs are charged exactly once, here, at funded size.
+        cost_cfg = validate_costs_for_execution(cost_settings, instrument_spec) if costs_enabled(cost_settings) else None
+        cost_totals = {"gross": ZERO, "spread": ZERO, "commission": ZERO, "slippage": ZERO}
 
         phase_cfgs = sorted([dict(p) for p in phases], key=lambda p: int(p.get("sequence") or p.get("phase_number") or 0))
         tiers = [dict(t) for t in risk_tiers if bool(t.get("is_active", True))]
@@ -343,20 +350,36 @@ class FundedBacktestSimulator:
             quantity_mode = str(sizing.get("quantity_mode") or instrument_spec.get("quantity_mode") or "SHARES").upper()
             lot_size = None if sizing.get("final_lot_size") is None else _d(sizing.get("final_lot_size"))
             quantity = None if sizing.get("final_quantity") is None else _d(sizing.get("final_quantity"))
-            pnl_result = calculate_trade_pnl(
-                entry_price=float(opportunity.entry_price),
-                exit_price=float(opportunity.exit_price),
-                side=opportunity.side,
-                quantity_mode=quantity_mode,
-                quantity=None if quantity is None else float(quantity),
-                lot_size=None if lot_size is None else float(lot_size),
-                instrument_spec=instrument_spec,
-            )
-            if pnl_result.get("status") != "OK":
-                self._event(events, opportunity.entry_time, "TRADE_SKIPPED_EXECUTION_INVALID", "Trade skipped because funded PnL could not be calculated", reason=pnl_result.get("rejected_reason"), source_trade_id=opportunity.source_trade_id)
-                continue
+            trade_costs = None
+            if cost_cfg is not None:
+                trade_costs = calculate_trade_costs(
+                    side=opportunity.side,
+                    intended_entry_price=opportunity.entry_price,
+                    lots=lot_size,
+                    exits=[ExitLeg(lot_size, exit_kind_for_reason(opportunity.exit_type), opportunity.exit_price)],
+                    instrument_spec=instrument_spec,
+                    cost_config=cost_cfg,
+                )
+                pnl = trade_costs.net_pnl
+                cost_totals["gross"] += trade_costs.gross_pnl
+                cost_totals["spread"] += trade_costs.spread_cost
+                cost_totals["commission"] += trade_costs.commission_cost
+                cost_totals["slippage"] += trade_costs.slippage_cost
+            else:
+                pnl_result = calculate_trade_pnl(
+                    entry_price=float(opportunity.entry_price),
+                    exit_price=float(opportunity.exit_price),
+                    side=opportunity.side,
+                    quantity_mode=quantity_mode,
+                    quantity=None if quantity is None else float(quantity),
+                    lot_size=None if lot_size is None else float(lot_size),
+                    instrument_spec=instrument_spec,
+                )
+                if pnl_result.get("status") != "OK":
+                    self._event(events, opportunity.entry_time, "TRADE_SKIPPED_EXECUTION_INVALID", "Trade skipped because funded PnL could not be calculated", reason=pnl_result.get("rejected_reason"), source_trade_id=opportunity.source_trade_id)
+                    continue
 
-            pnl = _d(pnl_result.get("pnl"))
+                pnl = _d(pnl_result.get("pnl"))
             before_balance = balance
             before_equity = equity
             balance += pnl
@@ -450,6 +473,19 @@ class FundedBacktestSimulator:
                 "account_state_after_trade": hard_status or status,
                 "risk_reason": risk_reason,
             }
+            if trade_costs is not None:
+                trade_row.update({
+                    "gross_pnl": trade_costs.gross_pnl,
+                    "spread_cost": trade_costs.spread_cost,
+                    "commission_cost": trade_costs.commission_cost,
+                    "slippage_cost": trade_costs.slippage_cost,
+                    "total_cost": trade_costs.total_cost,
+                    # Funded execution prices at the funded lot size (single exit leg).
+                    "intended_entry_price": trade_costs.intended_entry_price,
+                    "fill_entry_price": trade_costs.fill_entry_price,
+                    "intended_exit_price": trade_costs.legs[0].intended_exit_price if trade_costs.legs else None,
+                    "fill_exit_price": trade_costs.legs[0].fill_exit_price if trade_costs.legs else None,
+                })
             trades.append(trade_row)
 
             self._emit_warning_events(events, warning_levels_seen, opportunity.exit_time, current_day, active_phase, equity, current_daily_floor, current_max_floor, initial)
@@ -610,6 +646,21 @@ class FundedBacktestSimulator:
             "zero_trade_reason": "NO_TRADES" if total_trades == 0 else None,
             "incomplete_reason": incomplete_reason,
         }
+        if cost_cfg is not None:
+            # Every rule above (daily/max DD, targets, consistency, payout) already used net PnL.
+            total_costs = cost_totals["spread"] + cost_totals["commission"] + cost_totals["slippage"]
+            gross_winners = sum((_d(t["gross_pnl"]) for t in trades if _d(t.get("gross_pnl")) > 0), ZERO)
+            summary.update({
+                "gross_pnl": _json_num(cost_totals["gross"]),
+                "total_spread_cost": _json_num(cost_totals["spread"]),
+                "total_commission_cost": _json_num(cost_totals["commission"]),
+                "total_slippage_cost": _json_num(cost_totals["slippage"]),
+                "total_costs": _json_num(total_costs),
+                "avg_cost_per_trade": _json_num(_safe_div(total_costs, D(total_trades))),
+                "costs_pct_of_gross_profit": _json_num(total_costs / gross_winners * 100) if gross_winners > 0 else None,
+                "cost_model": dict(cost_settings or {}),
+                "cost_sizing_note": "Funded lot size comes from the intended entry and stop; costs are charged on top, so a stop-out can lose slightly more than the effective risk amount.",
+            })
         self._event(events, final_time, "SIMULATION_COMPLETED", "Funded simulation completed", status=status)
         return SimulationOutput(
             status=status,

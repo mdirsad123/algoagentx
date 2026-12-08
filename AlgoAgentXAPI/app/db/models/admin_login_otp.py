@@ -17,6 +17,7 @@ class AdminLoginOtp(Base):
     max_attempts = Column(Integer, nullable=False, default=5, server_default="5")
     expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
     used_at = Column(DateTime(timezone=True), nullable=True)
+    resend_count = Column(Integer, nullable=False, default=0, server_default="0")
     resend_available_at = Column(DateTime(timezone=True), nullable=True)
     last_sent_at = Column(DateTime(timezone=True), nullable=True)
     ip_address = Column(Text, nullable=True)

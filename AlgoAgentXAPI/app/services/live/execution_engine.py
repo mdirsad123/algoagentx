@@ -28,7 +28,7 @@ from .paper_broker import fill_market_order
 from .pnl_service import create_equity_point, to_decimal
 from .position_service import close_position, get_open_positions, open_position
 from .risk_manager import RiskResult, validate_signal_for_execution, validate_upstox_order_rules
-from .trading_safety import check_execution_safety, mark_heartbeat
+from .trading_safety import check_execution_safety, check_new_order_gate, mark_heartbeat
 from .capital_service import get_effective_trading_capital
 from .order_preview_service import build_live_order_preview
 from .funded_guard_service import current_funded_trades_count, evaluate_funded_guard, record_funded_trade_count
@@ -1320,7 +1320,15 @@ async def _execute_signal_for_account_inner(db: AsyncSession, deployment: Strate
         risk = RiskResult(True, action="CLOSE_ONLY")
         await _log(db, deployment, "FUNDED_RISK_REDUCING_CLOSE_ALLOWED", "Funded guard allowed risk-reducing close while new-entry gates are closed", metadata={"signal_id": str(signal.id), "signal_type": signal.signal_type, "deployment_status": deployment.status, "auto_trade_enabled": deployment.auto_trade_enabled})
     else:
-        safety = await check_execution_safety(db, deployment, signal)
+        # Kill switch CLOSE_ONLY: a reversal BUY/SELL may flatten existing opposite exposure, but its
+        # new entry is refused by the pre-entry gate below. Without opposite exposure the signal is
+        # a plain new entry and check_execution_safety rejects it exactly as before.
+        reversal_close_only = False
+        if str(signal.signal_type or "").upper() in {"BUY", "SELL"} and not (await check_new_order_gate(db)).allowed:
+            requested_side = "LONG" if str(signal.signal_type).upper() == "BUY" else "SHORT"
+            open_now = await get_open_positions(db, deployment.id, deployment.broker_account_id)
+            reversal_close_only = any(str(p.side or "").upper() != requested_side for p in open_now)
+        safety = await check_execution_safety(db, deployment, signal, reversal_close_only=reversal_close_only)
         if not safety.allowed:
             signal.status = "REJECTED"
             signal.rejection_reason = safety.reason
@@ -1380,6 +1388,52 @@ async def _execute_signal_for_account_inner(db: AsyncSession, deployment: Strate
             return latest_order
 
     if signal.signal_type in {"BUY", "SELL"}:
+        # Global kill switch: re-read (fail-safe) immediately before any NEW exposure. Runs after the
+        # close legs above, so a reversal's close stands and only its new entry is skipped. Also
+        # catches a switch activated while this signal was already in flight.
+        entry_gate = await check_new_order_gate(db)
+        if not entry_gate.allowed:
+            if latest_order is None:
+                signal.status = "REJECTED"
+                signal.rejection_reason = entry_gate.reason
+            elif signal.status not in {"ERROR", "REJECTED", "ACCEPTED"}:
+                signal.status = "EXECUTED"  # the reversal close leg ran; only the new entry is skipped
+            await _log(db, deployment, "KILL_SWITCH_ENTRY_BLOCKED", entry_gate.reason or "New entry blocked", "WARNING", {
+                "signal_id": str(signal.id),
+                "signal_type": signal.signal_type,
+                "mode": deployment.mode,
+                "close_leg_executed": latest_order is not None,
+            })
+            await create_equity_point(db, deployment)
+            return latest_order
+
+        # Subscription entitlement: block NEW strategy entries (DEMO and LIVE) once the owner's
+        # plan no longer includes Live Trading. Placed after every close leg above, so exits and
+        # reversal closes still run; broker SL/TP and position management are never touched.
+        try:
+            from app.services.subscriptions.expiry import EVENT_ENTRY_BLOCKED, live_entry_block_reason
+
+            entry_block = await live_entry_block_reason(db, deployment)
+        except SQLAlchemyError:
+            await db.rollback()
+            raise
+        except Exception as exc:  # fail closed for new risk only
+            entry_block = f"SUBSCRIPTION_CHECK_FAILED: entitlement check failed ({type(exc).__name__}); new entry blocked."
+            EVENT_ENTRY_BLOCKED = "SUBSCRIPTION_EXPIRED_ENTRY_BLOCKED"
+        if entry_block:
+            if latest_order is None:
+                signal.status = "REJECTED"
+                signal.rejection_reason = entry_block
+            elif signal.status not in {"ERROR", "REJECTED", "ACCEPTED"}:
+                signal.status = "EXECUTED"  # the reversal close leg ran; only the new entry is skipped
+            await _log(db, deployment, EVENT_ENTRY_BLOCKED, entry_block, "WARNING", {
+                "signal_id": str(signal.id),
+                "signal_type": signal.signal_type,
+                "mode": deployment.mode,
+                "close_leg_executed": latest_order is not None,
+            })
+            return latest_order
+
         funded_decision = None
         if str(getattr(deployment, "account_policy_type", "STANDARD") or "STANDARD").upper() == "FUNDED":
             # A reverse signal has already completed its close leg above. Refresh
@@ -1902,6 +1956,10 @@ async def dispatch_confirmed_copy_orders(deployment_id) -> dict[str, int]:
         if not (settings.live_copy_trading_enabled and deployment.copy_trading_enabled):
             return counts
         if str(deployment.account_policy_type or 'STANDARD').upper() != 'STANDARD':
+            return counts
+        # Global new-order kill switch (fail-safe): copies are new exposure, so none are
+        # dispatched while it is ON or unreadable. Reservations stay untouched.
+        if not (await check_new_order_gate(db)).allowed:
             return counts
         dep_snapshot = dict((await db.execute(select(StrategyDeployment.__table__).where(
             StrategyDeployment.id == deployment_id))).mappings().one())

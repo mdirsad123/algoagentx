@@ -60,8 +60,8 @@ export function BrokerSymbolPicker({ accountId, subId, canonicalSymbol, provider
   return <div className="min-w-0 space-y-1.5">
     <div className="flex gap-2">
       <input value={search} onChange={e => setSearch(e.target.value)} aria-label="Filter broker symbols" placeholder="Search symbols (XAUUSD, BTCUSD...)"
-        className="min-w-0 flex-1 rounded-xl border border-violet-400/25 bg-[#321c60]/90 px-3 py-2 text-sm text-violet-50 outline-none placeholder:text-violet-200/65 focus:ring-2 focus:ring-fuchsia-400/45" />
-      <button type="button" onClick={() => setRefresh(x => x + 1)} disabled={!accountId || !subId || busy} title="Reload exact broker symbols" aria-label="Reload broker symbols" className="rounded-xl border border-violet-400/30 px-3 text-violet-50 hover:bg-fuchsia-500/15 disabled:opacity-50">
+        className="min-w-0 flex-1 rounded-xl border border-violet-400/25 bg-navy-700/90 px-3 py-2 text-sm text-violet-50 outline-none placeholder:text-violet-200/65 focus:ring-2 focus:ring-purple-400/45" />
+      <button type="button" onClick={() => setRefresh(x => x + 1)} disabled={!accountId || !subId || busy} title="Reload exact broker symbols" aria-label="Reload broker symbols" className="rounded-xl border border-violet-400/30 px-3 text-violet-50 hover:bg-purple-500/15 disabled:opacity-50">
         {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCw className="h-4 w-4" />}
       </button>
     </div>

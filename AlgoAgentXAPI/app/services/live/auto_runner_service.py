@@ -24,7 +24,7 @@ from ..brokers.factory import get_broker_code
 from .live_latency_trace_service import LiveLatencyTraceService, deterministic_trace_id
 from .live_event_bus import LiveEventBus
 from ...core.redis_manager import redis_manager
-from .trading_safety import check_platform_mode_allowed, get_platform_trading_settings
+from .trading_safety import check_platform_mode_allowed
 from .runner_cache import warmup_gate, history_ready_cache, eligible_scan_cache
 from .candle_catchup import plan_recovery, required_broker_fetch_bars
 from .candle_worker_health import collector_owns_broker_ingestion
@@ -482,18 +482,13 @@ async def run_deployment_if_due(db: AsyncSession, deployment_id: UUID, *, force:
         await db.commit()
         return result
 
-    mode_check = await check_platform_mode_allowed(db, str(deployment.mode or ""))
+    # Platform PAPER/DEMO switches still stop the cycle. The global kill switch does NOT: strategy
+    # evaluation continues so risk-reducing EXITs and reversal closes can run (CLOSE_ONLY). Every
+    # new entry is refused inside execute_signal by check_execution_safety and the pre-entry
+    # check_new_order_gate, which re-reads the switch immediately before any broker entry.
+    mode_check = await check_platform_mode_allowed(db, str(deployment.mode or ""), risk_reducing=True)
     if not mode_check.allowed:
         result.update(skipped=True, reason=mode_check.reason or "Platform trading disabled")
-        deployment.last_runner_at = now
-        deployment.next_run_at = now + timedelta(seconds=_retry_delay(deployment))
-        await _write_log(db, deployment, "AUTO_RUNNER_SKIPPED", result["reason"], "WARNING")
-        await db.commit()
-        return result
-
-    platform_settings = await get_platform_trading_settings(db)
-    if bool(platform_settings.global_kill_switch):
-        result.update(skipped=True, reason="Global kill switch is ON")
         deployment.last_runner_at = now
         deployment.next_run_at = now + timedelta(seconds=_retry_delay(deployment))
         await _write_log(db, deployment, "AUTO_RUNNER_SKIPPED", result["reason"], "WARNING")

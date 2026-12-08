@@ -279,3 +279,163 @@ async def user_billing_audit(
     if await _has_table(db, "billing_coupon_redemptions"):
         payload["coupon_redemptions"] = [_row(r) for r in (await db.execute(text("SELECT * FROM billing_coupon_redemptions WHERE CAST(user_id AS TEXT)=:user_id ORDER BY redeemed_at DESC LIMIT 50"), {"user_id": user_id})).mappings().all()]
     return payload
+
+
+@router.get("/subscription-analytics")
+async def get_subscription_analytics(
+    days: int = Query(default=30, ge=1, le=365),
+    db: AsyncSession = Depends(get_db),
+    _admin: dict = Depends(get_admin_user),
+):
+    """Aggregate subscription analytics from verified records only (no personal data returned).
+
+    Revenue is the sum of actually PAID payments minus PROCESSED refunds; MRR is each active
+    paid subscription's own source payment normalised to a month (yearly / 12), never
+    "subscribers x current list price".
+    """
+    from app.services.subscriptions.entitlements import PLAN_ORDER, plan_rank
+
+    params = {"days": days}
+    active_rows = (await db.execute(text("""
+        SELECT UPPER(COALESCE(s.plan_code_snapshot, 'FREE')) AS plan_code, COUNT(DISTINCT s.user_id) AS users
+        FROM user_subscriptions s
+        WHERE UPPER(s.status) IN ('ACTIVE', 'TRIAL', 'TRIALING') AND s.end_at > NOW()
+        GROUP BY 1
+    """))).mappings().all()
+    active_by_plan = {code: 0 for code in PLAN_ORDER if code != "FREE"}
+    for row in active_rows:
+        if row["plan_code"] != "FREE":
+            active_by_plan[row["plan_code"]] = int(row["users"] or 0)
+    total_users = int((await db.execute(text(
+        "SELECT COUNT(*) FROM users WHERE LOWER(COALESCE(role, 'user')) <> 'admin'"
+    ))).scalar() or 0)
+    paid_users = int((await db.execute(text("""
+        SELECT COUNT(DISTINCT s.user_id) FROM user_subscriptions s
+        WHERE UPPER(s.status) IN ('ACTIVE', 'TRIAL', 'TRIALING') AND s.end_at > NOW()
+          AND UPPER(COALESCE(s.plan_code_snapshot, 'FREE')) <> 'FREE'
+    """))).scalar() or 0)
+
+    refunds_join = """
+        LEFT JOIN (
+            SELECT payment_id, SUM(refund_amount_inr) AS refunded
+            FROM billing_refunds WHERE UPPER(status) = 'PROCESSED' GROUP BY payment_id
+        ) r ON r.payment_id = p.id
+    """ if await _has_table(db, "billing_refunds") else "LEFT JOIN (SELECT NULL::uuid AS payment_id, 0 AS refunded) r ON FALSE"
+
+    mrr_inr = float((await db.execute(text(f"""
+        SELECT COALESCE(SUM(
+            GREATEST(p.amount_inr - COALESCE(r.refunded, 0), 0)::numeric
+            / CASE WHEN UPPER(COALESCE(s.billing_period_snapshot, p.billing_period, 'MONTHLY')) = 'YEARLY' THEN 12 ELSE 1 END
+        ), 0)
+        FROM user_subscriptions s
+        JOIN payments p ON p.id = s.source_payment_id AND UPPER(p.status) = 'PAID'
+        {refunds_join}
+        WHERE UPPER(s.status) IN ('ACTIVE', 'TRIAL', 'TRIALING') AND s.end_at > NOW()
+          AND UPPER(COALESCE(s.plan_code_snapshot, 'FREE')) <> 'FREE'
+    """))).scalar() or 0)
+
+    revenue_rows = (await db.execute(text(f"""
+        SELECT UPPER(COALESCE(p.billing_period, 'NONE')) AS billing_period,
+               UPPER(p.purpose) AS purpose,
+               COUNT(*) AS payments,
+               COALESCE(SUM(p.amount_inr), 0) AS gross_inr,
+               COALESCE(SUM(COALESCE(r.refunded, 0)), 0) AS refunded_inr
+        FROM payments p
+        {refunds_join}
+        WHERE UPPER(p.status) IN ('PAID', 'REFUNDED')
+          AND COALESCE(p.verified_at, p.created_at) >= NOW() - make_interval(days => :days)
+        GROUP BY 1, 2
+    """), params)).mappings().all()
+    revenue = [
+        {**{k: _serialize(v) for k, v in dict(row).items()},
+         "net_inr": float(row["gross_inr"] or 0) - float(row["refunded_inr"] or 0)}
+        for row in revenue_rows
+    ]
+    yearly_revenue_inr = float((await db.execute(text(f"""
+        SELECT COALESCE(SUM(GREATEST(p.amount_inr - COALESCE(r.refunded, 0), 0)), 0)
+        FROM payments p {refunds_join}
+        WHERE UPPER(p.status) IN ('PAID', 'REFUNDED') AND UPPER(p.purpose) = 'SUBSCRIPTION'
+          AND UPPER(COALESCE(p.billing_period, '')) = 'YEARLY'
+          AND COALESCE(p.verified_at, p.created_at) >= NOW() - INTERVAL '365 days'
+    """))).scalar() or 0)
+
+    # Plan movements from consecutive verified subscription payments per user.
+    moves = (await db.execute(text("""
+        SELECT plan_code, prev_plan, billing_period, prev_period, paid_at FROM (
+            SELECT UPPER(COALESCE(plan_code, '')) AS plan_code,
+                   UPPER(COALESCE(billing_period, '')) AS billing_period,
+                   LAG(UPPER(COALESCE(plan_code, ''))) OVER w AS prev_plan,
+                   LAG(UPPER(COALESCE(billing_period, ''))) OVER w AS prev_period,
+                   COALESCE(verified_at, created_at) AS paid_at
+            FROM payments
+            WHERE UPPER(status) IN ('PAID', 'REFUNDED') AND UPPER(purpose) = 'SUBSCRIPTION'
+            WINDOW w AS (PARTITION BY user_id ORDER BY COALESCE(verified_at, created_at))
+        ) t
+        WHERE paid_at >= NOW() - make_interval(days => :days)
+    """), params)).mappings().all()
+    movement = {"new_paid": 0, "renewals": 0, "upgrades": 0, "downgrades": 0}
+    for row in moves:
+        if not row["prev_plan"]:
+            movement["new_paid"] += 1
+        elif plan_rank(row["plan_code"]) > plan_rank(row["prev_plan"]):
+            movement["upgrades"] += 1
+        elif plan_rank(row["plan_code"]) < plan_rank(row["prev_plan"]):
+            movement["downgrades"] += 1
+        else:
+            movement["renewals"] += 1
+
+    lifecycle = (await db.execute(text("""
+        SELECT
+          COUNT(*) FILTER (WHERE s.end_at BETWEEN NOW() - make_interval(days => :days) AND NOW()) AS expired,
+          COUNT(*) FILTER (WHERE UPPER(s.status) IN ('CANCELED', 'CANCELLED')
+                           AND COALESCE(s.updated_at, s.created_at) >= NOW() - make_interval(days => :days)) AS cancelled,
+          COUNT(*) FILTER (WHERE UPPER(s.status) = 'ACTIVE' AND s.end_at > NOW() AND s.renews IS FALSE) AS cancel_at_period_end,
+          COUNT(*) FILTER (WHERE UPPER(s.status) = 'ACTIVE' AND s.end_at BETWEEN NOW() AND NOW() + INTERVAL '7 days') AS expiring_7d
+        FROM user_subscriptions s
+        WHERE UPPER(COALESCE(s.plan_code_snapshot, 'FREE')) <> 'FREE'
+    """), params)).mappings().one()
+
+    ever_paid = int((await db.execute(text("""
+        SELECT COUNT(DISTINCT user_id) FROM payments WHERE UPPER(status) IN ('PAID', 'REFUNDED') AND UPPER(purpose) = 'SUBSCRIPTION'
+    """))).scalar() or 0)
+
+    credits = (await db.execute(text("""
+        SELECT
+          COALESCE(SUM(amount) FILTER (WHERE UPPER(CAST(transaction_type AS TEXT)) = 'DEBIT'), 0) AS debited,
+          COALESCE(SUM(amount) FILTER (WHERE UPPER(CAST(transaction_type AS TEXT)) = 'REFUND'), 0) AS refunded
+        FROM credit_transactions
+        WHERE created_at >= NOW() - make_interval(days => :days)
+    """), params)).mappings().one()
+    credit_purchases = (await db.execute(text("""
+        SELECT COUNT(*) AS orders, COALESCE(SUM(credit_amount), 0) AS credits
+        FROM billing_orders
+        WHERE UPPER(status) = 'PAID' AND UPPER(COALESCE(purchase_type, purpose)) IN ('CREDITS', 'CREDIT_TOPUP')
+          AND COALESCE(verified_at, created_at) >= NOW() - make_interval(days => :days)
+    """), params)).mappings().one() if await _has_table(db, "billing_orders") else {"orders": 0, "credits": 0}
+
+    return {
+        "window_days": days,
+        "currency": "INR",
+        "users": {
+            "total": total_users,
+            "free": max(total_users - paid_users, 0),
+            "paid": paid_users,
+            "active_by_plan": active_by_plan,
+        },
+        "revenue": {
+            "mrr_inr": round(mrr_inr, 2),
+            "yearly_subscription_revenue_365d_inr": round(yearly_revenue_inr, 2),
+            "by_period_and_purpose": revenue,
+        },
+        "movement": movement,
+        "lifecycle": {k: int(v or 0) for k, v in dict(lifecycle).items()},
+        "conversion": {
+            "ever_paid_users": ever_paid,
+            "free_to_paid_pct": round(ever_paid / total_users * 100, 2) if total_users else 0.0,
+        },
+        "credits": {
+            "purchased_orders": int(credit_purchases["orders"] or 0),
+            "purchased_credits": int(credit_purchases["credits"] or 0),
+            "consumed_credits": float(credits["debited"] or 0) - float(credits["refunded"] or 0),
+        },
+    }

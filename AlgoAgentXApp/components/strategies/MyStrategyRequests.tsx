@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
 import { Loader2, RefreshCw, Eye, Clock, Calendar, User } from "lucide-react"
 import { formatDateTimeIST } from "@/lib/timezone";
+import { authFetch } from '@/lib/auth/session'
 
 interface StrategyRequest {
   id: string
@@ -27,22 +28,22 @@ type StrategyStatus = "UNDER_DEVELOPMENT" | "NEEDS_CLARIFICATION" | "REJECTED" |
 const statusConfig = {
   UNDER_DEVELOPMENT: {
     label: "Under Development",
-    color: "bg-blue-100 text-blue-800",
+    color: "border-sky-400/30 bg-sky-500/15 text-sky-200",
     icon: Clock,
   },
   NEEDS_CLARIFICATION: {
     label: "Needs Clarification",
-    color: "bg-yellow-100 text-yellow-800",
+    color: "border-amber-400/30 bg-amber-500/15 text-amber-200",
     icon: Eye,
   },
   REJECTED: {
     label: "Rejected",
-    color: "bg-red-100 text-red-800",
+    color: "border-rose-400/30 bg-rose-500/15 text-rose-200",
     icon: Calendar,
   },
   DEPLOYED: {
     label: "Deployed",
-    color: "bg-green-100 text-green-800",
+    color: "border-emerald-400/30 bg-emerald-500/15 text-emerald-200",
     icon: User,
   },
 }
@@ -57,7 +58,7 @@ export function MyStrategyRequests() {
   const fetchRequests = async () => {
     try {
       setLoading(true)
-      const response = await fetch("/api/v1/strategy-requests/me")
+      const response = await authFetch("/api/v1/strategy-requests/me")
       
       if (!response.ok) {
         throw new Error("Failed to fetch strategy requests")
@@ -110,7 +111,7 @@ export function MyStrategyRequests() {
           <CardDescription>Loading your strategy requests...</CardDescription>
         </CardHeader>
         <CardContent className="flex justify-center py-8">
-          <Loader2 className="h-8 w-8 animate-spin text-gray-500" />
+          <Loader2 className="h-8 w-8 animate-spin text-ink-muted" />
         </CardContent>
       </Card>
     )
@@ -139,7 +140,7 @@ export function MyStrategyRequests() {
       
       <CardContent>
         {requests.length === 0 ? (
-          <div className="text-center py-8 text-gray-500">
+          <div className="text-center py-8 text-ink-muted">
             <p>You haven't submitted any strategy requests yet.</p>
             <p className="text-sm mt-2">Submit a request to get started with custom strategy development.</p>
           </div>
@@ -150,7 +151,7 @@ export function MyStrategyRequests() {
                 <div key={request.id} className="space-y-4">
                   <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
                     <div className="flex-1">
-                      <h3 className="text-lg font-semibold text-gray-900">
+                      <h3 className="text-lg font-semibold text-white">
                         {request.title}
                       </h3>
                       <div className="flex flex-wrap items-center gap-2 mt-1">
@@ -173,20 +174,20 @@ export function MyStrategyRequests() {
                     </div>
                     <div className="flex items-center gap-2">
                       {getStatusBadge(request.status as StrategyStatus)}
-                      <span className="text-xs text-gray-500">
+                      <span className="text-xs text-ink-muted">
                         Updated: {formatDate(request.updated_at)}
                       </span>
                     </div>
                   </div>
 
                   {request.admin_notes && (
-                    <div className="bg-gray-50 border border-gray-200 rounded-lg p-4">
-                      <h4 className="font-medium text-gray-900 mb-2">Admin Notes:</h4>
-                      <p className="text-sm text-gray-700">{request.admin_notes}</p>
+                    <div className="bg-white/[0.04] border border-white/10 rounded-lg p-4">
+                      <h4 className="font-medium text-white mb-2">Admin Notes:</h4>
+                      <p className="text-sm text-ink-secondary">{request.admin_notes}</p>
                     </div>
                   )}
 
-                  <div className="text-xs text-gray-500">
+                  <div className="text-xs text-ink-muted">
                     Requested: {formatDate(request.created_at)}
                   </div>
 

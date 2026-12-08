@@ -1,4 +1,5 @@
 import axiosInstance from "../axios";
+import { updateCsrfToken } from "../auth/session";
 
 export type ProfileStats = {
   total_backtests: number;
@@ -40,6 +41,8 @@ export const profileSettingsApi = {
   },
   changePassword: async (body: { current_password: string; new_password: string }): Promise<{ message: string }> => {
     const response = await axiosInstance.post("/api/v1/profile/change-password", body);
+    // Other devices are signed out; this browser receives a re-issued session + CSRF token.
+    updateCsrfToken(response.data?.csrf_token);
     return response.data;
   },
   getSettings: async (): Promise<AccountSettings> => {

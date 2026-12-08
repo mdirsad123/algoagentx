@@ -58,14 +58,14 @@ const ToastContainer: React.FC<ToastContainerProps> = ({ toasts, onHide }) => {
   const getToastStyles = (type: Toast['type']) => {
     switch (type) {
       case 'success':
-        return 'bg-green-500/90 border-green-400/50 text-white'
+        return 'bg-navy-700/95 border-emerald-400/45 text-emerald-50 shadow-elevated'
       case 'error':
-        return 'bg-red-500/90 border-red-400/50 text-white'
+        return 'bg-navy-700/95 border-rose-400/50 text-rose-50 shadow-elevated'
       case 'warning':
-        return 'bg-yellow-500/90 border-yellow-400/50 text-white'
+        return 'bg-navy-700/95 border-amber-400/50 text-amber-50 shadow-elevated'
       case 'info':
       default:
-        return 'bg-blue-500/90 border-blue-400/50 text-white'
+        return 'bg-navy-700/95 border-sky-400/45 text-sky-50 shadow-elevated'
     }
   }
 
@@ -109,14 +109,14 @@ export const Toast: React.FC<ToastProps> = ({ message, type = 'info', visible, o
   const getToastStyles = () => {
     switch (type) {
       case 'success':
-        return 'bg-green-500/90 border-green-400/50 text-white'
+        return 'bg-navy-700/95 border-emerald-400/45 text-emerald-50 shadow-elevated'
       case 'error':
-        return 'bg-red-500/90 border-red-400/50 text-white'
+        return 'bg-navy-700/95 border-rose-400/50 text-rose-50 shadow-elevated'
       case 'warning':
-        return 'bg-yellow-500/90 border-yellow-400/50 text-white'
+        return 'bg-navy-700/95 border-amber-400/50 text-amber-50 shadow-elevated'
       case 'info':
       default:
-        return 'bg-blue-500/90 border-blue-400/50 text-white'
+        return 'bg-navy-700/95 border-sky-400/45 text-sky-50 shadow-elevated'
     }
   }
 

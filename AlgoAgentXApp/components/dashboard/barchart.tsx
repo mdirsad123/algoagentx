@@ -26,23 +26,24 @@ export function BarChart({ type = "monthly", data = [], onClick }: BarChartProps
       <ReBarChart data={data} barCategoryGap={20}>
         <XAxis
           dataKey="name"
-          stroke="#888888"
+          stroke="#8490A7"
           fontSize={12}
           tickLine={false}
           axisLine={false}
         />
         <YAxis
-          stroke="#888888"
+          stroke="#8490A7"
           fontSize={12}
           tickLine={false}
           axisLine={false}
           tickFormatter={(value) => value.toLocaleString()}
         />
         <Tooltip
-          cursor={{ fill: "rgba(0, 0, 0, 0.1)" }}
+          cursor={{ fill: "rgba(139, 92, 246, 0.08)" }}
           contentStyle={{
-            backgroundColor: "white",
-            border: "1px solid #ccc",
+            backgroundColor: "#1C2540",
+            border: "1px solid rgba(196, 181, 253, 0.22)",
+            color: "#F8FAFC",
             borderRadius: "5px",
             padding: "5px",
           }}
@@ -51,6 +52,6 @@ export function BarChart({ type = "monthly", data = [], onClick }: BarChartProps
       </ReBarChart>
     </ResponsiveContainer>
   ) : (
-    <div className="text-center text-red-600 py-20">No record found</div>
+    <div className="text-center text-ink-secondary py-20">No record found</div>
   );
 }

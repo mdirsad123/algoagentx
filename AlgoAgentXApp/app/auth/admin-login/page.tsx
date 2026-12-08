@@ -2,7 +2,6 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import Image from 'next/image'
 import { ArrowLeft, Eye, EyeOff, Info, Lock, Mail, RefreshCw, ShieldCheck } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -14,6 +13,7 @@ import { useToast } from '@/components/shared/toast'
 import AuthShell from '@/components/auth/AuthShell'
 import { setAuthSession } from '@/lib/auth/session'
 import { ThreeDots } from 'react-loader-spinner'
+import { AlgoAgentXIcon } from '@/components/branding/AlgoAgentXLogo'
 
 const LoginSchema = z.object({
   email: z.string().email({ message: 'Please enter a valid email' }),
@@ -104,19 +104,30 @@ export default function AdminLoginPage() {
     return () => window.clearInterval(timer)
   }, [step, resendSeconds])
 
-  const completeAdminLogin = (accessToken: string, user: any) => {
-    if (!accessToken || !user || (user.role !== 'admin' && user.role !== '1')) {
+  // The admin session is an HttpOnly cookie set by the API after the OTP; only display
+  // data and the CSRF token are kept by the page. Admin sessions are never "remembered".
+  const completeAdminLogin = (data: any) => {
+    const user = data?.user
+    if (!user || user.role !== 'admin') {
       showToast('You are not authorized for admin access', 'error')
       return
     }
     if (typeof window !== 'undefined') {
       window.sessionStorage.removeItem(ADMIN_OTP_CHALLENGE_KEY)
     }
-    setAuthSession(accessToken, user, { rememberMe })
-    axiosInstance.defaults.headers['Authorization'] = `Bearer ${accessToken}`
+    setAuthSession(user, { csrfToken: data?.csrf_token, rememberMe: false })
     showToast('Welcome Admin!', 'success')
-    router.push('/admin/dashboard')
+    const redirect = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('redirect') || '' : ''
+    router.push(redirect.startsWith('/admin') && !redirect.startsWith('//') ? redirect : '/admin/dashboard')
   }
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    if (new URLSearchParams(window.location.search).get('reauth') === '1') {
+      showToast('For security, confirm it is you: sign in again with your password and OTP.', 'info')
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const onSubmit = async (values: LoginValues) => {
     try {
@@ -154,7 +165,8 @@ export default function AdminLoginPage() {
         return
       }
 
-      completeAdminLogin(response.data?.access_token, response.data?.user)
+      // Admin accounts always require the OTP step; a direct session is never accepted here.
+      showToast('Admin sign-in requires email OTP verification.', 'error')
     } catch (err: any) {
       showToast(getApiMessage(err, 'Admin login failed'), 'error')
     } finally {
@@ -177,7 +189,7 @@ export default function AdminLoginPage() {
         otp: cleanOtp,
         remember_me: rememberMe,
       })
-      completeAdminLogin(response.data?.access_token, response.data?.user)
+      completeAdminLogin(response.data)
     } catch (err: any) {
       const msg = getApiMessage(err, 'Invalid or expired OTP.')
       setOtpError(msg)
@@ -227,77 +239,76 @@ export default function AdminLoginPage() {
   return (
     <AuthShell>
       <div className="admin-login-page min-h-[100dvh] w-full overflow-y-auto overflow-x-hidden lg:flex">
-        <div className="hidden lg:flex lg:min-h-[100dvh] lg:w-1/2 app-gradient-bg items-center justify-center p-8 xl:p-12">
+        <div className="hidden lg:flex lg:min-h-[100dvh] lg:w-1/2 app-gradient-bg border-r border-white/[0.06] items-center justify-center p-8 xl:p-12">
           <div className="text-center text-white">
             <div className="mb-8">
-              <Image src="/images/algoagentx_icon.jpeg" alt="AlgoAgentX Logo" width={120} height={120} className="mx-auto mb-4 rounded-xl shadow-2xl" />
+              <AlgoAgentXIcon alt="AlgoAgentX Logo" size={120} className="mx-auto mb-4 rounded-xl shadow-2xl" />
               <h1 className="text-3xl font-bold mb-2 gradient-text">AlgoAgentX</h1>
-              <p className="text-purple-100 text-lg">Secure Admin Console</p>
+              <p className="text-ink-secondary text-lg">Secure Admin Console</p>
             </div>
             <div className="mx-auto max-w-sm space-y-4 text-left">
-              <div className="flex items-center gap-3"><ShieldCheck className="h-5 w-5 text-purple-300" /><span className="text-purple-100">Email OTP protected access</span></div>
-              <div className="flex items-center gap-3"><Lock className="h-5 w-5 text-blue-300" /><span className="text-purple-100">Password + second verification</span></div>
-              <div className="flex items-center gap-3"><Mail className="h-5 w-5 text-green-300" /><span className="text-purple-100">Admin Google login disabled</span></div>
+              <div className="flex items-center gap-3"><ShieldCheck className="h-5 w-5 text-violet-300" /><span className="text-ink-secondary">Email OTP protected access</span></div>
+              <div className="flex items-center gap-3"><Lock className="h-5 w-5 text-violet-300" /><span className="text-ink-secondary">Password + second verification</span></div>
+              <div className="flex items-center gap-3"><Mail className="h-5 w-5 text-violet-300" /><span className="text-ink-secondary">Admin Google login disabled</span></div>
             </div>
           </div>
         </div>
 
         <div className="flex min-h-[100dvh] w-full items-center justify-center px-4 py-6 sm:px-6 sm:py-8 lg:w-1/2 lg:px-8">
-          <div className="admin-login-card w-full max-w-[440px] rounded-3xl border border-white/15 bg-white/10 p-4 shadow-2xl backdrop-blur-2xl sm:p-6 md:p-8">
+          <div className="admin-login-card w-full max-w-[440px] rounded-3xl border border-white/[0.08] bg-navy-800/90 p-4 shadow-elevated backdrop-blur-xl sm:p-6 md:p-8">
             <div className="mb-5 text-center lg:hidden">
-              <Image src="/images/algoagentx_icon.jpeg" alt="AlgoAgentX Logo" width={64} height={64} className="mx-auto mb-3 rounded-2xl shadow-2xl" />
+              <AlgoAgentXIcon alt="AlgoAgentX Logo" size={64} className="mx-auto mb-3 rounded-2xl shadow-2xl" />
               <div className="text-2xl font-black gradient-text">AlgoAgentX</div>
-              <p className="text-sm text-purple-100/80">Secure Admin Console</p>
+              <p className="text-sm text-ink-secondary">Secure Admin Console</p>
             </div>
             {step === 'password' ? (
               <>
                 <div className="mb-5 text-center sm:mb-7">
-                  <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-purple-300/30 bg-purple-500/20 shadow-xl sm:mb-4 sm:h-14 sm:w-14">
-                    <ShieldCheck className="h-7 w-7 text-purple-100" />
+                  <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-brand-lavender/25 bg-brand-violet/15 sm:mb-4 sm:h-14 sm:w-14">
+                    <ShieldCheck className="h-7 w-7 text-ink-secondary" />
                   </div>
-                  <h2 className="mb-2 text-2xl font-bold gradient-text sm:text-3xl">Admin Login</h2>
-                  <p className="text-sm text-purple-100">Admin accounts require email OTP.</p>
+                  <h2 className="mb-2 text-2xl font-bold text-white sm:text-3xl">Admin Login</h2>
+                  <p className="text-sm text-ink-secondary">Admin accounts require email OTP.</p>
                 </div>
 
-                <div className="mb-4 rounded-2xl border border-purple-300/20 bg-purple-500/10 p-3 text-sm text-purple-100 sm:mb-5 sm:p-4">
+                <div className="mb-4 rounded-2xl border border-brand-lavender/20 bg-brand-violet/10 p-3 text-sm text-ink-secondary sm:mb-5 sm:p-4">
                   <div className="flex gap-3">
-                    <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-purple-200" />
+                    <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-violet-300" />
                     <div>
                       <p className="font-semibold text-white">Extra verification enabled</p>
-                      <p className="mt-1 text-purple-100/80">Enter your admin password once. We will send one OTP to your email.</p>
+                      <p className="mt-1 text-ink-secondary">Enter your admin password once. We will send one OTP to your email.</p>
                     </div>
                   </div>
                 </div>
 
                 <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4 sm:space-y-5">
                   <div>
-                    <label htmlFor="admin-email" className="block text-sm font-semibold text-purple-100 mb-2">Email Address</label>
+                    <label htmlFor="admin-email" className="block text-sm font-medium text-slate-200 mb-2">Email Address</label>
                     <div className="relative">
-                      <Mail className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-purple-200/80" />
-                      <Input id="admin-email" type="email" placeholder="admin@company.com" className="h-12 w-full rounded-xl border-white/15 bg-white/10 pl-11 pr-4 text-white placeholder:text-purple-200/60 focus:border-purple-300" {...form.register('email')} />
+                      <Mail className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
+                      <Input id="admin-email" type="email" placeholder="admin@company.com" className="h-12 w-full rounded-xl border-white/[0.12] bg-navy-950/60 pl-11 pr-4 text-white placeholder:text-ink-muted focus:border-brand-lavender/70 focus-visible:ring-brand-violet/30" {...form.register('email')} />
                     </div>
                     {form.formState.errors.email && <p className="mt-1 text-sm text-red-300">{form.formState.errors.email.message}</p>}
                   </div>
 
                   <div>
-                    <label htmlFor="admin-password" className="block text-sm font-semibold text-purple-100 mb-2">Password</label>
+                    <label htmlFor="admin-password" className="block text-sm font-medium text-slate-200 mb-2">Password</label>
                     <div className="relative">
-                      <Lock className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-purple-200/80" />
-                      <Input id="admin-password" type={showPassword ? 'text' : 'password'} placeholder="••••••••" className="h-12 w-full rounded-xl border-white/15 bg-white/10 pl-11 pr-12 text-white placeholder:text-purple-200/60 focus:border-purple-300" {...form.register('password')} />
-                      <button type="button" onClick={() => setShowPassword(!showPassword)} className="absolute right-4 top-1/2 -translate-y-1/2 text-purple-200 hover:text-white" aria-label="Toggle password visibility">
+                      <Lock className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
+                      <Input id="admin-password" type={showPassword ? 'text' : 'password'} placeholder="••••••••" className="h-12 w-full rounded-xl border-white/[0.12] bg-navy-950/60 pl-11 pr-12 text-white placeholder:text-ink-muted focus:border-brand-lavender/70 focus-visible:ring-brand-violet/30" {...form.register('password')} />
+                      <button type="button" onClick={() => setShowPassword(!showPassword)} className="absolute right-4 top-1/2 -translate-y-1/2 text-violet-300 hover:text-white" aria-label="Toggle password visibility">
                         {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
                       </button>
                     </div>
                     {form.formState.errors.password && <p className="mt-1 text-sm text-red-300">{form.formState.errors.password.message}</p>}
                   </div>
 
-                  <label className="group flex items-center gap-2 text-sm text-purple-100" title="Keep this admin session active longer on this trusted device.">
-                    <input type="checkbox" checked={rememberMe} onChange={(e) => setRememberMe(e.target.checked)} className="h-4 w-4 rounded border-white/30 bg-white/10 text-purple-500 focus:ring-purple-400" />
-                    <span>Remember me</span>
-                    <Info className="h-3.5 w-3.5 text-purple-200/70" />
-                  </label>
+                  <p className="flex items-center gap-2 text-xs text-ink-muted">
+                    <Info className="h-3.5 w-3.5" />
+                    <span>Admin sessions end when the browser closes or after 8 hours.</span>
+                  </p>
 
-                  <Button type="submit" disabled={loading} className="h-12 w-full rounded-xl bg-gradient-to-r from-fuchsia-500 to-purple-500 font-semibold text-white shadow-xl hover:from-fuchsia-400 hover:to-purple-400">
+                  <Button type="submit" disabled={loading} className="h-12 w-full rounded-xl bg-gradient-to-r from-brand-purple to-brand-violet font-semibold text-white shadow-glow hover:brightness-110">
                     {loading ? <ThreeDots color="#FFFFFF" height={20} width={40} /> : 'Sign In'}
                   </Button>
                 </form>
@@ -305,21 +316,21 @@ export default function AdminLoginPage() {
             ) : (
               <>
                 <div className="mb-5 text-center sm:mb-7">
-                  <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-purple-300/30 bg-purple-500/20 shadow-xl sm:mb-4 sm:h-14 sm:w-14">
-                    <Mail className="h-7 w-7 text-purple-100" />
+                  <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-brand-lavender/25 bg-brand-violet/15 sm:mb-4 sm:h-14 sm:w-14">
+                    <Mail className="h-7 w-7 text-ink-secondary" />
                   </div>
-                  <h2 className="mb-2 text-2xl font-bold gradient-text sm:text-3xl">Verify Admin OTP</h2>
-                  <p className="text-sm text-purple-100">Enter the 6-digit code sent to your admin email.</p>
+                  <h2 className="mb-2 text-2xl font-bold text-white sm:text-3xl">Verify Admin OTP</h2>
+                  <p className="text-sm text-ink-secondary">Enter the 6-digit code sent to your admin email.</p>
                 </div>
 
-                <div className="mb-4 rounded-2xl border border-purple-300/20 bg-purple-500/10 p-3 text-sm text-purple-100 sm:mb-5 sm:p-4">
+                <div className="mb-4 rounded-2xl border border-brand-lavender/20 bg-brand-violet/10 p-3 text-sm text-ink-secondary sm:mb-5 sm:p-4">
                   <p className="font-semibold text-white">We sent a 6-digit OTP to your admin email.</p>
-                  <p className="mt-1 text-purple-100/80">{maskedEmail}</p>
+                  <p className="mt-1 text-ink-secondary">{maskedEmail}</p>
                 </div>
 
                 <form onSubmit={verifyOtp} className="space-y-5">
                   <div>
-                    <label htmlFor="admin-otp" className="block text-sm font-semibold text-purple-100 mb-2">Admin OTP</label>
+                    <label htmlFor="admin-otp" className="block text-sm font-medium text-slate-200 mb-2">Admin OTP</label>
                     <Input
                       ref={otpInputRef}
                       id="admin-otp"
@@ -335,20 +346,20 @@ export default function AdminLoginPage() {
                       onKeyDown={(event) => {
                         if (event.key === 'Enter' && otp.length === 6) verifyOtp(event as any)
                       }}
-                      className="h-14 w-full rounded-xl border-white/15 bg-white/10 text-center text-2xl font-bold tracking-[0.28em] text-white placeholder:text-purple-200/40 focus:border-purple-300 sm:tracking-[0.45em]"
+                      className="h-14 w-full rounded-xl border-white/[0.12] bg-navy-950/60 text-center text-2xl font-bold tracking-[0.28em] text-white placeholder:text-ink-muted focus:border-brand-lavender/70 focus-visible:ring-brand-violet/30 sm:tracking-[0.45em]"
                     />
-                    {otpError ? <p className="mt-2 text-sm text-red-300">{otpError}</p> : <p className="mt-2 text-xs text-purple-100/70">OTP expires in 10 minutes. Never share this code with anyone.</p>}
+                    {otpError ? <p className="mt-2 text-sm text-red-300">{otpError}</p> : <p className="mt-2 text-xs text-ink-muted">OTP expires in 10 minutes. Never share this code with anyone.</p>}
                   </div>
 
-                  <Button type="submit" disabled={otpLoading || otp.length !== 6} className="h-12 w-full rounded-xl bg-gradient-to-r from-fuchsia-500 to-purple-500 font-semibold text-white shadow-xl hover:from-fuchsia-400 hover:to-purple-400">
+                  <Button type="submit" disabled={otpLoading || otp.length !== 6} className="h-12 w-full rounded-xl bg-gradient-to-r from-brand-purple to-brand-violet font-semibold text-white shadow-glow hover:brightness-110">
                     {otpLoading ? <ThreeDots color="#FFFFFF" height={20} width={40} /> : 'Verify OTP & Open Admin'}
                   </Button>
 
                   <div className="grid gap-3 sm:grid-cols-2">
-                    <Button type="button" variant="outline" className="h-11 rounded-xl border-white/15 bg-white/5 text-purple-100 hover:bg-white/10 hover:text-white" onClick={resetToPasswordStep} disabled={otpLoading}>
+                    <Button type="button" variant="outline" className="h-11 rounded-xl border-white/15 bg-white/5 text-ink-secondary hover:bg-white/10 hover:text-white" onClick={resetToPasswordStep} disabled={otpLoading}>
                       <ArrowLeft className="mr-2 h-4 w-4" /> Change email
                     </Button>
-                    <Button type="button" variant="outline" className="h-11 rounded-xl border-white/15 bg-white/5 text-purple-100 hover:bg-white/10 hover:text-white" onClick={resendOtp} disabled={resendLoading || resendSeconds > 0}>
+                    <Button type="button" variant="outline" className="h-11 rounded-xl border-white/15 bg-white/5 text-ink-secondary hover:bg-white/10 hover:text-white" onClick={resendOtp} disabled={resendLoading || resendSeconds > 0}>
                       <RefreshCw className={`mr-2 h-4 w-4 ${resendLoading ? 'animate-spin' : ''}`} />
                       {resendSeconds > 0 ? `Resend in ${resendSeconds}s` : resendLoading ? 'Resending...' : 'Resend OTP'}
                     </Button>

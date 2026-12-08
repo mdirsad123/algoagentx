@@ -216,3 +216,20 @@ migration.log
 AlgoAgentXAPI/AlgoAgentXMT5Agent/config.json
 # Oracle Cloud SSH keys must never be committed.
 docs/oracle_cloud_keys/
+
+# ----------------------------
+# Release archives and key material must never be committed
+# (archives built from a working tree can contain .env files).
+# ----------------------------
+*.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+*.tgz
+*.p12
+*.pfx
+*.ppk
+id_rsa*
+id_ed25519*
+!*.pub

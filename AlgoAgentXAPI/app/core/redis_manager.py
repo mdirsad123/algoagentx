@@ -47,7 +47,7 @@ class RedisManager:
                 return True
             except Exception as e:
                 self._is_connected = False
-                self._connection_error = str(e)
+                self._connection_error = type(e).__name__
                 logger.error(f"Redis connection failed: {e}")
                 return False
 
@@ -59,7 +59,7 @@ class RedisManager:
                 return True
             except Exception as exc:
                 self._is_connected = False
-                self._connection_error = str(exc)
+                self._connection_error = type(exc).__name__
         return await self.initialize()
 
     def _get_redis_url(self) -> str:
@@ -75,6 +75,19 @@ class RedisManager:
         redis_db = getattr(settings, 'redis_db', 0)
         
         return f"redis://{redis_host}:{redis_port}/{redis_db}"
+
+    def _masked_redis_url(self) -> str:
+        from urllib.parse import urlsplit, urlunsplit
+
+        try:
+            parts = urlsplit(self._get_redis_url())
+            host = parts.hostname or ""
+            netloc = f"{host}:{parts.port}" if parts.port else host
+            if parts.username or parts.password:
+                netloc = f"***@{netloc}"
+            return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+        except Exception:
+            return "redis://***"
 
     @property
     def is_available(self) -> bool:
@@ -98,7 +111,8 @@ class RedisManager:
         status = {
             "redis_available": self.is_available,
             "connection_error": self._connection_error,
-            "redis_url": self._get_redis_url()
+            # Never return the password part of the URL (this payload is served by /health/redis).
+            "redis_url": self._masked_redis_url(),
         }
         
         if self.is_available:
@@ -110,7 +124,7 @@ class RedisManager:
                     "connected_clients": info.get("connected_clients")
                 })
             except Exception as e:
-                status["health_check_error"] = str(e)
+                status["health_check_error"] = type(e).__name__
                 status["redis_available"] = False
         
         return status

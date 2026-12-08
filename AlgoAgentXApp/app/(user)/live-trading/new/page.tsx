@@ -105,8 +105,9 @@ type LiveAccessStatus = {
 
 const extractGateDetail = (error: any): LiveAccessStatus | null => {
   const detail = error?.response?.data?.detail;
-  if (detail && typeof detail === "object" && ["SUBSCRIPTION_REQUIRED", "FUNDED_LIVE_SUBSCRIPTION_REQUIRED"].includes(String(detail.code || ""))) {
-    const fundedOnly = String(detail.code || "") === "FUNDED_LIVE_SUBSCRIPTION_REQUIRED";
+  // UPGRADE_REQUIRED: the user has a plan, but it does not include Live Trading (e.g. BASIC).
+  if (detail && typeof detail === "object" && ["SUBSCRIPTION_REQUIRED", "UPGRADE_REQUIRED", "FUNDED_LIVE_SUBSCRIPTION_REQUIRED", "FUNDED_LIVE_UPGRADE_REQUIRED"].includes(String(detail.code || ""))) {
+    const fundedOnly = String(detail.code || "").startsWith("FUNDED_LIVE_");
     return {
       allowed: fundedOnly ? true : false,
       requires_subscription: !fundedOnly,
@@ -518,8 +519,8 @@ export default function NewLiveDeploymentPage() {
               </div>
             </div>
             <div className="flex gap-2">
-              {accessStatus.recommended_coupon && <Button onClick={() => router.push(`/billing/checkout?type=subscription&plan=PRO&period=MONTHLY&coupon=${encodeURIComponent(accessStatus.recommended_coupon || "")}`)} className="bg-gradient-to-r from-lime-400 to-emerald-500 text-slate-950">Apply Coupon</Button>}
-              <Button onClick={() => router.push("/pricing")} className="bg-gradient-to-r from-fuchsia-500 to-blue-500 text-white">View Plans</Button>
+              {accessStatus.recommended_coupon && <Button onClick={() => router.push(`/billing/checkout?type=subscription&plan=PRO&period=MONTHLY&coupon=${encodeURIComponent(accessStatus.recommended_coupon || "")}`)} className="bg-gradient-to-r from-brand-purple to-brand-violet text-slate-950">Apply Coupon</Button>}
+              <Button onClick={() => router.push("/pricing")} className="bg-gradient-to-r from-brand-purple to-brand-violet text-white">View Plans</Button>
             </div>
           </div>
         </GlassCard>
@@ -547,7 +548,7 @@ export default function NewLiveDeploymentPage() {
                 <button
                   type="button"
                   onClick={() => setForm((prev) => ({ ...prev, account_policy_type: "FUNDED" }))}
-                  className={`rounded-2xl border p-4 text-left transition ${form.account_policy_type === "FUNDED" ? "border-lime-300/50 bg-lime-400/15 ring-1 ring-lime-300/30" : "border-white/10 bg-black/10 hover:border-white/20 hover:bg-white/5"}`}
+                  className={`rounded-2xl border p-4 text-left transition ${form.account_policy_type === "FUNDED" ? "border-emerald-300/50 bg-emerald-400/15 ring-1 ring-emerald-300/30" : "border-white/10 bg-black/10 hover:border-white/20 hover:bg-white/5"}`}
                 >
                   <div className="flex items-center justify-between gap-3"><span className="font-semibold text-white">Funded / Prop Account</span><span className="flex flex-wrap justify-end gap-1"><BadgePill>Subscriber Only</BadgePill>{form.account_policy_type === "FUNDED" && <BadgePill>Selected</BadgePill>}</span></div>
                   <p className="mt-2 text-xs leading-5 text-purple-200/75">Attach an existing funded profile and enforce prop drawdown, phase and dynamic/fixed risk rules server-side. An active paid subscription is required.</p>
@@ -557,18 +558,18 @@ export default function NewLiveDeploymentPage() {
 
             {form.account_policy_type === "FUNDED" && (
               fundedSubscriptionAllowed ? (
-                <div className="rounded-xl border border-lime-400/20 bg-lime-400/10 p-4 text-sm text-lime-100">
+                <div className="rounded-xl border border-emerald-400/20 bg-emerald-400/10 p-4 text-sm text-emerald-100">
                   <div className="flex gap-2"><ShieldCheck className="mt-0.5 h-4 w-4" /><span><strong>Funded Live subscriber access:</strong> active. You may configure a Funded / Prop deployment; broker and funded guard readiness are still validated separately.</span></div>
                 </div>
               ) : (
                 <div className="flex flex-col gap-3 rounded-xl border border-amber-300/25 bg-amber-400/10 p-4 text-sm text-amber-100 md:flex-row md:items-center md:justify-between">
                   <div className="flex gap-2"><ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" /><div><strong>Funded / Prop Live Trading requires an active paid subscription.</strong><div className="mt-1 text-xs text-amber-100/80">The backend also enforces this rule, so the funded deployment cannot be created by bypassing the browser.</div></div></div>
-                  <Button type="button" onClick={() => router.push("/pricing")} className="bg-gradient-to-r from-fuchsia-500 to-blue-500 text-white">View Plans</Button>
+                  <Button type="button" onClick={() => router.push("/pricing")} className="bg-gradient-to-r from-brand-purple to-brand-violet text-white">View Plans</Button>
                 </div>
               )
             )}
 
-            <div className="rounded-xl border border-lime-400/20 bg-lime-400/10 p-4 text-sm text-lime-100">
+            <div className="rounded-xl border border-emerald-400/20 bg-emerald-400/10 p-4 text-sm text-emerald-100">
               <div className="flex gap-2"><ShieldCheck className="mt-0.5 h-4 w-4" /><span>DEMO and LIVE deployments require a connected broker account.</span></div>
             </div>
 
@@ -584,7 +585,7 @@ export default function NewLiveDeploymentPage() {
                   <div className="font-semibold text-white">No connected broker account found.</div>
                   <div>Connect a broker account before creating DEMO or LIVE deployments.</div>
                 </div>
-                <Link href="/brokers" className="rounded-lg bg-lime-500 px-4 py-2 font-semibold text-slate-950 hover:bg-lime-400">Connect Broker</Link>
+                <Link href="/brokers" className="rounded-lg bg-brand-purple px-4 py-2 font-semibold text-white hover:bg-brand-violet">Connect Broker</Link>
               </div>
             )}
 
@@ -594,7 +595,7 @@ export default function NewLiveDeploymentPage() {
                   <div className="font-semibold text-white">No connected broker found for this mode.</div>
                   <div>No connected broker account found for this mode.</div>
                 </div>
-                <Link href="/brokers" className="rounded-lg bg-lime-500 px-4 py-2 font-semibold text-slate-950 hover:bg-lime-400">Connect Broker</Link>
+                <Link href="/brokers" className="rounded-lg bg-brand-purple px-4 py-2 font-semibold text-white hover:bg-brand-violet">Connect Broker</Link>
               </div>
             )}
 
@@ -604,7 +605,7 @@ export default function NewLiveDeploymentPage() {
                   <div className="font-semibold text-white">No connected DEMO broker found.</div>
                   <div>Connect a DEMO broker account, or switch to LIVE if your LIVE broker account is connected.</div>
                 </div>
-                <Link href="/brokers" className="rounded-lg bg-lime-500 px-4 py-2 font-semibold text-slate-950 hover:bg-lime-400">Connect Broker</Link>
+                <Link href="/brokers" className="rounded-lg bg-brand-purple px-4 py-2 font-semibold text-white hover:bg-brand-violet">Connect Broker</Link>
               </div>
             )}
 
@@ -685,9 +686,9 @@ export default function NewLiveDeploymentPage() {
             </div>
 
             {form.account_policy_type === "FUNDED" && (
-              <div className="space-y-4 rounded-2xl border border-lime-300/20 bg-lime-300/5 p-5">
+              <div className="space-y-4 rounded-2xl border border-emerald-300/20 bg-emerald-300/5 p-5">
                 <div className="flex items-start gap-3">
-                  <ShieldCheck className="mt-0.5 h-5 w-5 text-lime-300" />
+                  <ShieldCheck className="mt-0.5 h-5 w-5 text-emerald-300" />
                   <div><h3 className="font-semibold text-white">Funded Account Guard</h3><p className="text-xs text-purple-200/75">Prop-firm rules are enforced by the API from fresh broker balance/equity. Legacy fallback deployment capital is never used for funded sizing.</p></div>
                 </div>
                 <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
@@ -714,8 +715,8 @@ export default function NewLiveDeploymentPage() {
                   <div><span className="text-purple-300">Broker balance</span><div className="mt-1 font-medium text-white">{brokerFinancials.balance ?? "Not synced"}</div></div>
                   <div><span className="text-purple-300">Broker equity</span><div className="mt-1 font-medium text-white">{brokerFinancials.equity ?? "Not synced"}</div></div>
                   <div><span className="text-purple-300">Broker currency</span><div className="mt-1 font-medium text-white">{brokerFinancials.currency || "Not synced"}</div></div>
-                  <div><span className="text-purple-300">Broker freshness</span><div className={`mt-1 font-medium ${brokerMetricsFresh ? "text-lime-200" : "text-amber-200"}`}>{brokerMetricsFresh ? "Fresh" : "Stale / not synchronized"}</div></div>
-                  <div><span className="text-purple-300">Broker Compatibility / Guard Readiness</span><div className={`mt-1 font-medium ${fundedCompatibilityReady ? "text-lime-200" : "text-amber-200"}`}>{fundedCompatibilityReady ? "READY" : "BLOCKED — sync valid balance/equity and verify currency"}</div></div>
+                  <div><span className="text-purple-300">Broker freshness</span><div className={`mt-1 font-medium ${brokerMetricsFresh ? "text-emerald-200" : "text-amber-200"}`}>{brokerMetricsFresh ? "Fresh" : "Stale / not synchronized"}</div></div>
+                  <div><span className="text-purple-300">Broker Compatibility / Guard Readiness</span><div className={`mt-1 font-medium ${fundedCompatibilityReady ? "text-emerald-200" : "text-amber-200"}`}>{fundedCompatibilityReady ? "READY" : "BLOCKED — sync valid balance/equity and verify currency"}</div></div>
                 </div>}
 
                 {form.funded_risk_mode === "DYNAMIC" && selectedFundedProfile && <div className="rounded-xl border border-white/10 bg-black/10 p-4"><div className="mb-2 text-xs font-semibold uppercase tracking-wide text-purple-200">Dynamic risk ladder snapshot</div><div className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">{(selectedFundedProfile.risk_tiers || []).filter((t) => t.is_active).map((tier) => <div key={`${tier.sort_order}-${tier.name}`} className="rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-xs text-purple-100"><div className="font-medium text-white">{tier.name}</div><div>{tier.min_account_return_pct == null ? "−∞" : `${(Number(tier.min_account_return_pct) * 100).toFixed(2)}%`} → {tier.max_account_return_pct == null ? "+∞" : `${(Number(tier.max_account_return_pct) * 100).toFixed(2)}%`} · Risk {(Number(tier.risk_percent) * 100).toFixed(2)}%</div></div>)}</div></div>}
@@ -727,14 +728,14 @@ export default function NewLiveDeploymentPage() {
             )}
 
             {isUpstox && <div className="rounded-xl border border-cyan-400/25 bg-cyan-400/10 p-4 text-sm text-cyan-100">Upstox deployment requires the Upstox instrument key. Example Reliance: NSE_EQ|INE002A01018.</div>}
-            {isCtrader && <div className="rounded-xl border border-fuchsia-400/25 bg-fuchsia-400/10 p-4 text-sm text-fuchsia-100">cTrader deployment uses the selected synced cTrader account. LIVE also requires platform cTrader LIVE configuration.</div>}
+            {isCtrader && <div className="rounded-xl border border-purple-400/25 bg-purple-400/10 p-4 text-sm text-purple-100">cTrader deployment uses the selected synced cTrader account. LIVE also requires platform cTrader LIVE configuration.</div>}
 
             <div className="flex flex-wrap gap-4 rounded-xl border border-white/10 bg-white/5 p-4">
               <label className="flex items-center gap-2 text-sm text-purple-100"><input type="checkbox" checked={form.allow_short} onChange={(e) => setForm({ ...form, allow_short: e.target.checked })} />Allow short<FieldHelpTooltip label="Allow short" content="Allow the strategy to open short/sell positions when sell signals are approved." /></label>
               <label className="flex items-center gap-2 text-sm text-purple-100"><input type="checkbox" checked={form.auto_trade_enabled} onChange={(e) => setForm({ ...form, auto_trade_enabled: e.target.checked })} />Auto trade enabled<FieldHelpTooltip label="Auto trade enabled" content="When enabled, approved signals can be sent to the execution engine. Keep disabled until QA is complete." /></label>
             </div>
 
-            <Button disabled={saving || !form.strategy_id || !form.broker_account_id || selectedPolicyAccessBlocked || (form.account_policy_type === "FUNDED" && !fundedCompatibilityReady)} className="border-0 bg-gradient-to-r from-lime-400 to-emerald-500 text-slate-950 hover:from-lime-300 hover:to-emerald-400">{selectedPolicyAccessBlocked ? (form.account_policy_type === "FUNDED" ? "Funded Subscription Required" : "Subscription Required") : saving ? "Creating..." : "Create Deployment"}</Button>
+            <Button disabled={saving || !form.strategy_id || !form.broker_account_id || selectedPolicyAccessBlocked || (form.account_policy_type === "FUNDED" && !fundedCompatibilityReady)} className="border-0 bg-gradient-to-r from-brand-purple to-brand-violet text-white hover:brightness-110">{selectedPolicyAccessBlocked ? (form.account_policy_type === "FUNDED" ? "Funded Subscription Required" : "Subscription Required") : saving ? "Creating..." : "Create Deployment"}</Button>
           </form>
         )}
       </GlassCard>

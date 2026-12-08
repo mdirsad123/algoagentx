@@ -32,6 +32,7 @@ from ...services.market_data.providers import (
     get_market_data_provider,
     normalize_provider_name,
 )
+from ...services.instrument_eligibility import market_data_block_reason
 from ...utils.api_response import success_response
 
 router = APIRouter()
@@ -307,6 +308,16 @@ async def _validate_instrument_if_provided(db: AsyncSession, instrument_id: int 
         raise HTTPException(status_code=404, detail=f"Instrument with ID {instrument_id} not found")
 
 
+async def _require_active_instrument_for_write(db: AsyncSession, instrument_id: int | None, *, dry_run: bool = False) -> None:
+    """Imports that WRITE canonical candles follow Market Master availability: an inactive
+    instrument accepts no new history (dry-run validation and reads stay available)."""
+    if instrument_id is None or dry_run:
+        return
+    blocked = market_data_block_reason(await db.get(Instrument, instrument_id))
+    if blocked:
+        raise HTTPException(status_code=409, detail=blocked)
+
+
 @router.get("/catalog")
 async def get_market_data_catalog(
     db: AsyncSession = Depends(get_db),
@@ -382,6 +393,7 @@ async def upload_market_data_csv(
     current_user: dict = Depends(get_admin_user),
 ):
     await _validate_instrument_if_provided(db, instrument_id)
+    await _require_active_instrument_for_write(db, instrument_id, dry_run=dry_run)
 
     normalized_timeframe = timeframe.strip().lower()
     if not _is_supported_timeframe(normalized_timeframe):
@@ -555,6 +567,7 @@ async def fetch_market_data_import(
     current_user: dict = Depends(get_admin_user),
 ):
     await _validate_instrument_if_provided(db, request.instrument_id)
+    await _require_active_instrument_for_write(db, request.instrument_id, dry_run=bool(getattr(request, "dry_run", False)))
 
     provider_name = normalize_provider_name(request.provider)
 
@@ -677,6 +690,7 @@ async def refresh_missing_market_data(
     current_user: dict = Depends(get_admin_user),
 ):
     await _validate_instrument_if_provided(db, request.instrument_id)
+    await _require_active_instrument_for_write(db, request.instrument_id, dry_run=bool(getattr(request, "dry_run", False)))
 
     provider_name = normalize_provider_name(request.provider)
     normalized_timeframe = request.timeframe.strip().lower()
@@ -819,6 +833,7 @@ async def enqueue_market_data_import(
     current_user: dict = Depends(get_admin_user),
 ):
     await _validate_instrument_if_provided(db, request.instrument_id)
+    await _require_active_instrument_for_write(db, request.instrument_id, dry_run=bool(getattr(request, "dry_run", False)))
     job = await AdminMarketDataService.enqueue_market_data_job(
         db=db,
         admin_user_id=str(current_user["user_id"]),
@@ -836,6 +851,7 @@ async def enqueue_market_data_upload(
     current_user: dict = Depends(get_admin_user),
 ):
     await _validate_instrument_if_provided(db, request.instrument_id)
+    await _require_active_instrument_for_write(db, request.instrument_id, dry_run=bool(getattr(request, "dry_run", False)))
     job = await AdminMarketDataService.enqueue_market_data_job(
         db=db,
         admin_user_id=str(current_user["user_id"]),
@@ -853,6 +869,7 @@ async def enqueue_market_data_refresh(
     current_user: dict = Depends(get_admin_user),
 ):
     await _validate_instrument_if_provided(db, request.instrument_id)
+    await _require_active_instrument_for_write(db, request.instrument_id, dry_run=bool(getattr(request, "dry_run", False)))
     job = await AdminMarketDataService.enqueue_market_data_job(
         db=db,
         admin_user_id=str(current_user["user_id"]),

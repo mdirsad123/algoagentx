@@ -14,16 +14,21 @@ import {
   Sparkles,
   Target,
   TrendingUp,
+  Wand2,
 } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
 
 import { EmptyState } from "@/components/shared/EmptyState";
+import { CreateStrategyPanel } from "@/components/strategies/authoring/CreateStrategyPanel";
+import { MyCreatedStrategies } from "@/components/strategies/authoring/MyCreatedStrategies";
+import { CommunityStrategies } from "@/components/strategies/authoring/CommunityStrategies";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { GlassCard } from "@/components/ui/GlassCard";
 import { PageHeader } from "@/components/ui/PageHeader";
 import apiClient from "../../../lib/axios";
 import { formatDateTimeIST } from "@/lib/timezone";
+import { hasSession } from "@/lib/auth/session";
 
 type StrategyAttachment = {
   id: string;
@@ -129,6 +134,9 @@ const initialForm: StrategyRequestPayload = {
   notes: "",
 };
 
+type StrategiesTab = "create" | "templates" | "request" | "my";
+const STRATEGY_TABS: StrategiesTab[] = ["create", "templates", "request", "my"];
+
 const STATUS_LABEL: Record<string, string> = {
   DRAFT: "Draft",
   PENDING: "Pending Review",
@@ -196,9 +204,10 @@ type ApiEnvelope<T> = {
   data?: T;
 };
 
+// Sessions are HttpOnly cookies; this only tells whether the browser appears signed in.
 const getToken = () => {
   if (typeof window === "undefined") return null;
-  return localStorage.getItem("access_token");
+  return hasSession() ? "session" : null;
 };
 
 const unwrap = <T,>(payload: ApiEnvelope<T> | T): T => {
@@ -244,7 +253,9 @@ export default function StrategiesPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
 
-  const [activeTab, setActiveTab] = useState<"templates" | "request" | "my">("templates");
+  const [activeTab, setActiveTab] = useState<StrategiesTab>("create");
+  const [editRequest, setEditRequest] = useState<{ id: string; nonce: number } | null>(null);
+  const [createdRefreshKey, setCreatedRefreshKey] = useState(0);
   const [templates, setTemplates] = useState<StrategyItem[]>([]);
   const [myStrategies, setMyStrategies] = useState<StrategyItem[]>([]);
   const [myRequests, setMyRequests] = useState<StrategyRequestItem[]>([]);
@@ -310,8 +321,8 @@ export default function StrategiesPage() {
 
   useEffect(() => {
     const tab = searchParams.get("tab");
-    if (tab === "request" || tab === "my" || tab === "templates") {
-      setActiveTab(tab);
+    if (tab && (STRATEGY_TABS as string[]).includes(tab)) {
+      setActiveTab(tab as StrategiesTab);
     }
   }, [searchParams]);
 
@@ -477,7 +488,7 @@ export default function StrategiesPage() {
       <div className="mt-3 flex flex-wrap gap-2">
         <Badge className="border-sky-500/30 bg-sky-500/10 text-sky-200">Backtest Ready</Badge>
         {paperReady ? <Badge className="border-emerald-500/30 bg-emerald-500/10 text-emerald-200">Paper Ready</Badge> : null}
-        {demoReady ? <Badge className="border-lime-500/30 bg-lime-500/10 text-lime-200">Demo Ready</Badge> : null}
+        {demoReady ? <Badge className="border-emerald-500/30 bg-emerald-500/10 text-emerald-200">Demo Ready</Badge> : null}
         <Badge className={liveApproved ? "border-amber-500/30 bg-amber-500/10 text-amber-200" : "border-border/60 bg-card/40 text-muted-foreground"}>
           {liveApproved ? "Live Approved" : "Live Locked"}
         </Badge>
@@ -578,7 +589,7 @@ export default function StrategiesPage() {
                 <h3 className="line-clamp-2 text-lg font-semibold tracking-tight text-foreground">
                   {request.title || request.name || "Untitled request"}
                 </h3>
-                {isRefinement ? <Badge className="border-primary/30 bg-primary/10 text-primary">Refinement Request</Badge> : null}
+                {isRefinement ? <Badge className="border-primary/30 bg-primary/10 text-violet-300">Refinement Request</Badge> : null}
               </div>
               <p className="line-clamp-3 text-sm leading-6 text-muted-foreground">{requestMessage(status)}</p>
             </div>
@@ -769,8 +780,8 @@ export default function StrategiesPage() {
     if (!myRequests.length && !myStrategies.length) {
       return (
         <EmptyState
-          title="No Requests or Strategies"
-          description="Submit your first custom strategy request. It will appear here with status updates."
+          title="No Strategy Requests"
+          description="Ask our team to build a strategy for you. Requests and the strategies built from them appear here with status updates."
           action={
             <Button onClick={() => setActiveTab("request")} className="rounded-xl bg-primary text-primary-foreground hover:bg-primary/90">
               <Plus className="mr-2 h-4 w-4" />
@@ -868,15 +879,25 @@ export default function StrategiesPage() {
     <div className="space-y-6">
       <PageHeader
         title="Trading Strategies"
-        subtitle="Explore templates, request professional strategy builds, and track deployment status."
+        subtitle="Create your own strategies, explore templates, request professional builds, and track deployment status."
         actions={
+          <div className="flex flex-wrap gap-2">
           <Button
-            onClick={() => setActiveTab("request")}
+            onClick={() => setActiveTab("create")}
             className="rounded-xl bg-primary text-primary-foreground hover:bg-primary/90"
+          >
+            <Wand2 className="mr-2 h-4 w-4" />
+            Create Strategy
+          </Button>
+          <Button
+            variant="outline"
+            onClick={() => setActiveTab("request")}
+            className="rounded-xl border-border/60 bg-card/30 text-foreground hover:bg-card/50"
           >
             <Plus className="mr-2 h-4 w-4" />
             Request Strategy
           </Button>
+          </div>
         }
       />
 
@@ -901,6 +922,7 @@ export default function StrategiesPage() {
       <div className="rounded-xl border border-border/50 bg-card/30 p-2 shadow-xl backdrop-blur-xl">
         <div className="flex flex-wrap gap-2">
           {[
+            { key: "create", label: "Create Strategy", icon: Wand2 },
             { key: "templates", label: "Templates", icon: Sparkles },
             { key: "request", label: "Request Strategy", icon: Target },
             { key: "my", label: "My Strategies", icon: TrendingUp },
@@ -911,10 +933,11 @@ export default function StrategiesPage() {
             return (
               <button
                 key={tab.key}
-                onClick={() => setActiveTab(tab.key as "templates" | "request" | "my")}
+                type="button"
+                onClick={() => setActiveTab(tab.key as StrategiesTab)}
                 className={`inline-flex items-center rounded-xl border px-4 py-2 text-sm font-medium transition-colors ${
                   active
-                    ? "border-primary/40 bg-primary/15 text-primary"
+                    ? "border-primary/40 bg-primary/15 text-violet-300"
                     : "border-transparent text-muted-foreground hover:border-border/50 hover:bg-card/40 hover:text-foreground"
                 }`}
               >
@@ -926,8 +949,31 @@ export default function StrategiesPage() {
         </div>
       </div>
 
-      {activeTab === "templates" && renderTemplates()}
-      {activeTab === "my" && renderMyStrategies()}
+      {/* Kept mounted so unsaved authoring work survives switching tabs. */}
+      <div hidden={activeTab !== "create"}>
+        <CreateStrategyPanel editRequest={editRequest} onChanged={() => setCreatedRefreshKey((key) => key + 1)} />
+      </div>
+      {activeTab === "templates" && (
+        <div className="space-y-10">
+          {renderTemplates()}
+          <CommunityStrategies />
+        </div>
+      )}
+      {activeTab === "my" && (
+        <div className="space-y-10">
+          {getToken() ? (
+            <MyCreatedStrategies
+              refreshKey={createdRefreshKey}
+              onCreate={() => setActiveTab("create")}
+              onEdit={(id) => {
+                setEditRequest((prev) => ({ id, nonce: (prev?.nonce ?? 0) + 1 }));
+                setActiveTab("create");
+              }}
+            />
+          ) : null}
+          {renderMyStrategies()}
+        </div>
+      )}
 
       {activeTab === "request" && (
         <GlassCard className="border border-border/60 bg-card/30 shadow-xl backdrop-blur-xl">

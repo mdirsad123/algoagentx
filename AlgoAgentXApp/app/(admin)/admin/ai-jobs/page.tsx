@@ -29,6 +29,7 @@ import { LoadingSkeleton } from "@/components/ui/loading-skeleton"
 import { Pagination } from "@/components/ui/pagination"
 import { withLocale } from "@/lib/route"
 import { formatDateTimeIST } from "@/lib/timezone";
+import { authFetch } from '@/lib/auth/session'
 
 interface AIJob {
   id: string
@@ -83,7 +84,7 @@ export default function AdminAIJobsPage() {
         ...(filters.to_date && { to_date: filters.to_date })
       })
 
-      const response = await fetch(`/api/v1/admin/ai-jobs?${params}`)
+      const response = await authFetch(`/api/v1/admin/ai-jobs?${params}`)
       if (!response.ok) {
         throw new Error("Failed to fetch AI jobs")
       }
@@ -119,7 +120,7 @@ export default function AdminAIJobsPage() {
       case "running": return "bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-300"
       case "pending": return "bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-300"
       case "failed": return "bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-300"
-      default: return "bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-300"
+      default: return "bg-gray-100 text-gray-800 dark:bg-navy-700 dark:text-ink-secondary"
     }
   }
 
@@ -136,7 +137,7 @@ export default function AdminAIJobsPage() {
       case "running": return <Play className="h-4 w-4 text-blue-600" />
       case "pending": return <Clock className="h-4 w-4 text-yellow-600" />
       case "failed": return <XCircle className="h-4 w-4 text-red-600" />
-      default: return <Clock className="h-4 w-4 text-gray-600" />
+      default: return <Clock className="h-4 w-4 text-ink-muted" />
     }
   }
 
@@ -219,12 +220,12 @@ export default function AdminAIJobsPage() {
             
             <div className="space-y-2">
               <Label htmlFor="status">Status</Label>
-              <Select value={filters.status} onValueChange={(value) => handleFilterChange("status", value)}>
+              <Select value={filters.status || "all"} onValueChange={(value) => handleFilterChange("status", value === "all" ? "" : value)}>
                 <SelectTrigger>
                   <SelectValue placeholder="All statuses" />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="">All statuses</SelectItem>
+                  <SelectItem value="all">All statuses</SelectItem>
                   <SelectItem value="pending">Pending</SelectItem>
                   <SelectItem value="running">Running</SelectItem>
                   <SelectItem value="completed">Completed</SelectItem>
@@ -342,9 +343,9 @@ export default function AdminAIJobsPage() {
                         </TableCell>
                         <TableCell>
                           <div className="flex items-center gap-2">
-                            <div className="w-20 bg-gray-200 rounded-full h-2 dark:bg-gray-700">
+                            <div className="w-20 rounded-full h-2 bg-navy-700">
                               <div 
-                                className="bg-blue-600 h-2 rounded-full" 
+                                className="bg-brand-violet h-2 rounded-full" 
                                 style={{ width: `${job.progress}%` }}
                               ></div>
                             </div>

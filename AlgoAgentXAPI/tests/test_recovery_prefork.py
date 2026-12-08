@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 from uuid import uuid4
 
@@ -13,6 +14,10 @@ from app.services.live.recovery_lifecycle import keys
 
 @pytest.mark.parametrize('fault', ['crash', 'timeout'])
 def test_real_prefork_parent_cleans_lost_child(tmp_path, fault):
+    if sys.platform != 'linux' or not Path('/app/scripts/recovery_fault_worker.py').exists():
+        # Celery prefork + SIGKILL semantics, and the worker script path, exist only in the
+        # Linux API image. Run it there with the source mounted and RECOVERY_TEST_REDIS_URL set.
+        pytest.skip('Linux API container only (Celery prefork, SIGKILL, /app path)')
     url = os.environ.get('RECOVERY_TEST_REDIS_URL')
     if not url or not url.endswith('/15'):
         pytest.skip('Explicit isolated Redis DB 15 required')

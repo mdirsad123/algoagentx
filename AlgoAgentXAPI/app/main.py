@@ -87,10 +87,21 @@ async def lifespan(app: FastAPI):
     else:
         logger.debug("Live broker sync background loop disabled")
 
+    subscription_sweep_task = None
+    if getattr(settings, "subscription_lifecycle_sweep_enabled", True):
+        from .services.subscriptions.expiry import subscription_lifecycle_loop
+        subscription_sweep_task = asyncio.create_task(subscription_lifecycle_loop(), name="subscription-lifecycle-sweep")
+
     try:
         yield
     finally:
         logger.debug("Shutting down AlgoAgentX API")
+        if subscription_sweep_task is not None:
+            subscription_sweep_task.cancel()
+            try:
+                await subscription_sweep_task
+            except asyncio.CancelledError:
+                pass
         redis_reconnect_task.cancel()
         try:
             await redis_reconnect_task
@@ -115,8 +126,10 @@ app = FastAPI(
     title="AlgoAgentX API",
     description="AlgoAgentX trading platform API",
     version="1.0.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
+    # Interactive API docs are a reconnaissance aid: disabled in production.
+    docs_url=None if settings.is_production else "/docs",
+    redoc_url=None if settings.is_production else "/redoc",
+    openapi_url=None if settings.is_production else "/openapi.json",
     lifespan=lifespan,
 )
 
@@ -124,25 +137,38 @@ app.add_middleware(HealthCheckMiddleware)
 app.add_middleware(RequestIDMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 
-cors_origins = list(
-    {
-        *settings.allowed_origins,
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:3001",
-        "http://127.0.0.1:3001",
-    }
-)
+CORS_ALLOW_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+CORS_ALLOW_HEADERS = ["Authorization", "Content-Type", "Accept", "X-CSRF-Token", "X-Requested-With", "X-Request-ID"]
+CORS_EXPOSE_HEADERS = ["X-Request-ID", "Content-Disposition", "Retry-After"]
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=cors_origins,
-    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["*"],
-)
+
+def build_cors_options() -> dict:
+    """Credentialed CORS. Production/staging: only the exact configured origins (no
+    wildcard, no localhost, no regex). Development also allows local dev servers."""
+    configured = [o for o in settings.allowed_origins if o and o.strip() != "*"]
+    if settings.is_production or settings.is_staging:
+        # A staging stack run on this machine (web on localhost:3000) may opt in to the
+        # exact localhost origins it lists in WEB_ORIGIN. Never honoured in production.
+        keep_local = settings.is_staging and bool(getattr(settings, "cors_allow_local_origins", False))
+        origins = [o for o in configured if keep_local or ("localhost" not in o and "127.0.0.1" not in o)]
+        regex = None
+    else:
+        origins = list(dict.fromkeys(configured + [
+            "http://localhost:3000", "http://127.0.0.1:3000", "http://localhost:3001", "http://127.0.0.1:3001",
+        ]))
+        regex = r"https?://(localhost|127\.0\.0\.1)(:\d+)?"
+    return {
+        "allow_origins": origins,
+        "allow_origin_regex": regex,
+        "allow_credentials": True,
+        "allow_methods": CORS_ALLOW_METHODS,
+        "allow_headers": CORS_ALLOW_HEADERS,
+        "expose_headers": CORS_EXPOSE_HEADERS,
+        "max_age": 600,
+    }
+
+
+app.add_middleware(CORSMiddleware, **build_cors_options())
 
 app.include_router(api_router, prefix="/api/v1")
 
@@ -165,7 +191,7 @@ async def redis_health_check():
         logger.exception("Redis health check failed")
         return {
             "redis_available": False,
-            "error": str(exc),
+            "error": type(exc).__name__,
             "message": "Failed to check Redis health",
         }
 
@@ -179,7 +205,7 @@ async def database_health_check():
         return {"db_available": True}
     except Exception as exc:
         logger.exception("Database health check failed")
-        return {"db_available": False, "error": str(exc)}
+        return {"db_available": False, "error": type(exc).__name__}
 
 
 @app.get("/ready")

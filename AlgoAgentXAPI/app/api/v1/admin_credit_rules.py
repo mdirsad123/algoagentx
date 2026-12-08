@@ -54,7 +54,7 @@ class CreditRulePayload(BaseModel):
 
     @model_validator(mode="after")
     def validate_rule(self):
-        if self.operation_type not in {"BACKTEST", "AI_SCREENER", "LIVE_DEPLOYMENT", "OTHER"}:
+        if self.operation_type not in {"BACKTEST", "AI_SCREENER", "BACKTEST_AI_ANALYSIS", "SUPPORT_AI", "LIVE_DEPLOYMENT", "OTHER"}:
             raise ValueError("Invalid operation type")
         if self.market and self.market not in {"FOREX", "INDIAN", "CRYPTO", "ALL"}:
             raise ValueError("Invalid market")

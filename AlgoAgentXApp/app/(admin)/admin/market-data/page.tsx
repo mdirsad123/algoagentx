@@ -83,7 +83,7 @@ function SummaryCard({ title, summary }: { title: string; summary: AdminMarketDa
     <div className="mt-4 rounded-2xl border border-border/60 bg-card/25 p-4">
       <div className="mb-3 flex items-center justify-between gap-3">
         <h3 className="text-sm font-semibold text-foreground">{title}</h3>
-        <Badge className="border-primary/30 bg-primary/10 text-primary">Import Summary</Badge>
+        <Badge className="border-primary/30 bg-primary/10 text-violet-300">Import Summary</Badge>
       </div>
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
         {rows.map(([label, value]) => (
@@ -495,7 +495,7 @@ export default function AdminMarketDataPage() {
                 <p className="text-xs uppercase tracking-wide text-muted-foreground">{card.label}</p>
                 <p className="mt-2 text-xl font-semibold text-foreground">{card.value}</p>
               </div>
-              <div className="rounded-xl border border-border/60 bg-card/40 p-2 text-primary">{card.icon}</div>
+              <div className="rounded-xl border border-border/60 bg-card/40 p-2 text-violet-300">{card.icon}</div>
             </div>
           </GlassCard>
         ))}

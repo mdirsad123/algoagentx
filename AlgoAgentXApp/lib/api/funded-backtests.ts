@@ -1,6 +1,6 @@
 import axiosInstance from "@/lib/axios";
 import { HEAVY_API_TIMEOUT_MS, POLLING_API_TIMEOUT_MS } from "@/lib/api-timeouts";
-import type { AdvancedBacktestFilters, TradeChartContextResponse } from "@/lib/api/backtests";
+import type { AdvancedBacktestFilters, RunCostSummaryFields, TradeChartContextResponse, TradeCostFields, TradingCostsPreview } from "@/lib/api/backtests";
 
 type ApiEnvelope<T> = { success?: boolean; data?: T; message?: string };
 const unwrap = <T,>(payload: ApiEnvelope<T> | T): T => {
@@ -143,6 +143,8 @@ export interface FundedPreviewResponse {
   warnings?: string[];
   credit_policy?: string;
   billing?: FundedBacktestBillingPreview;
+  /** Same trading-cost check the funded run executes; null when no costs section was sent. */
+  trading_costs?: TradingCostsPreview | null;
 }
 
 export interface FundedRunResponse {
@@ -242,7 +244,8 @@ export const fundedBacktestsApi = {
   },
 };
 
-export interface FundedHistoryItem {
+/** Cost totals come from the funded simulation at funded position size (absent for cost-free/legacy runs). */
+export interface FundedHistoryItem extends RunCostSummaryFields {
   id: string;
   profile_id?: string;
   account_name?: string | null;
@@ -268,15 +271,146 @@ export interface FundedHistoryItem {
   estimated_payout_amount?: number | string | null;
   created_at?: string;
   failure_reason?: string | null;
+  /** Stored runtime snapshot; its ``costs`` section records whether the run used trading costs. */
+  runtime_config_snapshot?: Record<string, any> | null;
 }
 
-export interface FundedPaged<T> { items: T[]; page: number; page_size: number; total?: number; status_counts?: Record<string, number> }
-export interface FundedTradeRecord extends Record<string, any> { id: string; trade_number: number; entry_time: string; exit_time?: string | null; side: string; pnl?: number | string | null }
+export interface FundedListSummary {
+  total_runs: number;
+  status_breakdown: Record<string, number>;
+  avg_return_pct: number | null;
+  avg_max_drawdown_pct: number | null;
+  passed_runs: number;
+  pnl_by_currency: Array<{ currency: string; runs: number; net_profit: number | null }>;
+  unknown_currency_runs: number;
+}
+export interface FundedPaged<T> { items: T[]; page: number; page_size: number; total?: number; status_counts?: Record<string, number>; summary?: FundedListSummary }
+export interface FundedTradeRecord extends Record<string, any>, TradeCostFields { id: string; trade_number: number; entry_time: string; exit_time?: string | null; side: string; pnl?: number | string | null }
 export interface FundedDailyRecord extends Record<string, any> { id: string; trading_date: string; day_pnl: number | string; qualifying_day: boolean }
 export interface FundedEventRecord extends Record<string, any> { id: string; event_timestamp: string; event_type: string; event_title: string; message?: string | null }
 export interface FundedEquityPoint { sequence: number; timestamp: string; balance?: number | string | null; equity?: number | string | null; daily_dd_pct?: number | string | null; max_dd_pct?: number | string | null; phase?: number | null; event?: string | null }
 
+/** Owner-scoped filters shared by the funded history list and its calendar. */
+export interface FundedHistoryFilterQuery {
+  status?: string;
+  profile_id?: string;
+  strategy_id?: string;
+  instrument_id?: number;
+  start_date_from?: string;
+  start_date_to?: string;
+}
+
+export type FundedCalendarDayStatus = "QUALIFYING" | "PARTIAL" | "NOT_QUALIFYING" | "FAILED" | "NO_TRADES";
+
+export interface FundedCalendarDay {
+  /** Trading date as defined by each account's rule timezone (yyyy-mm-dd). */
+  date: string;
+  pnl: number;
+  /** Balance-weighted fraction: sum(day PnL) / sum(start balances). */
+  return_pct: number | null;
+  start_balance: number;
+  trades: number;
+  winning_trades: number;
+  losing_trades: number;
+  /** Worst single account's daily drawdown (fraction). */
+  worst_daily_drawdown_pct: number | null;
+  worst_daily_drawdown_amount: number | null;
+  accounts: number;
+  trading_accounts: number;
+  qualifying_accounts: number;
+  failed_accounts: number;
+  status: FundedCalendarDayStatus;
+}
+
+export interface FundedCalendarProfile {
+  profile_id: string | null;
+  name: string;
+  provider_name?: string | null;
+  challenge_type?: string | null;
+  account_size: number | null;
+  runs: number;
+}
+
+export interface FundedCalendar {
+  currency: string;
+  runs: number;
+  profiles: FundedCalendarProfile[];
+  summary: {
+    total_pnl: number;
+    calendar_days: number;
+    trading_days: number;
+    profitable_days: number;
+    losing_days: number;
+    failed_days: number;
+    qualifying_days: number;
+    avg_daily_pnl: number | null;
+    best_day: { date: string; pnl: number; return_pct: number | null } | null;
+    worst_day: { date: string; pnl: number; return_pct: number | null } | null;
+    worst_daily_drawdown_pct: number | null;
+    total_trades: number;
+    winning_trades: number;
+    losing_trades: number;
+    overlapping_days: number;
+  };
+  days: FundedCalendarDay[];
+}
+
+export interface FundedHistoryCalendarResponse {
+  basis: "funded_account_simulation" | string;
+  disclaimer: string;
+  range: { from: string | null; to: string | null };
+  total_runs: number;
+  status_counts: Record<string, number>;
+  calendars: FundedCalendar[];
+}
+
+export interface FundedHistoryCalendarDayAccount {
+  funded_backtest_id: string;
+  profile_id: string | null;
+  account_name?: string | null;
+  provider_name?: string | null;
+  challenge_type?: string | null;
+  account_size: number | null;
+  account_currency: string;
+  strategy_id?: string | null;
+  strategy_name?: string | null;
+  instrument_id?: number | null;
+  instrument_symbol?: string | null;
+  timeframe?: string | null;
+  run_status?: string | null;
+  phase_name?: string | null;
+  phase_number?: number | null;
+  /** Same shape as /{run_id}/days rows. */
+  snapshot: FundedDailyRecord;
+}
+
+export interface FundedHistoryCalendarDay {
+  date: string;
+  currency: string;
+  basis: string;
+  summary: {
+    pnl: number;
+    return_pct: number | null;
+    accounts: number;
+    trades: number;
+    winning_trades: number;
+    losing_trades: number;
+    qualifying_accounts: number;
+    failed_accounts: number;
+  };
+  accounts: FundedHistoryCalendarDayAccount[];
+}
+
 export const fundedReportingApi = {
+  async getHistoryCalendar(params: FundedHistoryFilterQuery & { calendar_from?: string; calendar_to?: string } = {}): Promise<FundedHistoryCalendarResponse | null> {
+    const response = await axiosInstance.get<ApiEnvelope<FundedHistoryCalendarResponse> | FundedHistoryCalendarResponse>("/api/v1/funded-backtests/history/calendar", { params, timeout: HEAVY_API_TIMEOUT_MS });
+    return unwrap(response.data) ?? null;
+  },
+  async getHistoryCalendarDay(params: FundedHistoryFilterQuery & { date: string; currency: string }): Promise<FundedHistoryCalendarDay | null> {
+    const response = await axiosInstance.get<ApiEnvelope<FundedHistoryCalendarDay> | FundedHistoryCalendarDay>("/api/v1/funded-backtests/history/calendar/day", { params, timeout: HEAVY_API_TIMEOUT_MS });
+    return unwrap(response.data) ?? null;
+  },
+
   async listRuns(params: Record<string, string | number | undefined> = {}): Promise<FundedPaged<FundedHistoryItem>> {
     const response = await axiosInstance.get<ApiEnvelope<FundedPaged<FundedHistoryItem>> | FundedPaged<FundedHistoryItem>>("/api/v1/funded-backtests", { params, timeout: POLLING_API_TIMEOUT_MS });
     return unwrap(response.data);

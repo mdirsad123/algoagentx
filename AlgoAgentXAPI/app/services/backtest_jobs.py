@@ -188,9 +188,18 @@ async def execute_job(job_id, session_factory, execute):
                             transient = isinstance(exc, (ConnectionError, TimeoutError, DBAPIError))
                             status = "cancelled" if row["cancel_requested"] else (
                                 "queued" if transient and job["attempts"] + 1 < job["max_attempts"] else "failed")
-                            reason = f"{type(exc).__name__}: {getattr(exc, 'detail', None) or exc}"[:4000]
-                            await db.execute(text("UPDATE job_status SET status=:status, message=:reason, completed_at=CASE WHEN :status='queued' THEN NULL ELSE now() END WHERE id=:job AND status <> 'completed'"),
-                                             {"job": job_id, "status": status, "reason": reason})
+                            detail = getattr(exc, "detail", None)
+                            if isinstance(detail, dict) and detail.get("message"):
+                                # Structured API errors (e.g. INSUFFICIENT_CREDITS) keep their
+                                # user-facing message instead of a repr of the dict.
+                                reason = str(detail["message"])[:4000]
+                            else:
+                                reason = f"{type(exc).__name__}: {detail or exc}"[:4000]
+                            # A separate boolean parameter: reusing :status both as the varchar
+                            # column value and in a text comparison makes asyncpg reject the
+                            # statement (inconsistent parameter types), which left failed jobs RUNNING.
+                            await db.execute(text("UPDATE job_status SET status=:status, message=:reason, completed_at=CASE WHEN :requeue THEN NULL ELSE now() END WHERE id=:job AND status <> 'completed'"),
+                                             {"job": job_id, "status": status, "reason": reason, "requeue": status == "queued"})
                             await db.execute(text("UPDATE backtest_execution SET failure_reason=:reason, stage=:status, dispatched_at=now() WHERE job_id=:job AND stage <> 'completed'"),
                                              {"job": job_id, "status": status, "reason": reason})
                             await db.commit()

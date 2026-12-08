@@ -72,6 +72,8 @@ function BillingCheckoutContent() {
   const planCode = normalizeUpper(params.get("plan"));
   const billingPeriod = normalizeUpper(params.get("period")) || "MONTHLY";
   const creditAmount = Number(params.get("credits") || 0);
+  // Custom USD top-up from the Credits page; the server validates it and computes the credits.
+  const customAmountUsd = String(params.get("amount") || "").trim();
   const packCode = normalizeUpper(params.get("pack"));
   const initialCoupon = normalizeUpper(params.get("coupon"));
 
@@ -94,12 +96,13 @@ function BillingCheckoutContent() {
       purchase_type: purchaseType,
       plan_code: purchaseType === "SUBSCRIPTION" ? planCode : undefined,
       billing_period: purchaseType === "SUBSCRIPTION" ? billingPeriod : undefined,
-      credit_amount: purchaseType === "CREDITS" && !packCode ? creditAmount : undefined,
+      credit_amount: purchaseType === "CREDITS" && !packCode && !customAmountUsd ? creditAmount : undefined,
+      custom_amount_usd: purchaseType === "CREDITS" && !packCode && customAmountUsd ? customAmountUsd : undefined,
       pack_code: purchaseType === "CREDITS" ? packCode : undefined,
       coupon_code: coupon || undefined,
       payment_method: method,
     }),
-    [billingPeriod, creditAmount, packCode, paymentMethod, planCode, purchaseType],
+    [billingPeriod, creditAmount, customAmountUsd, packCode, paymentMethod, planCode, purchaseType],
   );
 
   const loadPreview = useCallback(
@@ -109,7 +112,7 @@ function BillingCheckoutContent() {
         setLoading(false);
         return;
       }
-      if (purchaseType === "CREDITS" && !packCode && (!creditAmount || creditAmount <= 0)) {
+      if (purchaseType === "CREDITS" && !packCode && !customAmountUsd && (!creditAmount || creditAmount <= 0)) {
         setError("Missing credit pack. Please go back to credits and choose a pack.");
         setLoading(false);
         return;
@@ -244,7 +247,7 @@ function BillingCheckoutContent() {
   };
 
   const title = purchaseType === "SUBSCRIPTION" ? `${preview?.plan_code || planCode} Plan` : `${preview?.pack_title || preview?.pack_code || preview?.credit_amount || creditAmount} Credits`;
-  const subtitle = purchaseType === "SUBSCRIPTION" ? `${preview?.billing_period || billingPeriod} billing` : (preview?.pack_code ? `Top-up pack ${preview.pack_code}` : "One-time credit top-up");
+  const subtitle = purchaseType === "SUBSCRIPTION" ? `${preview?.billing_period || billingPeriod} billing` : (preview?.pack_code ? `Top-up pack ${preview.pack_code}` : preview?.custom_topup ? "Custom wallet top-up" : "One-time credit top-up");
 
   if (loading) {
     return (
@@ -261,7 +264,7 @@ function BillingCheckoutContent() {
           <button onClick={() => router.back()} className="mb-3 inline-flex items-center gap-2 text-sm text-purple-100/70 hover:text-white">
             <ArrowLeft className="h-4 w-4" /> Back
           </button>
-          <h1 className="text-3xl font-bold text-lime-400">Billing Checkout</h1>
+          <h1 className="text-3xl font-bold text-emerald-400">Billing Checkout</h1>
           <p className="mt-1 text-purple-100/75">Review your order, apply coupon, and choose payment method before payment.</p>
         </div>
         <div className="rounded-full border border-emerald-400/30 bg-emerald-500/10 px-4 py-2 text-sm font-semibold text-emerald-200">
@@ -291,10 +294,15 @@ function BillingCheckoutContent() {
                 </p>
                 <p className="text-sm text-purple-100/60">{purchaseType === "SUBSCRIPTION" ? "Plan credits" : (Number(preview?.bonus_credits || 0) > 0 ? `${preview?.base_credits || 0} base + ${preview?.bonus_credits || 0} bonus` : "Wallet top-up")}</p>
               </div>
+              {purchaseType === "SUBSCRIPTION" && preview?.plan?.plan_change?.message ? (
+                <div className="rounded-xl border border-amber-300/25 bg-amber-500/10 p-4 text-sm text-amber-50 sm:col-span-2">
+                  {preview.plan.plan_change.message}
+                </div>
+              ) : null}
             </CardContent>
           </Card>
 
-          <Card className="rounded-2xl border-white/15 bg-gradient-to-br from-white/10 to-fuchsia-500/10 shadow-2xl backdrop-blur-xl">
+          <Card className="rounded-2xl border-white/15 bg-gradient-to-br from-white/10 to-purple-500/10 shadow-2xl backdrop-blur-xl">
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-white"><BadgePercent className="h-5 w-5 text-pink-300" /> Coupon</CardTitle>
               <CardDescription className="text-purple-100/65">Apply a checkout coupon created in Coupon Master.</CardDescription>
@@ -308,7 +316,7 @@ function BillingCheckoutContent() {
                   className="border-white/15 bg-white/10 text-white placeholder:text-purple-100/45"
                   disabled={previewing}
                 />
-                <Button onClick={applyCoupon} disabled={previewing} className="bg-gradient-to-r from-fuchsia-500 to-blue-500 text-white">
+                <Button onClick={applyCoupon} disabled={previewing} className="bg-gradient-to-r from-brand-purple to-brand-violet text-white">
                   {previewing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null} Apply
                 </Button>
                 {appliedCoupon && (
@@ -323,7 +331,7 @@ function BillingCheckoutContent() {
             </CardContent>
           </Card>
 
-          <Card className="rounded-2xl border-white/15 bg-gradient-to-br from-white/10 to-blue-500/10 shadow-2xl backdrop-blur-xl">
+          <Card className="rounded-2xl border-white/15 bg-gradient-to-br from-white/10 to-purple-500/10 shadow-2xl backdrop-blur-xl">
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-white"><CreditCard className="h-5 w-5 text-sky-300" /> Payment Method</CardTitle>
               <CardDescription className="text-purple-100/65">Only enabled methods from admin billing settings are shown.</CardDescription>
@@ -344,7 +352,7 @@ function BillingCheckoutContent() {
         </div>
 
         <div className="space-y-6">
-          <Card className="sticky top-6 rounded-2xl border-white/15 bg-gradient-to-br from-purple-950/70 via-indigo-950/70 to-slate-950/80 shadow-2xl backdrop-blur-xl">
+          <Card className="sticky top-6 rounded-2xl border-white/15 bg-gradient-to-br from-navy-800/80 via-navy-900/80 to-navy-950/80 shadow-2xl backdrop-blur-xl">
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-white"><ShieldCheck className="h-5 w-5 text-emerald-300" /> Order Summary</CardTitle>
               <CardDescription className="text-purple-100/65">Preview only. No subscription activation or credits addition happens here.</CardDescription>
@@ -382,7 +390,7 @@ function BillingCheckoutContent() {
                 </div>
               )}
 
-              <Button disabled={creating || previewing} onClick={continueToPayment} className="w-full bg-gradient-to-r from-emerald-500 via-cyan-500 to-blue-500 py-6 text-base font-bold text-white">
+              <Button disabled={creating || previewing} onClick={continueToPayment} className="w-full bg-gradient-to-r from-brand-purple to-brand-violet py-6 text-base font-bold text-white">
                 {creating ? <Loader2 className="mr-2 h-5 w-5 animate-spin" /> : <Coins className="mr-2 h-5 w-5" />} Continue to Payment
               </Button>
             </CardContent>

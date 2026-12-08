@@ -64,7 +64,7 @@ export default function AppShell({ children, pageTitle, showCouponBar = false }:
 
   return (
     <NotificationProvider>
-      <div className="h-[100dvh] overflow-hidden bg-gradient-to-br from-[#120826] via-[#4a178f] to-[#1a2448] text-white">
+      <div className="aax-app-bg h-[100dvh] overflow-hidden text-white">
         {isCompactViewport && isMobileOpen && (
           <button
             type="button"
@@ -86,8 +86,10 @@ export default function AppShell({ children, pageTitle, showCouponBar = false }:
           className={`user-shell-content ${isAdminPage ? "admin-shell-content" : ""} flex h-full min-w-0 flex-1 flex-col transition-[margin-left] duration-300 ease-in-out`}
           style={{ marginLeft: sidebarOffset }}
         >
-          {showCouponBar && <CouponAnnouncementBar />}
           <Topbar pageTitle={pageTitle} onMenuClick={() => setIsMobileOpen(true)} showMenuButton={isCompactViewport} />
+
+          {/* Optional promo strip: compact, in normal flow below the topbar, never overlapping it. */}
+          {showCouponBar && <CouponAnnouncementBar compact />}
 
           <main
             className={
@@ -99,8 +101,8 @@ export default function AppShell({ children, pageTitle, showCouponBar = false }:
             <div
               className={
                 isAdminPage
-                  ? "mx-auto w-full max-w-[1700px] min-w-0 px-4 py-4 sm:px-6 sm:py-5 lg:px-8 lg:py-7"
-                  : "mx-auto w-full max-w-[1700px] min-w-0 px-4 py-4 sm:px-6 sm:py-5 lg:px-8 lg:py-7"
+                  ? "mx-auto w-full max-w-[1700px] min-w-0 px-3 py-4 sm:px-6 sm:py-6 lg:px-8 lg:py-7"
+                  : "mx-auto w-full max-w-[1600px] min-w-0 px-3 py-4 sm:px-6 sm:py-6 lg:px-8 lg:py-7"
               }
             >
               {children}

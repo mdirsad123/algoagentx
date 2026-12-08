@@ -1149,6 +1149,69 @@ export interface PlatformTradingSettingsPayload {
   max_broker_sync_interval_seconds?: number;
 }
 
+export interface KillSwitchHistoryEntry {
+  action: "live.kill_switch.activate" | "live.kill_switch.deactivate" | string;
+  actor_id?: string | null;
+  reason?: string | null;
+  in_flight_orders?: number | null;
+  created_at?: string | null;
+}
+
+export interface KillSwitchStatus {
+  global_kill_switch: boolean;
+  state: "ACTIVE" | "INACTIVE";
+  effect: string;
+  since?: string | null;
+  changed_by?: string | null;
+  reason?: string | null;
+  in_flight_orders: number;
+  required_confirmation: string;
+  history: KillSwitchHistoryEntry[];
+}
+
+export interface KillSwitchActionPayload {
+  confirmation: string;
+  reason: string;
+}
+
+export interface TradingRiskControl {
+  key: string;
+  label: string;
+  scope: "deployment" | "platform";
+  supported: boolean;
+  hard_limit?: string | null;
+  enforced_in?: string | null;
+}
+
+export interface TradingOperationsOverview {
+  generated_at: string;
+  kill_switch: { verified: boolean; active: boolean | null; reason?: string };
+  platform: { paper_trading_enabled: boolean; demo_trading_enabled: boolean; live_trading_enabled: boolean };
+  deployments: { active: number; paused: number; error: number; active_demo: number; active_live: number; active_funded: number; copy_enabled: number };
+  brokers: { total: number; connected: number; not_connected: number; by_status: Record<string, number>; used_by_running_not_connected: number };
+  positions: { open: number; unrealized_pnl: number; deployments_with_open: number };
+  orders: {
+    window_hours: number; total: number; pending: number; successful: number; failed: number; rejected: number; other: number;
+    by_status: Record<string, number>;
+    pending_confirmations: { awaiting_broker_confirmation: number; older_than_5m: number; oldest_created_at?: string | null };
+  };
+  runner_health: {
+    stale_after_seconds: number; runner_enabled: number; runner_stale: number; runner_errors: number; heartbeat_stale: number; sync_errors: number;
+    workers: { available: boolean; reason?: string; ttl_seconds?: number; roles: Record<string, { reporting: boolean; heartbeat_at?: string | null }> };
+  };
+  execution_latency: {
+    window_hours: number; samples: number; traces_with_errors: number; source: string;
+    execution_to_broker_accept_ms: { avg: number | null; p95: number | null; max: number | null };
+    candle_close_to_broker_accept_ms: { avg: number | null; p95: number | null };
+  };
+  copy_trading: {
+    platform_enabled: boolean; deployments_enabled: number; window_hours: number; account_results: number; failures: number;
+    last_failure_at?: string | null;
+    recent_failures: { deployment_id: string; event_type: string; message: string; created_at: string }[];
+  };
+  risk_controls: TradingRiskControl[];
+}
+
 // Optional safety fields added by Phase 11.
 export interface AdminLiveDeploymentListResponseWithSettings extends AdminLiveDeploymentListResponse {
   settings?: PlatformTradingSettings;
@@ -1248,4 +1311,46 @@ export interface LiveOrderPreview {
   risk_engine?: Record<string, unknown>;
   instrument_spec_snapshot?: Record<string, unknown>;
   runtime_config_snapshot?: Record<string, unknown>;
+}
+
+/**
+ * Per-broker live-trading approval (backend: app/api/v1/live_approvals.py).
+ * Note: those backend routes are currently not mounted in app/api/v1/router.py.
+ */
+export interface LiveTradingApproval {
+  id: string;
+  user_id: string;
+  user_name?: string | null;
+  user_email?: string | null;
+  broker_account_id?: string | null;
+  broker_name?: string | null;
+  broker_code?: string | null;
+  broker_provider?: string | null;
+  broker_mode?: string | null;
+  broker_status?: string | null;
+  account_label?: string | null;
+  login_id?: string | null;
+  server_name?: string | null;
+  mode?: string | null;
+  currency?: string | null;
+  approved_by?: string | null;
+  approved_by_email?: string | null;
+  status: "PENDING" | "APPROVED" | "REJECTED" | "REVOKED" | string;
+  approved_markets?: string[];
+  max_daily_loss?: number | string | null;
+  max_order_value?: number | string | null;
+  max_trades_per_day?: number | null;
+  notes?: string | null;
+  risk_disclaimer_accepted_at?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface LiveApprovalRequestPayload {
+  broker_account_id: string;
+  requested_markets: string[];
+  max_daily_loss: number;
+  max_order_value: number;
+  max_trades_per_day: number;
+  risk_disclaimer_accepted: boolean;
 }

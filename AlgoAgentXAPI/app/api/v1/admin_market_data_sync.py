@@ -14,24 +14,78 @@ from ...core.dependencies import get_admin_user, get_db
 from ...db.models import (BrokerAccount, Instrument, MarketData, MarketDataFeedCandle,
                           MarketDataSyncConfig, MarketDataSyncRun, User)
 from ...services.market_data.daily_sync import (HISTORY_CODES, TIMEFRAMES, broker_symbol_catalog, broker_exact_match, enabled_globally,
-                                                 last_expected_closed, next_daily_run, subaccounts, verify_source)
-from ...services.market_data.daily_tasks import process_market_history, process_market_canonical_publish
+                                                 last_expected_closed, next_daily_run, subaccounts, sync_schedule, verify_source)
+from ...services.market_data.daily_tasks import live_run_condition, process_market_history, process_market_canonical_publish, run_lease
 from ...services.market_data.feed_publish import preview_publication
 from ...services.market_data.feed_inspection import inspect_feed_storage
+from ...services.market_data.price_basis import provider_price_basis
+from ...services.instrument_eligibility import market_data_block_reason
 from ...utils.api_response import success_response
 
 router = APIRouter(dependencies=[Depends(get_admin_user)])
+ACTIVE_RUN_STATUSES = ("QUEUED", "RUNNING")
+
+
+async def _active_config(db: AsyncSession, config_id: UUID) -> MarketDataSyncConfig:
+    """Archived feeds are hidden: they cannot be run, edited or promoted until restored."""
+    config = await db.get(MarketDataSyncConfig, config_id)
+    if config is None:
+        raise HTTPException(404, "Feed configuration not found")
+    if config.is_archived:
+        raise HTTPException(409, "Feed configuration is archived; restore it first")
+    return config
+
+
+async def _require_fetchable_instrument(db: AsyncSession, config: MarketDataSyncConfig) -> None:
+    """Run Now / manual fetch must not fetch history for an inactive Market Master instrument."""
+    blocked = market_data_block_reason(await db.get(Instrument, config.instrument_id))
+    if blocked:
+        raise HTTPException(409, blocked)
+
+
+FAILED_FEED_STATUSES = ("FAILED", "AUTH_EXPIRED", "AGENT_OFFLINE", "UNSUPPORTED", "PARTIAL")
+RUN_LEASE_EXPIRED = "RUN_LEASE_EXPIRED: no progress within the run lease (worker stopped or message lost)"
+
+
+async def _claim_feed_for_new_run(db: AsyncSession, config: MarketDataSyncConfig) -> None:
+    """Serialise Run Now / manual fetch per feed and reject only a genuinely live run.
+
+    The feed row lock makes two simultaneous requests queue one run, not two. A QUEUED/RUNNING
+    status left behind by a crashed worker no longer blocks the feed forever: runs older than
+    the lease are closed as FAILED with an explicit reason, then a new run may start.
+    """
+    await db.execute(select(MarketDataSyncConfig.id).where(
+        MarketDataSyncConfig.id == config.id).with_for_update())
+    now = datetime.now(timezone.utc)
+    live = (await db.execute(select(func.count()).select_from(MarketDataSyncRun).where(
+        MarketDataSyncRun.feed_id == config.id, live_run_condition(now)))).scalar_one()
+    if int(live or 0):
+        raise HTTPException(409, "This feed already has a run in progress")
+    await db.execute(update(MarketDataSyncRun).where(
+        MarketDataSyncRun.feed_id == config.id,
+        MarketDataSyncRun.status.in_(ACTIVE_RUN_STATUSES),
+    ).values(status="FAILED", error=RUN_LEASE_EXPIRED, finished_at=now))
+
+
+async def _active_run_count(db: AsyncSession, config_id) -> int:
+    return (await db.execute(select(func.count()).select_from(MarketDataSyncRun).where(
+        MarketDataSyncRun.feed_id == config_id,
+        MarketDataSyncRun.status.in_(ACTIVE_RUN_STATUSES)))).scalar_one()
 
 
 def _masked(value):
     return "•••" + str(value)[-4:]
 
 
-def _config_data(row, latest=None, source_count=0, source_first=None):
+def _config_data(row, latest=None, source_count=0, source_first=None, instrument_active=None):
+    paused = instrument_active is False and not row.is_archived
     return {
+        "instrument_active": instrument_active,
+        "paused_reason": "Instrument inactive in Market Master: automatic fetching paused (Auto Fetch preference kept)" if paused else None,
         "id": str(row.id), "broker_account_id": str(row.broker_account_id), "instrument_id": row.instrument_id,
-        "provider": row.provider, "subaccount_id": row.subaccount_id, "broker_symbol": row.broker_symbol,
+        "provider": row.provider, "price_basis": getattr(row, "price_basis", None) or "UNKNOWN", "subaccount_id": row.subaccount_id, "broker_symbol": row.broker_symbol,
         "timeframe": row.timeframe, "enabled": row.enabled, "is_primary": row.is_primary,
+        "is_archived": bool(row.is_archived),
         "publish_approved": row.publish_approved, "initial_start": row.initial_start,
         "last_candle": latest, "source_first": source_first, "source_count": source_count,
         "expected_last_closed_utc": last_expected_closed(datetime.now(timezone.utc), row.timeframe),
@@ -69,10 +123,28 @@ class EditConfig(BaseModel):
 
 @router.get("/overview")
 async def overview(db: AsyncSession = Depends(get_db)):
-    configs = (await db.execute(select(func.count()).select_from(MarketDataSyncConfig))).scalar_one()
-    enabled = (await db.execute(select(func.count()).select_from(MarketDataSyncConfig).where(MarketDataSyncConfig.enabled.is_(True)))).scalar_one()
+    active = MarketDataSyncConfig.is_archived.is_(False)
+    configs = (await db.execute(select(func.count()).select_from(MarketDataSyncConfig).where(active))).scalar_one()
+    enabled = (await db.execute(select(func.count()).select_from(MarketDataSyncConfig).where(
+        active, MarketDataSyncConfig.enabled.is_(True)))).scalar_one()
+    archived = (await db.execute(select(func.count()).select_from(MarketDataSyncConfig).where(
+        MarketDataSyncConfig.is_archived.is_(True)))).scalar_one()
+    paused = (await db.execute(select(func.count()).select_from(MarketDataSyncConfig).join(
+        Instrument, Instrument.id == MarketDataSyncConfig.instrument_id).where(
+        active, MarketDataSyncConfig.enabled.is_(True), Instrument.is_active.is_(False)))).scalar_one()
+    failed = (await db.execute(select(func.count()).select_from(MarketDataSyncConfig).where(
+        active, MarketDataSyncConfig.last_status.in_(FAILED_FEED_STATUSES)))).scalar_one()
+    now = datetime.now(timezone.utc)
+    stale_runs = (await db.execute(select(func.count()).select_from(MarketDataSyncRun).join(
+        MarketDataSyncConfig, MarketDataSyncConfig.id == MarketDataSyncRun.feed_id).where(
+        active, MarketDataSyncRun.status.in_(ACTIVE_RUN_STATUSES), ~live_run_condition(now)))).scalar_one()
+    tz_name, hour, minute = sync_schedule()
     return success_response({"feature_enabled": enabled_globally(), "config_count": configs, "enabled_count": enabled,
-                             "next_scheduled_at": next_daily_run(), "timezone": "Asia/Kolkata",
+                             "archived_count": archived, "paused_inactive_count": paused,
+                             "failed_count": int(failed or 0), "stale_run_count": int(stale_runs or 0),
+                             "run_lease_hours": run_lease().total_seconds() / 3600,
+                             "next_scheduled_at": next_daily_run(), "timezone": tz_name,
+                             "local_time": f"{hour:02d}:{minute:02d}",
                              "note": "Each broker feed is separate; legacy backtests are never overwritten."})
 
 
@@ -130,14 +202,20 @@ async def _require_exact_symbol(db: AsyncSession, account: BrokerAccount, subacc
 
 @router.get("/configs")
 async def list_configs(page: int = Query(1, ge=1), page_size: int = Query(30, ge=1, le=100),
-                       db: AsyncSession = Depends(get_db)):
-    count = (await db.execute(select(func.count()).select_from(MarketDataSyncConfig))).scalar_one()
+                       include_archived: bool = Query(False), db: AsyncSession = Depends(get_db)):
+    # Archived ("deleted") feeds are hidden by default; count uses the SAME filter so
+    # pagination totals match the rows actually returned.
+    filters = [] if include_archived else [MarketDataSyncConfig.is_archived.is_(False)]
+    count = (await db.execute(select(func.count()).select_from(MarketDataSyncConfig).where(*filters))).scalar_one()
     stmt = select(MarketDataSyncConfig, func.max(MarketDataFeedCandle.timestamp),
-                  func.count(MarketDataFeedCandle.timestamp), func.min(MarketDataFeedCandle.timestamp)).outerjoin(
-        MarketDataFeedCandle, MarketDataFeedCandle.feed_id == MarketDataSyncConfig.id).group_by(MarketDataSyncConfig.id)
+                  func.count(MarketDataFeedCandle.timestamp), func.min(MarketDataFeedCandle.timestamp),
+                  Instrument.is_active).outerjoin(
+        MarketDataFeedCandle, MarketDataFeedCandle.feed_id == MarketDataSyncConfig.id).outerjoin(
+        Instrument, Instrument.id == MarketDataSyncConfig.instrument_id).where(*filters).group_by(
+        MarketDataSyncConfig.id, Instrument.is_active)
     rows = (await db.execute(stmt.order_by(MarketDataSyncConfig.created_at.desc()).offset((page-1)*page_size).limit(page_size))).all()
-    return success_response({"items": [_config_data(config, latest, source_count, source_first)
-                                       for config, latest, source_count, source_first in rows],
+    return success_response({"items": [_config_data(config, latest, source_count, source_first, bool(instrument_active))
+                                       for config, latest, source_count, source_first, instrument_active in rows],
                              "total": count, "page": page, "page_size": page_size})
 
 
@@ -181,6 +259,7 @@ async def publish_missing(config_id: UUID, payload: PublishMissingRequest,
         raise HTTPException(404, "Feed configuration not found")
     if not config.is_primary:
         raise HTTPException(409, "Select this source as Primary before publishing to backtests")
+    await _require_fetchable_instrument(db, config)
     amount = (await db.execute(select(func.count()).select_from(MarketDataFeedCandle).where(
         MarketDataFeedCandle.feed_id == config.id))).scalar_one()
     if amount < 1:
@@ -208,11 +287,8 @@ async def archive_config(config_id: UUID, db: AsyncSession = Depends(get_db)):
         MarketDataSyncConfig.id == config_id).with_for_update())).scalar_one_or_none()
     if config is None or config.is_archived:
         raise HTTPException(404, "Feed configuration not found")
-    active = (await db.execute(select(func.count()).select_from(MarketDataSyncRun).where(
-        MarketDataSyncRun.feed_id == config.id,
-        MarketDataSyncRun.status.in_(["QUEUED", "RUNNING"])))).scalar_one()
-    if active:
-        raise HTTPException(409, "Wait for queued/running jobs to finish before deleting the configuration")
+    if config.last_status in ACTIVE_RUN_STATUSES or await _active_run_count(db, config.id):
+        raise HTTPException(409, "Wait for queued/running jobs to finish before archiving the configuration")
     config.enabled = False
     config.is_primary = False
     config.publish_approved = False
@@ -220,6 +296,25 @@ async def archive_config(config_id: UUID, db: AsyncSession = Depends(get_db)):
     await db.commit()
     return success_response({"status": "ARCHIVED", "id": str(config.id),
                              "note": "Configuration hidden and schedule disabled. Historical candles and audit preserved."})
+
+
+@router.post("/configs/{config_id}/restore")
+async def restore_config(config_id: UUID, db: AsyncSession = Depends(get_db)):
+    """Un-archive a feed. It comes back fully opted-out: Auto Fetch OFF, Secondary,
+    publishing approval OFF. Source candles and audit were never removed."""
+    config = (await db.execute(select(MarketDataSyncConfig).where(
+        MarketDataSyncConfig.id == config_id).with_for_update())).scalar_one_or_none()
+    if config is None:
+        raise HTTPException(404, "Feed configuration not found")
+    if not config.is_archived:
+        raise HTTPException(409, "Feed configuration is not archived")
+    config.is_archived = False
+    config.enabled = False
+    config.is_primary = False
+    config.publish_approved = False
+    await db.commit()
+    return success_response({**_config_data(config), "status": "RESTORED",
+                             "note": "Restored with Auto Fetch OFF and publishing approval OFF."})
 
 
 @router.get("/configs/{config_id}/verification")
@@ -272,7 +367,7 @@ async def create_config(payload: CreateConfig, db: AsyncSession = Depends(get_db
         return success_response(_config_data(archived))
     row = MarketDataSyncConfig(broker_account_id=account.id, instrument_id=instrument.id,
                                 provider=provider, subaccount_id=payload.subaccount_id,
-                                broker_symbol=verified_symbol, timeframe=tf,
+                                broker_symbol=verified_symbol, timeframe=tf, price_basis=provider_price_basis(provider),
                                 initial_start=payload.initial_start, enabled=payload.enabled)
     db.add(row)
     try:
@@ -286,9 +381,7 @@ async def create_config(payload: CreateConfig, db: AsyncSession = Depends(get_db
 
 @router.patch("/configs/{config_id}")
 async def edit_config(config_id: UUID, payload: EditConfig, db: AsyncSession = Depends(get_db)):
-    config = await db.get(MarketDataSyncConfig, config_id)
-    if config is None:
-        raise HTTPException(404, "Feed configuration not found")
+    config = await _active_config(db, config_id)
     if payload.broker_symbol is not None and payload.broker_symbol.strip().casefold() != config.broker_symbol.casefold():
         if config.last_status in {"QUEUED", "RUNNING"}:
             raise HTTPException(409, "Stop or finish the running history job before correcting its symbol")
@@ -321,9 +414,7 @@ async def edit_config(config_id: UUID, payload: EditConfig, db: AsyncSession = D
 
 @router.delete("/configs/{config_id}")
 async def disable_config(config_id: UUID, db: AsyncSession = Depends(get_db)):
-    config = await db.get(MarketDataSyncConfig, config_id)
-    if config is None:
-        raise HTTPException(404, "Feed configuration not found")
+    config = await _active_config(db, config_id)
     # Preserve feed OHLCV, history and audit: Delete is a non-destructive disable.
     config.enabled = False
     await db.commit()
@@ -332,9 +423,7 @@ async def disable_config(config_id: UUID, db: AsyncSession = Depends(get_db)):
 
 @router.post("/configs/{config_id}/primary")
 async def choose_primary(config_id: UUID, db: AsyncSession = Depends(get_db)):
-    config = await db.get(MarketDataSyncConfig, config_id)
-    if config is None:
-        raise HTTPException(404, "Feed configuration not found")
+    config = await _active_config(db, config_id)
     # Changing primary may not change the legacy backtest feed when history exists.
     existing_count = (await db.execute(select(func.count()).select_from(MarketData).where(
         MarketData.instrument_id == config.instrument_id, MarketData.timeframe == config.timeframe))).scalar_one()
@@ -350,11 +439,9 @@ async def choose_primary(config_id: UUID, db: AsyncSession = Depends(get_db)):
 
 @router.post("/configs/{config_id}/run-now", status_code=202)
 async def run_now(config_id: UUID, payload: RunNowRequest | None = None, db: AsyncSession = Depends(get_db)):
-    config = await db.get(MarketDataSyncConfig, config_id)
-    if config is None:
-        raise HTTPException(404, "Feed configuration not found")
-    if config.last_status in {"QUEUED", "RUNNING"}:
-        raise HTTPException(409, "This feed already has a run in progress")
+    config = await _active_config(db, config_id)
+    await _require_fetchable_instrument(db, config)
+    await _claim_feed_for_new_run(db, config)
     existing = (await db.execute(select(func.max(MarketDataFeedCandle.timestamp)).where(
         MarketDataFeedCandle.feed_id == config.id))).scalar_one_or_none()
     bootstrap = existing is None and config.initial_start is None
@@ -381,17 +468,15 @@ async def run_now(config_id: UUID, payload: RunNowRequest | None = None, db: Asy
 
 @router.post("/configs/{config_id}/manual-fetch", status_code=202)
 async def manual_range(config_id: UUID, payload: ManualRange, db: AsyncSession = Depends(get_db)):
-    config = await db.get(MarketDataSyncConfig, config_id)
-    if config is None:
-        raise HTTPException(404, "Feed configuration not found")
+    config = await _active_config(db, config_id)
     start = payload.start_date.replace(tzinfo=timezone.utc) if payload.start_date.tzinfo is None else payload.start_date.astimezone(timezone.utc)
     end = payload.end_date.replace(tzinfo=timezone.utc) if payload.end_date.tzinfo is None else payload.end_date.astimezone(timezone.utc)
     if not start < end <= datetime.now(timezone.utc) + timedelta(days=1):
         raise HTTPException(400, "Choose a valid UTC date range ending no later than tomorrow")
     if end - start > timedelta(days=120):
         raise HTTPException(400, "Max 120 calendar days per manual cTrader/TradeLocker job; split larger ranges")
-    if config.last_status in {"QUEUED", "RUNNING"}:
-        raise HTTPException(409, "This feed already has a run in progress")
+    await _require_fetchable_instrument(db, config)
+    await _claim_feed_for_new_run(db, config)
     run = MarketDataSyncRun(feed_id=config.id, run_key=f"manual-range:{uuid4()}", status="QUEUED",
                              requested_start=start, requested_end=end, dry_run=payload.dry_run)
     db.add(run)

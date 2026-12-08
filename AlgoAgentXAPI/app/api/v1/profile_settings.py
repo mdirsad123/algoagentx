@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 from typing import Any
 
-import bcrypt
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.account_status import revoke_user_sessions
 from app.core.dependencies import get_current_user, get_db
+from app.core.passwords import hash_password, validate_new_password, verify_password
+from app.core.security import issue_session_token, revoke_jti, set_session_cookies
 from app.schemas.profile_settings import ChangePasswordRequest, ProfileResponse, ProfileStats, ProfileUpdate, SettingsResponse, SettingsUpdate
 
 profile_router = APIRouter()
@@ -150,24 +152,35 @@ async def update_profile(payload: ProfileUpdate, current_user: dict = Depends(ge
 
 
 @profile_router.post("/change-password")
-async def change_password(payload: ChangePasswordRequest, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def change_password(payload: ChangePasswordRequest, response: Response, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     user_id = _user_id(current_user)
     row = await _get_user_row(db, user_id)
     stored_hash = str(row.get("password_hash") or "").strip()
     if not stored_hash:
         raise HTTPException(status_code=400, detail="Password login is not configured for this account")
-    try:
-        ok = bcrypt.checkpw(payload.current_password.encode("utf-8"), stored_hash.encode("utf-8"))
-    except Exception:
-        ok = False
-    if not ok:
+    if not verify_password(payload.current_password, stored_hash):
         raise HTTPException(status_code=400, detail="Current password is incorrect")
     if payload.current_password == payload.new_password:
         raise HTTPException(status_code=400, detail="New password must be different from current password")
-    new_hash = bcrypt.hashpw(payload.new_password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
-    await db.execute(text("UPDATE users SET password_hash = :password_hash WHERE CAST(id AS TEXT) = :user_id"), {"password_hash": new_hash, "user_id": user_id})
+    email = str(row.get("email") or current_user.get("email") or "")
+    validate_new_password(payload.new_password, email=email)
+    await db.execute(text("UPDATE users SET password_hash = :password_hash WHERE CAST(id AS TEXT) = :user_id"), {"password_hash": hash_password(payload.new_password), "user_id": user_id})
+    # Sign out every other device; this browser gets a fresh session below.
+    await revoke_user_sessions(db, user_id)
+    new_version = (await db.execute(text("SELECT session_version FROM users WHERE CAST(id AS TEXT) = :user_id"), {"user_id": user_id})).scalar()
     await db.commit()
-    return {"message": "Password updated successfully"}
+    await revoke_jti(current_user.get("jti"), current_user.get("exp"))
+    issued = issue_session_token(
+        user_id=user_id,
+        email=email,
+        role=str(current_user.get("role") or "user"),
+        session_version=int(new_version or 0),
+        mfa_verified=bool(current_user.get("mfa")),
+        mfa_at=current_user.get("mfa_at"),
+        remember_me=False,
+    )
+    set_session_cookies(response, issued)
+    return {"message": "Password updated successfully", "csrf_token": issued.csrf_token}
 
 
 @settings_router.get("/me", response_model=SettingsResponse)

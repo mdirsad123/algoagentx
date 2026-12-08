@@ -19,7 +19,7 @@ from .db.models import JobStatus, PerformanceMetric, Trade, EquityCurve, PnLCale
 from .services.backtest_service import BacktestService
 from .services.metrics import MetricsCalculator
 from .services.credits.management import CreditManagementService
-from .services.ai_screener.job_handlers import AIScreenerJobService
+from .services.ai_screener.job_handlers import AIScreenerJobService, _handle_job_failure as _handle_ai_screener_job_failure
 from .services.live.recovery_task import RecoveryTask
 
 configure_logging()
@@ -205,7 +205,7 @@ def run_ai_screener_news_task(self, job_id: str, user_id: str, job_data: Dict[st
 
     except Exception as exc:
         logger.error(f"AI Screener news task {job_id} failed: {exc}", exc_info=True)
-        return AIScreenerJobService._handle_job_failure(self, job_id, user_id, exc)
+        return _handle_ai_screener_job_failure(self, job_id, user_id, exc)
 
 
 @celery_app.task(bind=True, max_retries=3, default_retry_delay=60)
@@ -255,7 +255,7 @@ def run_ai_screener_announcements_task(self, job_id: str, user_id: str, job_data
 
     except Exception as exc:
         logger.error(f"AI Screener announcements task {job_id} failed: {exc}", exc_info=True)
-        return AIScreenerJobService._handle_job_failure(self, job_id, user_id, exc)
+        return _handle_ai_screener_job_failure(self, job_id, user_id, exc)
 
 
 def handle_job_failure(task_self, job_id: str, user_id: str, exc: Exception) -> None:
@@ -1324,3 +1324,57 @@ def _hold_lost_verified_gap_reseed(sender=None, task_id=None, exception=None,
                          'task_id=%s', deployment_id, task_id)
     finally:
         r.close()
+
+
+async def _support_ai_retention_purge_async(retention_days: int) -> int:
+    from .services.ai.support.service import purge_expired_conversations
+
+    worker_engine, factory = _fresh_async_engine_and_sessionmaker()
+    try:
+        async with factory() as db:
+            return await purge_expired_conversations(db, retention_days=retention_days)
+    finally:
+        await worker_engine.dispose()
+
+
+@celery_app.task(bind=True, max_retries=2, default_retry_delay=900)
+def support_ai_retention_purge_task(self, retention_days: Optional[int] = None):
+    """Delete Support AI conversations idle longer than SUPPORT_AI_RETENTION_DAYS (daily beat)."""
+    from .core.config import settings as _settings
+
+    days = int(retention_days or _settings.support_ai_retention_days)
+    try:
+        deleted = asyncio.run(_support_ai_retention_purge_async(days))
+        return {"deleted_conversations": deleted, "retention_days": days}
+    except Exception as exc:
+        logger.error("Support AI retention purge failed: %s", type(exc).__name__)
+        raise self.retry(exc=exc)
+
+
+async def _admin_copilot_usage_purge_async(retention_days: int) -> int:
+    from .core.config import settings as _settings
+    from .services.ai.admin_copilot import purge_old_snapshots, purge_old_usage
+
+    worker_engine, factory = _fresh_async_engine_and_sessionmaker()
+    try:
+        async with factory() as db:
+            deleted = await purge_old_usage(db, retention_days)
+            # AS-4: redacted output snapshots kept for quality review have a shorter retention.
+            await purge_old_snapshots(db, int(_settings.admin_copilot_response_retention_days))
+            return deleted
+    finally:
+        await worker_engine.dispose()
+
+
+@celery_app.task(bind=True, max_retries=2, default_retry_delay=900)
+def admin_copilot_usage_purge_task(self, retention_days: Optional[int] = None):
+    """Delete content-free Admin Copilot usage rows older than ADMIN_COPILOT_USAGE_RETENTION_DAYS."""
+    from .core.config import settings as _settings
+
+    days = int(retention_days or _settings.admin_copilot_usage_retention_days)
+    try:
+        deleted = asyncio.run(_admin_copilot_usage_purge_async(days))
+        return {"deleted_rows": deleted, "retention_days": days}
+    except Exception as exc:
+        logger.error("Admin Copilot usage purge failed: %s", type(exc).__name__)
+        raise self.retry(exc=exc)

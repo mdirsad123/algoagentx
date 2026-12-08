@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, status
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,6 +12,11 @@ from ...core.dependencies import get_current_user, get_db
 from ...db.compat import as_uuid_or_str, column_text, table_has_column
 from ...db.models import StrategyRequest
 from ...schemas.strategy_requests import StrategyRequestCreate
+from ...services.subscriptions.entitlements import (
+    ENT_STRATEGY_REQUESTS,
+    get_user_entitlements as get_plan_entitlements,
+    minimum_plan_for,
+)
 from ...utils.api_response import success_response
 
 router = APIRouter()
@@ -139,9 +146,9 @@ async def _create_request_row(
         entry_rules=entry_rules,
         exit_rules=exit_rules,
         risk_rules=risk_rules,
-        confirmation_rules=getattr(request_data, "confirmation_rules", None),
-        invalidation_rules=getattr(request_data, "invalidation_rules", None),
-        trade_management_rules=getattr(request_data, "trade_management_rules", None),
+        confirmation_rules=confirmation_rules,
+        invalidation_rules=invalidation_rules,
+        trade_management_rules=trade_management_rules,
         notes=notes,
         status="UNDER_DEVELOPMENT",
     )
@@ -152,8 +159,63 @@ async def _create_request_row(
     return row
 
 
+def _month_start_utc() -> datetime:
+    now = datetime.now(timezone.utc)
+    return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+async def _strategy_request_quota(db: AsyncSession, user_id: str) -> dict:
+    entitlements = await get_plan_entitlements(db, user_id)
+    used = int((await db.execute(
+        text("SELECT COUNT(*) FROM strategy_requests WHERE CAST(user_id AS TEXT) = :uid AND created_at >= :start"),
+        {"uid": str(user_id), "start": _month_start_utc()},
+    )).scalar() or 0)
+    allowed = entitlements.allows(ENT_STRATEGY_REQUESTS)
+    limit = entitlements.limit("monthly_strategy_requests") if allowed else 0
+    return {
+        "plan_code": entitlements.plan_code,
+        "allowed": allowed,
+        "monthly_limit": limit,
+        "used_this_month": used,
+        "remaining": max(0, limit - used),
+        "can_request": allowed and used < limit,
+        "required_plan": None if allowed else await minimum_plan_for(db, ENT_STRATEGY_REQUESTS),
+    }
+
+
+@router.get("/quota")
+async def get_strategy_request_quota(current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    return success_response(await _strategy_request_quota(db, str(current_user["user_id"])))
+
+
 @router.post("/", status_code=status.HTTP_201_CREATED)
 async def create_strategy_request(request_data: StrategyRequestCreate, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    user_id = str(current_user["user_id"])
+    # Plan entitlement + monthly quota, enforced server-side. The per-user transaction lock
+    # serialises concurrent submissions until the new row commits (no quota bypass).
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": f"strategy-request-quota:{user_id}"})
+    quota = await _strategy_request_quota(db, user_id)
+    if not quota["allowed"]:
+        await db.rollback()
+        required = quota["required_plan"] or "BASIC"
+        raise HTTPException(status_code=402, detail={
+            "code": "UPGRADE_REQUIRED",
+            "feature": "strategy_requests",
+            "current_plan": quota["plan_code"],
+            "required_plan": required,
+            "upgrade_url": "/pricing",
+            "message": f"Professional strategy requests are available on the {required.title()} plan and above.",
+        })
+    if not quota["can_request"]:
+        await db.rollback()
+        raise HTTPException(status_code=429, detail={
+            "code": "PLAN_STRATEGY_REQUEST_LIMIT",
+            "current_plan": quota["plan_code"],
+            "monthly_limit": quota["monthly_limit"],
+            "used_this_month": quota["used_this_month"],
+            "upgrade_url": "/pricing",
+            "message": f"You have used all {quota['monthly_limit']} strategy requests included in your plan this month.",
+        })
     row = await _create_request_row(
         db,
         user_id=as_uuid_or_str(current_user["user_id"]),

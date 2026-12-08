@@ -677,12 +677,12 @@ export default function LiveDeploymentSettingsPage() {
             <LiveCompatibilityCard result={compatibility} loading={compatBusy} onRun={runCompatibility} compact />
             <LockedNote />
             {isPaperDeprecated && <div className="rounded-xl border border-amber-300/25 bg-amber-400/10 p-4 text-sm text-amber-100"><ShieldCheck className="mr-2 inline h-4 w-4" />PAPER deployment is deprecated. Settings are read-only for broker-only workflow. <Link className="ml-2 underline" href="/live-trading/new">Create Broker Deployment</Link></div>}
-            <div className="rounded-xl border border-lime-300/20 bg-lime-300/10 p-4 text-sm text-lime-100"><ShieldCheck className="mr-2 inline h-4 w-4" />Beginner Safe Mode is ON by default. DEMO and LIVE use approved connected broker accounts. Risk is calculated from broker balance/equity.</div>
+            <div className="rounded-xl border border-emerald-300/20 bg-emerald-300/10 p-4 text-sm text-emerald-100"><ShieldCheck className="mr-2 inline h-4 w-4" />Beginner Safe Mode is ON by default. DEMO and LIVE use approved connected broker accounts. Risk is calculated from broker balance/equity.</div>
 
             <div className="rounded-2xl border border-cyan-300/20 bg-cyan-300/10 p-5 text-sm text-cyan-50">
               <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between"><div><h3 className="text-base font-black text-white">Auto Order Preview</h3><p className="mt-1 text-xs text-cyan-100">Uses latest closed candle, selected SL mode, RR, Instrument Master, and risk engine. No real order is placed.</p></div><Button type="button" disabled={previewLoading} onClick={() => runPreview("AUTO_LATEST_PRICE")} className="border-0 bg-cyan-400 text-slate-950 hover:bg-cyan-300">{previewLoading ? "Previewing..." : "Auto Preview from Latest Price"}</Button></div>
               {riskPreview && <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
-                <div className="rounded-xl border border-white/10 bg-white/5 p-3"><p className="text-[10px] uppercase text-cyan-200">Status</p><p className={riskPreview.validation_status === "OK" ? "font-bold text-lime-200" : "font-bold text-rose-200"}>{riskPreview.validation_status || "—"}</p></div>
+                <div className="rounded-xl border border-white/10 bg-white/5 p-3"><p className="text-[10px] uppercase text-cyan-200">Status</p><p className={riskPreview.validation_status === "OK" ? "font-bold text-emerald-200" : "font-bold text-rose-200"}>{riskPreview.validation_status || "—"}</p></div>
                 <div className="rounded-xl border border-white/10 bg-white/5 p-3"><p className="text-[10px] uppercase text-cyan-200">Latest Price</p><p className="font-bold text-white">{riskPreview.latest_price ?? riskPreview.entry_price ?? "—"}</p></div>
                 <div className="rounded-xl border border-white/10 bg-white/5 p-3"><p className="text-[10px] uppercase text-cyan-200">SL / TP</p><p className="font-bold text-white">{riskPreview.stop_loss ?? "—"} / {riskPreview.target ?? "—"}</p></div>
                 <div className="rounded-xl border border-white/10 bg-white/5 p-3"><p className="text-[10px] uppercase text-cyan-200">Risk</p><p className="font-bold text-white">{money(riskPreview.actual_risk_amount ?? riskPreview.risk_amount, riskPreview.account_currency || currency)}</p></div>
@@ -739,14 +739,14 @@ export default function LiveDeploymentSettingsPage() {
               </div> : <p className="mt-4 rounded-xl border border-white/10 bg-white/5 p-3 text-sm text-emerald-50">Broker balance/equity will appear after broker sync.</p>}
             </div>
 
-            {isFunded && fundedStatus && <div className="rounded-2xl border border-lime-300/20 bg-lime-400/10 p-5">
+            {isFunded && fundedStatus && <div className="rounded-2xl border border-emerald-300/20 bg-emerald-400/10 p-5">
               <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-start">
                 <div>
-                  <div className="flex flex-wrap items-center gap-2"><h3 className="font-black text-white">Funded Account Guard</h3><span className="rounded-full border border-lime-300/30 bg-lime-300/10 px-3 py-1 text-xs font-bold text-lime-100">{fundedStatus.guard?.status || "NOT_INITIALIZED"}</span></div>
-                  <p className="mt-1 text-xs text-lime-100/80">Prop-firm hard rules are read-only here. You may edit only this deployment's risk-plan snapshot while stopped/paused with no open positions.</p>
+                  <div className="flex flex-wrap items-center gap-2"><h3 className="font-black text-white">Funded Account Guard</h3><span className="rounded-full border border-emerald-300/30 bg-emerald-300/10 px-3 py-1 text-xs font-bold text-emerald-100">{fundedStatus.guard?.status || "NOT_INITIALIZED"}</span></div>
+                  <p className="mt-1 text-xs text-emerald-100/80">Prop-firm hard rules are read-only here. You may edit only this deployment's risk-plan snapshot while stopped/paused with no open positions.</p>
                   {fundedRiskLocked && <p className="mt-2 text-xs text-amber-100">Risk plan locked: stop/pause the deployment and close all positions before editing.</p>}
                 </div>
-                <Button type="button" disabled={fundedSaving} onClick={async () => { try { const result = await liveTradingApi.refreshFundedStatus(deploymentId); const next = (result as any)?.funded; if (next) setFundedStatus(next); showToast("Funded guard refreshed", "success"); } catch (error: any) { showToast(error?.message || "Funded refresh failed", "error"); } }} variant="outline" className="border-lime-300/20 bg-lime-300/10 text-lime-50 hover:bg-lime-300/20">Refresh Funded Guard</Button>
+                <Button type="button" disabled={fundedSaving} onClick={async () => { try { const result = await liveTradingApi.refreshFundedStatus(deploymentId); const next = (result as any)?.funded; if (next) setFundedStatus(next); showToast("Funded guard refreshed", "success"); } catch (error: any) { showToast(error?.message || "Funded refresh failed", "error"); } }} variant="outline" className="border-emerald-300/20 bg-emerald-300/10 text-emerald-50 hover:bg-emerald-300/20">Refresh Funded Guard</Button>
               </div>
               <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-6">
                 <Info label="Profile" value={fundedStatus.profile?.name || "—"} /><Info label="Provider" value={fundedStatus.profile?.provider_name || "—"} />
@@ -764,7 +764,7 @@ export default function LiveDeploymentSettingsPage() {
                 <FieldShell label="Configured Max Risk %"><InputBox disabled={fundedRiskLocked} type="number" min="0" max="10" step="0.01" value={fundedConfiguredMaxRiskPct == null ? "" : fundedConfiguredMaxRiskPct * 100} onChange={(e) => setFundedConfiguredMaxRiskPct(e.target.value === "" ? null : Number(e.target.value) / 100)} /></FieldShell>
               </div>
               {fundedRiskMode === "DYNAMIC" && <div className="mt-5 space-y-3">
-                <p className="text-xs font-bold uppercase tracking-wide text-lime-100">Deployment Risk Ladder</p>
+                <p className="text-xs font-bold uppercase tracking-wide text-emerald-100">Deployment Risk Ladder</p>
                 {fundedTiers.map((tier, index) => <div key={tier.id || index} className="grid grid-cols-1 gap-3 rounded-xl border border-white/10 bg-white/5 p-3 md:grid-cols-5">
                   <InputBox disabled={fundedRiskLocked} value={tier.name} onChange={(e) => setFundedTiers((rows) => rows.map((row, i) => i === index ? { ...row, name: e.target.value } : row))} />
                   <InputBox disabled={fundedRiskLocked} type="number" step="0.01" placeholder="Min return % / blank" value={tier.min_account_return_pct == null ? "" : Number(tier.min_account_return_pct) * 100} onChange={(e) => setFundedTiers((rows) => rows.map((row, i) => i === index ? { ...row, min_account_return_pct: e.target.value === "" ? null : Number(e.target.value) / 100 } : row))} />
@@ -774,7 +774,7 @@ export default function LiveDeploymentSettingsPage() {
                 </div>)}
                 <p className="text-xs text-purple-200">Columns: name · min account return % · max account return % · risk % · active. Blank first min and blank last max are preserved as open bounds.</p>
               </div>}
-              <div className="mt-4 flex flex-wrap gap-2"><Button type="button" disabled={fundedSaving || fundedRiskLocked} onClick={saveFundedRiskPlan} className="bg-lime-400 text-slate-950 hover:bg-lime-300">{fundedSaving ? "Saving Funded Risk..." : "Save Funded Risk Plan"}</Button></div>
+              <div className="mt-4 flex flex-wrap gap-2"><Button type="button" disabled={fundedSaving || fundedRiskLocked} onClick={saveFundedRiskPlan} className="bg-brand-purple text-white hover:bg-brand-violet">{fundedSaving ? "Saving Funded Risk..." : "Save Funded Risk Plan"}</Button></div>
               {["PASS_READY", "AWAITING_PROVIDER_TRANSITION"].includes(String(fundedStatus.guard?.status || "").toUpperCase()) && <div className="mt-5 rounded-xl border border-cyan-300/20 bg-cyan-400/10 p-4">
                 <p className="text-sm font-bold text-cyan-50">Provider phase transition required</p>
                 <p className="mt-1 text-xs text-cyan-100/80">AlgoAgentX will not auto-advance a funded phase. Select the current/new provider account, then explicitly advance after the provider issues or confirms the next phase.</p>
@@ -857,7 +857,7 @@ export default function LiveDeploymentSettingsPage() {
             <LiveTradeTelegramControl deploymentId={deploymentId} mode={form.mode} />
 
             <div className="flex flex-wrap gap-4 rounded-xl border border-white/10 bg-white/5 p-4"><label className="flex items-center gap-2 text-sm text-purple-100"><input type="checkbox" checked={form.allow_short} onChange={(e) => setForm({ ...form, allow_short: e.target.checked })} />Allow short</label><label className="flex items-center gap-2 text-sm text-purple-100"><input type="checkbox" checked={form.auto_trade_enabled} onChange={(e) => setForm({ ...form, auto_trade_enabled: e.target.checked })} />Auto trade enabled</label><label className="flex items-center gap-2 text-sm text-purple-100"><input type="checkbox" checked={form.auto_runner_enabled} onChange={(e) => setForm({ ...form, auto_runner_enabled: e.target.checked })} />Auto runner enabled</label>{isUpstox && <label className="flex items-center gap-2 text-sm text-yellow-100"><input type="checkbox" checked={form.upstox_order_confirmed} onChange={(e) => setForm({ ...form, upstox_order_confirmed: e.target.checked })} />I understand Upstox orders may place real trades</label>}</div>
-            <Button disabled={saving || isPaperDeprecated} className="border-0 bg-gradient-to-r from-lime-400 to-emerald-500 text-slate-950 hover:from-lime-300 hover:to-emerald-400">{isPaperDeprecated ? "Create Broker Deployment Instead" : saving ? "Saving..." : "Save Settings"}</Button>
+            <Button disabled={saving || isPaperDeprecated} className="border-0 bg-gradient-to-r from-brand-purple to-brand-violet text-white hover:brightness-110">{isPaperDeprecated ? "Create Broker Deployment Instead" : saving ? "Saving..." : "Save Settings"}</Button>
           </form>
         )}
       </GlassCard>

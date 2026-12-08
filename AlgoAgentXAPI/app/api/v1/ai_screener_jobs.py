@@ -287,7 +287,7 @@ async def get_ai_screener_system_status(
         System status information
     """
     from sqlalchemy import select, func
-    from ..db.models import JobStatus
+    from ...db.models import JobStatus
     
     # Count AI Screener jobs by status
     result = await db.execute(

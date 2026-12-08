@@ -4,23 +4,25 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from celery import Celery
 from celery.schedules import crontab
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from ...core.config import settings
 from ...db.session import async_session, engine
-from ...db.models import MarketDataSyncBatch, MarketDataSyncConfig, MarketDataSyncRun
-from .daily_sync import enabled_globally, run_sync, safe_error
+from ...db.models import Instrument, MarketDataSyncBatch, MarketDataSyncConfig, MarketDataSyncRun
+from ..instrument_eligibility import INSTRUMENT_INACTIVE, market_data_block_reason
+from .daily_sync import enabled_globally, run_sync, safe_error, sync_schedule
 
 logger = logging.getLogger(__name__)
-TIMEZONE = os.getenv("MARKET_DATA_SYNC_TIMEZONE", "Asia/Kolkata")
-HOUR, MINUTE = [int(x) for x in os.getenv("MARKET_DATA_SYNC_LOCAL_TIME", "03:00").split(":")]
+# Beat fires at HOUR:MINUTE in TIMEZONE (default 00:00 Asia/Kolkata); crontab is evaluated
+# in celery_app.conf.timezone, so this is local midnight IST, not UTC.
+TIMEZONE, HOUR, MINUTE = sync_schedule()
 celery_app = Celery("algoagentx_market_data_history", broker=settings.redis_url, backend=settings.redis_url)
 celery_app.conf.update(
     timezone=TIMEZONE,
@@ -54,6 +56,40 @@ async def _enqueue_run(config_id: str, run_key: str, *, scheduled_date=None):
         return str(run_id) if run_id else None
 
 
+RUN_IN_PROGRESS = "RUN_IN_PROGRESS: another history run for this feed is already running"
+
+
+def run_lease() -> timedelta:
+    """How long a QUEUED/RUNNING run counts as live. Older ones are treated as abandoned
+    (crashed worker or lost message) so they can never block a feed forever."""
+    try:
+        hours = float(os.getenv("MARKET_DATA_RUN_LEASE_HOURS", "6"))
+    except ValueError:
+        hours = 6.0
+    return timedelta(hours=max(1.0, min(hours, 48.0)))
+
+
+def live_run_condition(now: datetime | None = None):
+    """QUEUED within the lease of its creation, or RUNNING within the lease of its start."""
+    cutoff = (now or datetime.now(timezone.utc)) - run_lease()
+    return or_(
+        and_(MarketDataSyncRun.status == "QUEUED", MarketDataSyncRun.created_at >= cutoff),
+        and_(MarketDataSyncRun.status == "RUNNING",
+             func.coalesce(MarketDataSyncRun.started_at, MarketDataSyncRun.created_at) >= cutoff),
+    )
+
+
+def scheduled_configs_query():
+    """Only admin-selected (Auto Fetch ON), non-archived feeds of ACTIVE Market Master
+    instruments are scheduled. An inactive instrument keeps its feed's Auto Fetch
+    preference; it simply resumes being selected once reactivated."""
+    return (select(MarketDataSyncConfig.id)
+            .join(Instrument, Instrument.id == MarketDataSyncConfig.instrument_id)
+            .where(MarketDataSyncConfig.enabled.is_(True), MarketDataSyncConfig.is_archived.is_(False),
+                   Instrument.is_active.is_(True))
+            .order_by(MarketDataSyncConfig.created_at))
+
+
 async def dispatch_for_date(scheduled_date):
     if not enabled_globally():
         return {"status": "DISABLED", "scheduled_date": str(scheduled_date)}
@@ -66,7 +102,7 @@ async def dispatch_for_date(scheduled_date):
             batch = await db.get(MarketDataSyncBatch, scheduled_date)
             if batch and batch.dispatched_at:
                 return {"status": "ALREADY_DISPATCHED", "scheduled_date": str(scheduled_date)}
-        configs = (await db.execute(select(MarketDataSyncConfig.id).where(MarketDataSyncConfig.enabled.is_(True), MarketDataSyncConfig.is_archived.is_(False)).order_by(MarketDataSyncConfig.created_at))).scalars().all()
+        configs = (await db.execute(scheduled_configs_query())).scalars().all()
         # Commit schedule ownership before queueing; audit run rows are durable.
         await db.commit()
     run_ids = []
@@ -110,6 +146,24 @@ async def _process_one(run_id: str):
             row.finished_at = datetime.now(timezone.utc)
             await db.commit()
             return "DISABLED"
+        # Recheck at execution time: the instrument may have been deactivated after queueing.
+        blocked = market_data_block_reason(await db.get(Instrument, config.instrument_id))
+        if blocked:
+            row.status, row.error, row.finished_at = "SKIPPED", blocked[:300], datetime.now(timezone.utc)
+            config.last_status, config.last_error = INSTRUMENT_INACTIVE, blocked[:300]  # enabled is preserved
+            await db.commit()
+            return "SKIPPED"
+        # One history run per feed: the feed row lock serialises workers, and a scheduled
+        # run never runs alongside a manual one for the same feed.
+        await db.execute(select(MarketDataSyncConfig.id).where(
+            MarketDataSyncConfig.id == config.id).with_for_update())
+        other_running = (await db.execute(select(func.count()).select_from(MarketDataSyncRun).where(
+            MarketDataSyncRun.feed_id == config.id, MarketDataSyncRun.id != row.id,
+            MarketDataSyncRun.status == "RUNNING", live_run_condition()))).scalar_one()
+        if int(other_running or 0):
+            row.status, row.error, row.finished_at = "SKIPPED", RUN_IN_PROGRESS, datetime.now(timezone.utc)
+            await db.commit()  # the running job owns config.last_status
+            return "SKIPPED"
         row.status = "RUNNING"
         row.started_at = datetime.now(timezone.utc)
         config.last_status = "RUNNING"
@@ -179,6 +233,11 @@ async def _process_publish(run_id: str):
             run.status, run.finished_at = "DISABLED", datetime.now(timezone.utc)
             await db.commit()
             return "DISABLED"
+        blocked = market_data_block_reason(await db.get(Instrument, config.instrument_id))
+        if blocked:  # deactivated after queueing: publish nothing, keep approval as it was
+            run.status, run.error, run.finished_at = "SKIPPED", blocked[:300], datetime.now(timezone.utc)
+            await db.commit()
+            return "SKIPPED"
         run.status, run.started_at = "RUNNING", datetime.now(timezone.utc)
         config.last_status = "RUNNING"
         await db.commit()

@@ -4,6 +4,8 @@ from copy import deepcopy
 from decimal import Decimal
 from typing import Any, Mapping
 
+from .cost_settings import normalize_costs_section, validate_costs_section
+
 
 NUMBER_TYPES = (int, float, Decimal)
 
@@ -260,6 +262,11 @@ def normalize_runtime_config(config: Any) -> dict[str, Any]:
     if not isinstance(normalized.get("strategy_params"), Mapping):
         normalized["strategy_params"] = {}
 
+    # Optional section: absent means the legacy zero-cost behaviour, so it is
+    # never added to configs that did not ask for it.
+    if "costs" in normalized:
+        normalized["costs"] = normalize_costs_section(normalized.get("costs"))
+
     return normalized
 
 
@@ -313,6 +320,9 @@ def validate_runtime_config(config: Any) -> dict[str, Any]:
         errors.append("Breakeven trigger R must be greater than zero.")
     if trade_management["trail_start_r"] <= 0:
         errors.append("Trail start R must be greater than zero.")
+
+    if "costs" in normalized:
+        errors.extend(validate_costs_section(normalized["costs"]))
 
     return {"valid": not errors, "errors": errors, "config": normalized}
 

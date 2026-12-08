@@ -443,7 +443,20 @@ def _is_user_visible_strategy(row: Strategy, user_id: Any) -> bool:
 
 
 READY_BACKTEST_LIFECYCLES = {"PUBLISHED", "DEPLOYED", "BACKTEST_READY", "LIVE_APPROVED", "PRIVATE_DEPLOYED", "PRIVATE"}
-BLOCKED_BACKTEST_LIFECYCLES = {"UNDER_DEVELOPMENT", "DRAFT", "WORKSPACE_CREATED", "NEEDS_CLARIFICATION", "SUBMITTED", "UNDER_REVIEW", "REJECTED", "ARCHIVED", "CANCELLED"}
+BLOCKED_BACKTEST_LIFECYCLES = {"UNDER_DEVELOPMENT", "DRAFT", "WORKSPACE_CREATED", "NEEDS_CLARIFICATION", "SUBMITTED", "UNDER_REVIEW", "REJECTED", "ARCHIVED", "CANCELLED",
+                               "VERIFICATION_PENDING", "VERIFICATION_RUNNING", "VERIFICATION_FAILED"}
+
+# Keys of strategies.parameters that carry executable logic or host paths. They are
+# never returned by user-facing serializers; owners read their own source through
+# /api/v1/user-strategies/{id}, admins through admin endpoints.
+SOURCE_PARAMETER_KEYS = {"source_code", "authoring", "source_file_relative_path"}
+
+
+def _public_parameters(params: dict[str, Any]) -> dict[str, Any]:
+    public = {key: value for key, value in params.items() if key not in SOURCE_PARAMETER_KEYS}
+    has_source = bool(str(params.get("source_code") or "").strip())
+    public["code_attached"] = bool(has_source or params.get("code_attached") or params.get("codeAttached"))
+    return public
 READY_REQUEST_STATUSES = {"DEPLOYED", "PUBLISHED"}
 BLOCKED_REQUEST_STATUSES = {"UNDER_DEVELOPMENT", "DRAFT", "WORKSPACE_CREATED", "NEEDS_CLARIFICATION", "SUBMITTED", "UNDER_REVIEW", "REJECTED", "ARCHIVED", "CANCELLED", "PENDING"}
 
@@ -465,6 +478,8 @@ def _is_backtest_eligible_strategy(row: Strategy, user_id: Any, request_status_b
         return False
     if lifecycle in BLOCKED_BACKTEST_LIFECYCLES or request_status in BLOCKED_REQUEST_STATUSES:
         return False
+    if not user_strategy_backtestable(row):
+        return False
 
     if visibility == PUBLIC_VISIBILITY:
         return lifecycle in READY_BACKTEST_LIFECYCLES or not lifecycle
@@ -485,6 +500,125 @@ async def _request_status_map_for_strategies(db: AsyncSession, rows: list[Strate
     except Exception:
         return {}
 
+async def _is_db_admin(db: AsyncSession, user_id: Any) -> bool:
+    """Admin rights come from the users table (a stale JWT role claim is not enough)."""
+    if user_id is None:
+        return False
+    role = (await db.execute(select(User.role).where(User.id == user_id))).scalar_one_or_none()
+    return str(role or "").lower() == "admin"
+
+
+async def assert_strategy_readable(db: AsyncSession, strategy: Strategy, current_user: dict) -> None:
+    """Public, owned by the caller, or caller is a DB-verified admin; otherwise 404."""
+    visibility = (getattr(strategy, "visibility", None) or PRIVATE_VISIBILITY).upper()
+    user_id = _user_uuid(current_user.get("user_id"))
+    if visibility == PUBLIC_VISIBILITY or (user_id is not None and str(getattr(strategy, "created_by", "")) == str(user_id)):
+        return
+    if not await _is_db_admin(db, user_id):
+        raise HTTPException(status_code=404, detail="Strategy not found")
+
+
+NOT_VERIFIED_DETAIL = "This strategy must pass backtest-compatibility verification (current version) before it can be backtested."
+VERSION_CHANGED_DETAIL = "This strategy changed after the backtest was requested. Reload the strategy and run the backtest again."
+
+
+async def assert_strategy_backtest_access(
+    db: AsyncSession,
+    strategy: Strategy,
+    current_user: dict,
+    *,
+    pin: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """Authorization for running any backtest (standard, queued, funded) on a strategy.
+
+    Called at every boundary: the API request, again inside the background worker
+    (with the identity of the durable job owner), and the source is then resolved
+    from the returned pin. Returns the verified-version pin for user-authored
+    strategies (``None`` for platform/admin/request-built strategies).
+
+    * Admins (DB-verified) keep their existing access.
+    * User-authored strategies: owner or PUBLIC, never archived, and a verified
+      version. Without ``pin`` the current version is pinned (it must be verified).
+      With ``pin`` (worker path) the pin must be a PASSED verification of this
+      strategy; a caller who is not the owner may only run the version that is
+      *currently* public and verified, so unpublishing or editing revokes queued runs.
+    * Other strategies: PUBLIC, or private and owned by the caller (closes cross-user
+      access to private strategies by id without changing their lifecycle semantics).
+    Unauthorized access is reported as 404 so private ids are not confirmed.
+    """
+    user_id = _user_uuid(current_user.get("user_id"))
+    is_admin = await _is_db_admin(db, user_id)
+    visibility = (getattr(strategy, "visibility", None) or PRIVATE_VISIBILITY).upper()
+    owned = user_id is not None and str(getattr(strategy, "created_by", "")) == str(user_id)
+    if not is_admin and visibility != PUBLIC_VISIBILITY and not owned:
+        raise HTTPException(status_code=404, detail="Strategy not found")
+    if not getattr(strategy, "creation_method", None):
+        return None
+
+    from ...services import user_strategy_service as user_strategies
+
+    if not is_admin and str(getattr(strategy, "lifecycle_status", "") or "").upper() == "ARCHIVED":
+        raise HTTPException(status_code=404, detail="Strategy not found")
+    try:
+        if pin is None:
+            return await user_strategies.current_backtest_pin(db, strategy)
+        if not owned and not is_admin:
+            # Non-owners: only the currently published + verified version, exactly.
+            if not user_strategies.content_is_verified(strategy):
+                raise HTTPException(status_code=409, detail=VERSION_CHANGED_DETAIL)
+            if str(pin.get("content_sha256") or "") != str(strategy.content_sha256 or ""):
+                raise HTTPException(status_code=409, detail=VERSION_CHANGED_DETAIL)
+        # Validates strategy id, verification record, status, hash and snapshot integrity.
+        await user_strategies.resolve_pinned_content(db, strategy, pin)
+        return dict(pin)
+    except user_strategies.StrategyVersionError as exc:
+        raise HTTPException(status_code=409, detail=NOT_VERIFIED_DETAIL if pin is None else str(exc)) from exc
+
+
+def user_strategy_backtestable(row: Strategy) -> bool:
+    """Picker eligibility for user-authored rows: current content verified, not archived."""
+    if not getattr(row, "creation_method", None):
+        return True
+    from ...services.user_strategy_service import content_is_verified
+
+    return content_is_verified(row)
+
+
+def backtest_option_meta(row: Strategy, user_id: Any) -> dict[str, Any]:
+    """How the backtest picker labels a strategy. Never includes source or parameters.
+
+    strategySource: MINE (your user-authored strategy), COMMUNITY (another user's
+    published strategy), TEMPLATE (platform/admin public strategy), PRIVATE (your
+    request-built / admin-assigned private strategy).
+    """
+    user_authored = bool(getattr(row, "creation_method", None))
+    is_mine = user_id is not None and str(getattr(row, "created_by", "")) == str(user_id)
+    is_public = (getattr(row, "visibility", None) or PRIVATE_VISIBILITY).upper() == PUBLIC_VISIBILITY
+    if user_authored:
+        source = "MINE" if is_mine else "COMMUNITY"
+    else:
+        source = "TEMPLATE" if is_public else "PRIVATE"
+    creator = getattr(row, "creator", None)
+    meta: dict[str, Any] = {
+        "strategySource": source,
+        "isMine": bool(is_mine),
+        "isPublic": bool(is_public),
+        "userAuthored": user_authored,
+        "creationMethod": getattr(row, "creation_method", None),
+        # Author shown for community strategies only (display name, never email).
+        "authorName": (getattr(creator, "fullname", None) or None) if creator is not None and user_authored and not is_mine else None,
+    }
+    if user_authored:
+        verified_at = getattr(row, "verified_at", None)
+        meta.update({
+            # Version token: the verified content hash. The run request may echo it so a
+            # version change between selection and run is rejected instead of run silently.
+            "strategyVersion": getattr(row, "content_sha256", None),
+            "verifiedAt": verified_at.isoformat() if verified_at else None,
+        })
+    return meta
+
+
 def _serialize_strategy(
     row: Strategy,
     metrics: Optional[dict[str, Any]] = None,
@@ -496,7 +630,9 @@ def _serialize_strategy(
     creator_name = None
 
     if getattr(row, "creator", None) is not None:
-        creator_name = row.creator.fullname or row.creator.email
+        # User-authored strategies are visible to other users when published: never
+        # fall back to the author's email address there.
+        creator_name = row.creator.fullname if getattr(row, "creation_method", None) else (row.creator.fullname or row.creator.email)
 
     data = {
         "id": str(row.id),
@@ -509,7 +645,11 @@ def _serialize_strategy(
         "strategyType": params.get("strategy_type"),
         "market": params.get("market"),
         "timeframe": params.get("timeframe"),
-        "parameters": params,
+        # Source code / builder logic is stripped: this serializer feeds unauthenticated
+        # and cross-user endpoints (templates, public lists, backtest pickers).
+        "parameters": _public_parameters(params),
+        "codeAttached": _public_parameters(params)["code_attached"],
+        "creationMethod": getattr(row, "creation_method", None),
         "winRate": metrics.get("win_rate"),
         "sharpeRatio": metrics.get("sharpe_ratio"),
         "totalTrades": metrics.get("total_trades"),
@@ -831,7 +971,10 @@ async def get_backtest_eligible_strategies(
     rows = [row for row in rows if _is_backtest_eligible_strategy(row, user_id, request_status_by_id)]
     metrics_map = await _strategy_metrics_map(db, rows)
     template_user_id = await _get_template_user_id(db)
-    data = [_serialize_strategy(row, metrics_map.get(str(row.id)), template_user_id) for row in rows]
+    data = [
+        {**_serialize_strategy(row, metrics_map.get(str(row.id)), template_user_id), **backtest_option_meta(row, user_id)}
+        for row in rows
+    ]
     return success_response(data, "No backtest-ready strategies found" if not data else None)
 
 
@@ -842,7 +985,7 @@ async def get_strategy_templates(db: AsyncSession = Depends(get_db)):
     rows = (
         await db.execute(
             select(Strategy)
-            .where(Strategy.visibility == PUBLIC_VISIBILITY)
+            .where(Strategy.visibility == PUBLIC_VISIBILITY, Strategy.creation_method.is_(None))
             .order_by(Strategy.created_at.desc())
         )
     ).scalars().all()
@@ -865,7 +1008,7 @@ async def get_my_strategies(
     strategies = (
         await db.execute(
             select(Strategy)
-            .where(Strategy.created_by == user_id)
+            .where(Strategy.created_by == user_id, Strategy.creation_method.is_(None))
             .order_by(Strategy.created_at.desc())
         )
     ).scalars().all()
@@ -1322,7 +1465,7 @@ async def get_strategy_detail(
         raise HTTPException(status_code=404, detail="Strategy not found")
     user_id = _user_uuid(current_user["user_id"])
     visibility = (getattr(strategy, "visibility", None) or PRIVATE_VISIBILITY).upper()
-    is_admin = str(current_user.get("role", "")).upper() == "ADMIN"
+    is_admin = await _is_db_admin(db, user_id)
     if visibility != PUBLIC_VISIBILITY and not is_admin:
         if str(strategy.created_by) != str(user_id) or not _is_user_visible_strategy(strategy, user_id):
             raise HTTPException(status_code=404, detail="Strategy not found")
@@ -1435,6 +1578,7 @@ async def get_strategy_runtime_config(
 
     if not strategy:
         raise HTTPException(status_code=404, detail="Strategy not found")
+    await assert_strategy_readable(db, strategy, current_user)
 
     presets = (
         await db.execute(
@@ -1494,6 +1638,7 @@ async def get_strategy_runtime_presets(
     strategy = (await db.execute(select(Strategy).where(column_text(Strategy.id) == str(strategy_id)))).scalar_one_or_none()
     if not strategy:
         raise HTTPException(status_code=404, detail="Strategy not found")
+    await assert_strategy_readable(db, strategy, current_user)
     rows = (
         await db.execute(
             select(StrategyRuntimePreset)

@@ -83,7 +83,7 @@ export function FieldHelpTooltip({ content, label = "Field help", className = ""
         <div
           id={tooltipId}
           role="tooltip"
-          className="fixed z-[9999] w-[min(320px,calc(100vw-32px))] rounded-xl border border-primary/50 bg-[#27104d]/98 px-3.5 py-2.5 text-left text-xs font-medium leading-relaxed text-white shadow-2xl shadow-black/50 backdrop-blur-xl"
+          className="fixed z-[9999] w-[min(320px,calc(100vw-32px))] rounded-xl border border-primary/50 bg-navy-800/98 px-3.5 py-2.5 text-left text-xs font-medium leading-relaxed text-white shadow-2xl shadow-black/50 backdrop-blur-xl"
           style={{ left: position.left, top: position.top, transform: position.transform }}
         >
           {content}

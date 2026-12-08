@@ -1,5 +1,6 @@
 "use client";
 
+import { PlanUsageNotice } from "@/components/feature-access/PlanUsageNotice";
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { AlertCircle, CheckCircle, Clock, Copy, Download, Edit3, ExternalLink, KeyRound, Plus, RefreshCw, Trash2, WifiOff, X, XCircle } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -584,18 +585,19 @@ export default function BrokersPage() {
   return (
     <PageShell>
       <PageHeader title="Brokers" subtitle="Manage broker connections with safe status, test, reconnect, edit, and delete flows." />
+      <PlanUsageNotice endpoint="/api/v1/broker-accounts/plan-usage" noun="broker connections" />
       <GlassCard className="p-6" hoverEffect={false}>
         <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
           <div>
             <h1 className="text-2xl font-bold text-white">Broker Accounts</h1>
             <p className="mt-2 text-purple-100">Connect Cloud, Crypto API, and MT5 Agent brokers. Secrets stay encrypted and are never returned to the frontend.</p>
           </div>
-          <Button onClick={openSelector} className="gap-2 bg-lime-500 text-slate-950 hover:bg-lime-400"><Plus className="h-4 w-4" /> Connect Broker</Button>
+          <Button onClick={openSelector} className="gap-2 bg-brand-purple text-white hover:bg-brand-violet"><Plus className="h-4 w-4" /> Connect Broker</Button>
         </div>
 
         <div className="mt-8 grid grid-cols-1 gap-4 md:grid-cols-3">
           <div className="rounded-xl border border-white/10 bg-white/5 p-4"><p className="text-sm text-purple-200">Total Accounts</p><p className="mt-2 text-2xl font-bold text-white">{brokers.length}</p></div>
-          <div className="rounded-xl border border-white/10 bg-white/5 p-4"><p className="text-sm text-purple-200">Connected</p><p className="mt-2 text-2xl font-bold text-lime-300">{connectedCount}</p></div>
+          <div className="rounded-xl border border-white/10 bg-white/5 p-4"><p className="text-sm text-purple-200">Connected</p><p className="mt-2 text-2xl font-bold text-white">{connectedCount}</p></div>
           <div className="rounded-xl border border-white/10 bg-white/5 p-4"><p className="text-sm text-purple-200">Available Providers</p><p className="mt-2 text-2xl font-bold text-white">{providers.length}</p></div>
         </div>
 
@@ -617,7 +619,7 @@ export default function BrokersPage() {
                         const isReady = provider.is_enabled && (code === "MT5" || code === "UPSTOX" || CRYPTO_CODES.has(code) || CTRADER_CODES.has(code) || code === "TRADELOCKER");
                         return (
                           <button key={provider.id} type="button" disabled={!isReady} onClick={() => code === "MT5" ? openMt5Form() : code === "UPSTOX" ? void openUpstoxForm() : CTRADER_CODES.has(code) ? void openCtraderForm() : code === "TRADELOCKER" ? openTradeLockerForm() : CRYPTO_CODES.has(code) ? openCryptoForm(code) : undefined} className={`rounded-2xl border p-4 text-left transition ${isReady ? "border-white/10 bg-white/5 hover:bg-white/10" : "border-white/5 bg-white/[0.03] opacity-60"}`}>
-                            <div className="flex items-start justify-between gap-3"><div><div className="font-bold text-white">{provider.display_name || provider.name || displayBrokerName(code)}</div><div className="mt-1 text-xs text-purple-200">{categoryTitle(provider)} • {provider.setup_mode || provider.auth_type}</div></div>{isReady ? <Badge className="bg-lime-500/20 text-lime-100">Ready</Badge> : <Badge className="bg-white/10 text-purple-100">Coming Soon</Badge>}</div>
+                            <div className="flex items-start justify-between gap-3"><div><div className="font-bold text-white">{provider.display_name || provider.name || displayBrokerName(code)}</div><div className="mt-1 text-xs text-purple-200">{categoryTitle(provider)} • {provider.setup_mode || provider.auth_type}</div></div>{isReady ? <Badge className="bg-emerald-500/20 text-emerald-100">Ready</Badge> : <Badge className="bg-white/10 text-purple-100">Coming Soon</Badge>}</div>
                             <p className="mt-3 text-sm text-purple-200">{provider.description || (code === "MT5" ? "Use the Windows MT5 Agent where your terminal is running." : CRYPTO_CODES.has(code) ? "Connect with exchange API key and secret. Live orders stay disabled in this phase." : "Cloud broker OAuth/API setup.")}</p>
                           </button>
                         );
@@ -633,7 +635,7 @@ export default function BrokersPage() {
                 <p className="text-sm text-purple-200">Enter email, password and server, click Fetch Accounts, then select a trading account. Orders remain disabled until separately validated. Store credentials only on a trusted HTTPS deployment.</p>
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                   <label className="text-sm text-purple-100">Label<input required value={tlForm.account_label} onChange={e => setTlForm({...tlForm, account_label:e.target.value})} className="mt-1 w-full rounded-xl bg-white/10 p-3" /></label>
-                  <label className="text-sm text-purple-100">Environment<select value={tlForm.environment} onChange={e => setTlForm({...tlForm, environment:e.target.value})} className="mt-1 w-full rounded-xl bg-[#2b1553] p-3"><option value="demo">Demo</option><option value="live">Live account (orders gated)</option></select></label>
+                  <label className="text-sm text-purple-100">Environment<select value={tlForm.environment} onChange={e => setTlForm({...tlForm, environment:e.target.value})} className="mt-1 w-full rounded-xl bg-navy-800 p-3"><option value="demo">Demo</option><option value="live">Live account (orders gated)</option></select></label>
                   <label className="text-sm text-purple-100">Email<input required type="email" autoComplete="username" value={tlForm.email} onChange={e => setTlForm({...tlForm, email:e.target.value})} className="mt-1 w-full rounded-xl bg-white/10 p-3" /></label>
                   <label className="text-sm text-purple-100">Password<input type="password" autoComplete="new-password" required={!editing} value={tlForm.password} onChange={e => setTlForm({...tlForm, password:e.target.value})} placeholder={editing ? "Leave blank to retain password" : "TradeLocker password"} className="mt-1 w-full rounded-xl bg-white/10 p-3" /></label>
                   <label className="text-sm text-purple-100">Server<input required value={tlForm.server} onChange={e => setTlForm({...tlForm, server:e.target.value})} className="mt-1 w-full rounded-xl bg-white/10 p-3" /></label>
@@ -641,14 +643,14 @@ export default function BrokersPage() {
                 <div className="flex flex-wrap items-center gap-3">
                   <Button type="button" disabled={tlDiscovering} onClick={() => void discoverTradeLocker()} className="bg-white/15 text-white">{tlDiscovering ? 'Fetching accounts...' : 'Fetch Accounts'}</Button>
                   {tlAccounts.length > 0 && <label className="flex-1 text-sm text-purple-100">Select TradeLocker Account
-                    <select required value={tlForm.account_id ? `${tlForm.account_id}:${tlForm.acc_num}` : ''} onChange={e => { const found = tlAccounts.find(a => `${a.id}:${a.accNum}` === e.target.value); if (found) setTlForm(prev => ({...prev, account_id: found.id, acc_num: String(found.accNum)})); }} className="mt-1 w-full rounded-xl bg-[#2b1553] p-3">
+                    <select required value={tlForm.account_id ? `${tlForm.account_id}:${tlForm.acc_num}` : ''} onChange={e => { const found = tlAccounts.find(a => `${a.id}:${a.accNum}` === e.target.value); if (found) setTlForm(prev => ({...prev, account_id: found.id, acc_num: String(found.accNum)})); }} className="mt-1 w-full rounded-xl bg-navy-800 p-3">
                       <option value="">Choose an account</option>
                       {tlAccounts.map(a => <option key={`${a.id}:${a.accNum}`} value={`${a.id}:${a.accNum}`}>{a.id} · accNum {a.accNum} · {a.name}</option>)}
                     </select>
                   </label>}
                 </div>
 
-                <Button type="submit" disabled={saving} className="bg-lime-500 text-slate-950">{saving ? "Saving..." : "Save TradeLocker Account"}</Button>
+                <Button type="submit" disabled={saving} className="bg-brand-purple text-white">{saving ? "Saving..." : "Save TradeLocker Account"}</Button>
               </form>
             )}
 
@@ -665,7 +667,7 @@ export default function BrokersPage() {
                 </div>
                 {editing && agentStatuses[editing.id] && <AgentStatusPanel agent={agentStatuses[editing.id]} />}
                 {generatedAgentToken && <TokenPanel token={generatedAgentToken} onCopy={() => copyText(generatedAgentToken, "Agent token copied")} />}
-                <div className="flex flex-wrap gap-2"><Button type="submit" disabled={saving || generatingAgentToken} className="bg-lime-500 text-slate-950 hover:bg-lime-400">{saving ? "Saving..." : editing ? "Generate New Agent Token" : "Save & Generate Agent Token"}</Button><Button type="button" onClick={downloadMt5Agent} className="gap-2 bg-white/10 text-white hover:bg-white/15"><Download className="h-4 w-4" /> Download Agent</Button>{editing && <Button type="button" onClick={() => testConnection(editing)} className="gap-2 bg-white/10 text-white hover:bg-white/15"><RefreshCw className="h-4 w-4" /> Test Agent Connection</Button>}</div>
+                <div className="flex flex-wrap gap-2"><Button type="submit" disabled={saving || generatingAgentToken} className="bg-brand-purple text-white hover:bg-brand-violet">{saving ? "Saving..." : editing ? "Generate New Agent Token" : "Save & Generate Agent Token"}</Button><Button type="button" onClick={downloadMt5Agent} className="gap-2 bg-white/10 text-white hover:bg-white/15"><Download className="h-4 w-4" /> Download Agent</Button>{editing && <Button type="button" onClick={() => testConnection(editing)} className="gap-2 bg-white/10 text-white hover:bg-white/15"><RefreshCw className="h-4 w-4" /> Test Agent Connection</Button>}</div>
               </form>
             )}
 
@@ -678,7 +680,7 @@ export default function BrokersPage() {
                   <label className="text-sm text-purple-100">Redirect URI<div className="mt-1 flex gap-2"><input value={upstoxForm.redirect_uri} readOnly className="min-w-0 flex-1 rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none" /><Button type="button" onClick={() => copyText(upstoxForm.redirect_uri, "Redirect URI copied")} className="gap-2 bg-white/10 text-white hover:bg-white/15"><Copy className="h-4 w-4" /> Copy</Button></div></label>
                 </div>
                 <div className="rounded-xl border border-yellow-500/20 bg-yellow-500/10 p-3 text-sm text-yellow-100">Use this exact Redirect URI in your broker developer app.</div>
-                <Button type="submit" disabled={saving || connectingUpstox} className="gap-2 bg-lime-500 text-slate-950 hover:bg-lime-400"><ExternalLink className="h-4 w-4" />{saving || connectingUpstox ? "Opening OAuth..." : "Save & Open OAuth"}</Button>
+                <Button type="submit" disabled={saving || connectingUpstox} className="gap-2 bg-brand-purple text-white hover:bg-brand-violet"><ExternalLink className="h-4 w-4" />{saving || connectingUpstox ? "Opening OAuth..." : "Save & Open OAuth"}</Button>
               </form>
             )}
 
@@ -691,7 +693,7 @@ export default function BrokersPage() {
                   <label className="text-sm text-purple-100">Client Secret<input value={ctraderForm.client_secret} onChange={(e) => setCtraderForm({ ...ctraderForm, client_secret: e.target.value })} type="password" className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none" required /></label>
                   <label className="text-sm text-purple-100">Redirect URI<div className="mt-1 flex gap-2"><input value={ctraderForm.redirect_uri} readOnly className="min-w-0 flex-1 rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none" /><Button type="button" onClick={() => copyText(ctraderForm.redirect_uri, "cTrader Redirect URI copied")} className="gap-2 bg-white/10 text-white hover:bg-white/15"><Copy className="h-4 w-4" /> Copy</Button></div></label>
                 </div>
-                <Button type="submit" disabled={saving} className="gap-2 bg-lime-500 text-slate-950 hover:bg-lime-400"><ExternalLink className="h-4 w-4" />{saving ? "Opening OAuth..." : "Save & Open cTrader OAuth"}</Button>
+                <Button type="submit" disabled={saving} className="gap-2 bg-brand-purple text-white hover:bg-brand-violet"><ExternalLink className="h-4 w-4" />{saving ? "Opening OAuth..." : "Save & Open cTrader OAuth"}</Button>
               </form>
             )}
 
@@ -705,7 +707,7 @@ export default function BrokersPage() {
                   <label className="text-sm text-purple-100">API Secret<input value={cryptoForm.api_secret} onChange={(e) => setCryptoForm({ ...cryptoForm, api_secret: e.target.value })} type="password" className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none" required /></label>
                   {cryptoForm.code.toUpperCase() === "OKX" && <label className="text-sm text-purple-100">API Passphrase<input value={cryptoForm.passphrase} onChange={(e) => setCryptoForm({ ...cryptoForm, passphrase: e.target.value })} type="password" className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none" required /></label>}
                 </div>
-                <Button type="submit" disabled={saving} className="gap-2 bg-lime-500 text-slate-950 hover:bg-lime-400"><KeyRound className="h-4 w-4" />{saving ? "Testing..." : "Save & Test Connection"}</Button>
+                <Button type="submit" disabled={saving} className="gap-2 bg-brand-purple text-white hover:bg-brand-violet"><KeyRound className="h-4 w-4" />{saving ? "Testing..." : "Save & Test Connection"}</Button>
               </form>
             )}
           </div>
@@ -739,7 +741,7 @@ export default function BrokersPage() {
                       {isCtrader && <p className="mt-1 text-xs text-purple-300">Selected: {ctraderSelected?.account_number || ctraderSelected?.ctrader_account_id || "Not selected"} • Broker: {ctraderSelected?.broker_name || "—"} • Last sync: {formatDate((broker.metadata_json as any)?.last_sync_at || broker.last_connected_at)} • Sync: {ctraderSyncStatus || "PENDING"}</p>}
                     </div>
                   </div>
-                  <div className="flex flex-wrap gap-2"><Button onClick={() => testConnection(broker)} disabled={testingId === broker.id} className="gap-2 bg-white/10 text-white hover:bg-white/15"><RefreshCw className="h-4 w-4" /> Test</Button>{code === "TRADELOCKER" && <Button onClick={() => syncTradeLocker(broker)} disabled={syncingId === broker.id} className="gap-2 bg-white/10 text-white hover:bg-white/15">Sync Instruments</Button>}{isCtrader && <Button onClick={() => syncBroker(broker)} disabled={syncingId === broker.id} className="gap-2 bg-white/10 text-white hover:bg-white/15"><RefreshCw className="h-4 w-4" /> Sync</Button>}{isCtrader && <Button onClick={() => openCtraderAccountSelector(broker)} disabled={syncingId === broker.id} className="gap-2 bg-white/10 text-white hover:bg-white/15">Select Account</Button>}{isCtrader && isCtraderDemoSelected(ctraderSelected, broker) && <Button onClick={() => openCtraderDemoOrder(broker)} className="gap-2 bg-lime-500/20 text-lime-100 hover:bg-lime-500/30">Test Demo Order</Button>}{isCtrader && !isCtraderDemoSelected(ctraderSelected, broker) && <Button disabled className="gap-2 bg-white/5 text-purple-200">Live Orders Disabled</Button>}<Button onClick={() => reconnect(broker)} className="gap-2 bg-white/10 text-white hover:bg-white/15"><RefreshCw className="h-4 w-4" /> Reconnect</Button><Button onClick={() => reconnect(broker)} className="gap-2 bg-white/10 text-white hover:bg-white/15"><Edit3 className="h-4 w-4" /> Edit</Button>{isMt5 && <Button onClick={() => generateAgentToken(broker)} disabled={generatingAgentToken} className="gap-2 bg-white/10 text-white hover:bg-white/15"><Copy className="h-4 w-4" /> Generate Token</Button>}<Button onClick={() => { setDeleteTarget(broker); setDeleteWarning(null); setDeleteForce(false); }} className="gap-2 bg-red-500/15 text-red-100 hover:bg-red-500/25"><Trash2 className="h-4 w-4" /> Delete</Button></div>
+                  <div className="flex flex-wrap gap-2"><Button onClick={() => testConnection(broker)} disabled={testingId === broker.id} className="gap-2 bg-white/10 text-white hover:bg-white/15"><RefreshCw className="h-4 w-4" /> Test</Button>{code === "TRADELOCKER" && <Button onClick={() => syncTradeLocker(broker)} disabled={syncingId === broker.id} className="gap-2 bg-white/10 text-white hover:bg-white/15">Sync Instruments</Button>}{isCtrader && <Button onClick={() => syncBroker(broker)} disabled={syncingId === broker.id} className="gap-2 bg-white/10 text-white hover:bg-white/15"><RefreshCw className="h-4 w-4" /> Sync</Button>}{isCtrader && <Button onClick={() => openCtraderAccountSelector(broker)} disabled={syncingId === broker.id} className="gap-2 bg-white/10 text-white hover:bg-white/15">Select Account</Button>}{isCtrader && isCtraderDemoSelected(ctraderSelected, broker) && <Button onClick={() => openCtraderDemoOrder(broker)} className="gap-2 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30">Test Demo Order</Button>}{isCtrader && !isCtraderDemoSelected(ctraderSelected, broker) && <Button disabled className="gap-2 bg-white/5 text-purple-200">Live Orders Disabled</Button>}<Button onClick={() => reconnect(broker)} className="gap-2 bg-white/10 text-white hover:bg-white/15"><RefreshCw className="h-4 w-4" /> Reconnect</Button><Button onClick={() => reconnect(broker)} className="gap-2 bg-white/10 text-white hover:bg-white/15"><Edit3 className="h-4 w-4" /> Edit</Button>{isMt5 && <Button onClick={() => generateAgentToken(broker)} disabled={generatingAgentToken} className="gap-2 bg-white/10 text-white hover:bg-white/15"><Copy className="h-4 w-4" /> Generate Token</Button>}<Button onClick={() => { setDeleteTarget(broker); setDeleteWarning(null); setDeleteForce(false); }} className="gap-2 bg-red-500/15 text-red-100 hover:bg-red-500/25"><Trash2 className="h-4 w-4" /> Delete</Button></div>
                 </div>
                 {last && <div className="mt-4 rounded-xl border border-white/10 bg-black/10 p-4 text-sm text-purple-100"><div className="font-semibold text-white">Last connection result</div><p className="mt-1">{last?.message || "No details"}</p><div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-3"><span>Balance: {isUpstox ? "—" : money(isCtrader && ctraderSelected ? ctraderSelected.balance : last?.balance)}</span><span>Equity: {isUpstox ? "—" : money(isCtrader && ctraderSelected ? ctraderSelected.equity : last?.equity)}</span><span>Currency: {(isCtrader && ctraderSelected?.currency) || last?.currency || (isUpstox ? "INR" : "—")}</span></div></div>}
               </div>
@@ -750,13 +752,13 @@ export default function BrokersPage() {
 
       {ctraderSelectTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="w-full max-w-3xl rounded-2xl border border-white/10 bg-[#241047] p-6 shadow-2xl">
+          <div className="w-full max-w-3xl rounded-2xl border border-white/10 bg-navy-800 p-6 shadow-2xl">
             <div className="flex items-start justify-between gap-4"><div><h2 className="text-xl font-bold text-white">Select cTrader Trading Account</h2><p className="mt-2 text-sm text-purple-200">Choose which linked cTrader account AlgoAgentX should use for balance, symbols, and future trading setup.</p></div><Button variant="ghost" onClick={() => setCtraderSelectTarget(null)} className="text-purple-100 hover:bg-white/10"><X className="h-4 w-4" /></Button></div>
             <div className="mt-5 space-y-3">
               {ctraderSelectTarget.accounts.length === 0 && <div className="rounded-xl border border-yellow-400/30 bg-yellow-500/10 p-4 text-sm text-yellow-100">No cTrader account found. Reconnect cTrader and make sure account permission is approved.</div>}
               {ctraderSelectTarget.accounts.map((account, index) => (
                 <button key={`${account.ctrader_account_id || account.account_number || index}`} type="button" onClick={() => selectCtraderAccount(account)} className="w-full rounded-xl border border-white/10 bg-white/5 p-4 text-left hover:bg-white/10">
-                  <div className="flex flex-col justify-between gap-2 md:flex-row md:items-center"><div><div className="font-semibold text-white">{account.account_number || account.ctrader_account_id || `Account ${index + 1}`}</div><div className="text-sm text-purple-200">{account.broker_name || "cTrader"} • {account.account_type || "DEMO/LIVE"}</div></div><Badge className="bg-lime-500/20 text-lime-100">Select</Badge></div>
+                  <div className="flex flex-col justify-between gap-2 md:flex-row md:items-center"><div><div className="font-semibold text-white">{account.account_number || account.ctrader_account_id || `Account ${index + 1}`}</div><div className="text-sm text-purple-200">{account.broker_name || "cTrader"} • {account.account_type || "DEMO/LIVE"}</div></div><Badge className="bg-emerald-500/20 text-emerald-100">Select</Badge></div>
                   <div className="mt-3 grid grid-cols-1 gap-2 text-sm text-purple-100 md:grid-cols-4"><span>Balance: {money(account.balance)}</span><span>Equity: {money(account.equity)}</span><span>Free margin: {money(account.free_margin)}</span><span>Currency: {account.currency || "—"}</span></div>
                 </button>
               ))}
@@ -768,25 +770,25 @@ export default function BrokersPage() {
 
       {ctraderOrderTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="w-full max-w-2xl rounded-2xl border border-white/10 bg-[#241047] p-6 shadow-2xl">
+          <div className="w-full max-w-2xl rounded-2xl border border-white/10 bg-navy-800 p-6 shadow-2xl">
             <div className="flex items-start justify-between gap-4"><div><h2 className="text-xl font-bold text-white">cTrader Test Demo Order</h2><p className="mt-2 text-sm text-purple-200">This will place a demo market order on the selected cTrader demo account. Live cTrader orders remain blocked.</p></div><Button variant="ghost" onClick={() => setCtraderOrderTarget(null)} className="text-purple-100 hover:bg-white/10"><X className="h-4 w-4" /></Button></div>
             <div className="mt-4 rounded-xl border border-yellow-400/30 bg-yellow-500/10 p-3 text-sm text-yellow-100">Confirm the symbol and volume. Use the smallest safe demo volume supported by your cTrader symbol metadata.</div>
             <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2">
               <label className="text-sm text-purple-100">Symbol<input value={ctraderOrderForm.symbol} onChange={(e) => setCtraderOrderForm({ ...ctraderOrderForm, symbol: e.target.value.toUpperCase() })} className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none" /></label>
-              <label className="text-sm text-purple-100">Side<select value={ctraderOrderForm.side} onChange={(e) => setCtraderOrderForm({ ...ctraderOrderForm, side: e.target.value as "BUY" | "SELL" })} className="mt-1 w-full rounded-xl border border-white/10 bg-[#2b1553] px-3 py-2 text-white outline-none"><option value="BUY">BUY</option><option value="SELL">SELL</option></select></label>
+              <label className="text-sm text-purple-100">Side<select value={ctraderOrderForm.side} onChange={(e) => setCtraderOrderForm({ ...ctraderOrderForm, side: e.target.value as "BUY" | "SELL" })} className="mt-1 w-full rounded-xl border border-white/10 bg-navy-800 px-3 py-2 text-white outline-none"><option value="BUY">BUY</option><option value="SELL">SELL</option></select></label>
               <label className="text-sm text-purple-100">Volume<input value={ctraderOrderForm.volume} onChange={(e) => setCtraderOrderForm({ ...ctraderOrderForm, volume: e.target.value })} className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none" /></label>
               <label className="text-sm text-purple-100">Stop Loss Optional<input value={ctraderOrderForm.stop_loss} onChange={(e) => setCtraderOrderForm({ ...ctraderOrderForm, stop_loss: e.target.value })} className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none" /></label>
               <label className="text-sm text-purple-100">Take Profit Optional<input value={ctraderOrderForm.take_profit} onChange={(e) => setCtraderOrderForm({ ...ctraderOrderForm, take_profit: e.target.value })} className="mt-1 w-full rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white outline-none" /></label>
             </div>
             {ctraderOrderResult && <div className="mt-4 rounded-xl border border-green-400/30 bg-green-500/10 p-4 text-sm text-green-100"><div className="font-semibold text-white">Order Result</div><div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2"><span>Order ID: {String(ctraderOrderResult.order_id || "—")}</span><span>Status: {String(ctraderOrderResult.status || "—")}</span><span>Symbol: {String(ctraderOrderResult.symbol || "—")}</span><span>Side / Volume: {String(ctraderOrderResult.side || "—")} {String(ctraderOrderResult.volume || "")}</span></div></div>}
-            <div className="mt-6 flex flex-wrap justify-end gap-2"><Button onClick={() => setCtraderOrderTarget(null)} className="bg-white/10 text-white hover:bg-white/15">Cancel</Button><Button onClick={submitCtraderDemoOrder} disabled={placingCtraderOrder} className="bg-lime-500 text-slate-950 hover:bg-lime-400">{placingCtraderOrder ? "Placing..." : "Confirm Demo Market Order"}</Button></div>
+            <div className="mt-6 flex flex-wrap justify-end gap-2"><Button onClick={() => setCtraderOrderTarget(null)} className="bg-white/10 text-white hover:bg-white/15">Cancel</Button><Button onClick={submitCtraderDemoOrder} disabled={placingCtraderOrder} className="bg-brand-purple text-white hover:bg-brand-violet">{placingCtraderOrder ? "Placing..." : "Confirm Demo Market Order"}</Button></div>
           </div>
         </div>
       )}
 
       {deleteTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="w-full max-w-lg rounded-2xl border border-white/10 bg-[#241047] p-6 shadow-2xl">
+          <div className="w-full max-w-lg rounded-2xl border border-white/10 bg-navy-800 p-6 shadow-2xl">
             <div className="flex items-start justify-between gap-4"><div><h2 className="text-xl font-bold text-white">Delete broker account?</h2><p className="mt-2 text-sm text-purple-200">{deleteTarget.account_label} will be removed. Stored credentials will be cleared and never exposed.</p></div><Button variant="ghost" onClick={() => setDeleteTarget(null)} className="text-purple-100 hover:bg-white/10"><X className="h-4 w-4" /></Button></div>
             {deleteWarning && <div className="mt-4 rounded-xl border border-yellow-400/30 bg-yellow-500/10 p-3 text-sm text-yellow-100">{deleteWarning}<div className="mt-2 font-semibold">Click Confirm Force Delete only after stopping or moving related deployments.</div></div>}
             <div className="mt-6 flex flex-wrap justify-end gap-2"><Button onClick={() => setDeleteTarget(null)} className="bg-white/10 text-white hover:bg-white/15">Cancel</Button><Button onClick={confirmDelete} className="bg-red-500/20 text-red-100 hover:bg-red-500/30"><Trash2 className="mr-2 h-4 w-4" />{deleteForce ? "Confirm Force Delete" : "Delete"}</Button></div>

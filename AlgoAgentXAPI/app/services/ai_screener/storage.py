@@ -1,15 +1,23 @@
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, insert, delete, func, and_
-from sqlalchemy.orm import selectinload
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from uuid import uuid4
+from uuid import UUID, uuid4
 from ...db.models import ScreenerNews, ScreenerAnnouncements, ScreenerRuns
 from ...core.config import settings
 
 logger = logging.getLogger(__name__)
+
+NEWS_REQUIRED = ("symbol", "news_date", "title", "url", "source", "sentiment_label", "sentiment_score")
+ANNOUNCEMENT_REQUIRED = ("symbol", "exchange", "announce_date", "title", "url")
+
+
+def _has_fields(item: Dict[str, Any], fields) -> bool:
+    """Scraped items can miss a link or date; such rows violate the table constraints."""
+    return all(item.get(f) not in (None, "") for f in fields)
 
 
 class StorageService:
@@ -18,18 +26,21 @@ class StorageService:
     def __init__(self, db: AsyncSession):
         self.db = db
     
-    async def create_screener_run(self, run_type: str, status: str = "RUNNING", meta: Optional[Dict] = None) -> str:
+    async def create_screener_run(self, run_type: str, status: str = "RUNNING", meta: Optional[Dict] = None, user_id: Optional[str] = None) -> str:
         """Create a new screener run record with error resilience"""
         try:
-            run_id = str(uuid4())
-            
+            run_uuid = uuid4()
+            run_id = str(run_uuid)
+
             run_data = {
-                'id': run_id,
+                'id': run_uuid,
                 'run_type': run_type,
                 'status': status,
                 'started_at': datetime.utcnow(),
                 'meta': meta or {}
             }
+            if user_id:
+                run_data['user_id'] = UUID(str(user_id))
             
             await self.db.execute(
                 insert(ScreenerRuns).values(**run_data)
@@ -74,7 +85,7 @@ class StorageService:
                 }
                 
                 # Try to insert, update on conflict
-                stmt = insert(ScreenerNews).values(**news_data)
+                stmt = pg_insert(ScreenerNews).values(**news_data)
                 stmt = stmt.on_conflict_do_update(
                     index_elements=['symbol', 'news_date', 'title'],
                     set_={
@@ -124,7 +135,7 @@ class StorageService:
             
             await self.db.execute(
                 update(ScreenerRuns)
-                .where(ScreenerRuns.id == run_id)
+                .where(ScreenerRuns.id == UUID(str(run_id)))
                 .values(**update_data)
             )
             await self.db.commit()
@@ -145,6 +156,9 @@ class StorageService:
             stored_count = 0
             
             for news in news_items:
+                if not _has_fields(news, NEWS_REQUIRED):
+                    logger.warning("Skipping news item without required fields: %s", news.get('url', 'unknown'))
+                    continue
                 try:
                     # Check if news already exists (based on URL)
                     existing = await self.db.execute(
@@ -170,7 +184,7 @@ class StorageService:
                         # Insert new news
                         news_data = {
                             'symbol': news['symbol'],
-                            'stock_name': news['stock_name'],
+                            'stock_name': news.get('stock_name') or news['symbol'],
                             'news_date': news['news_date'],
                             'title': news['title'],
                             'summary': news.get('summary'),
@@ -210,6 +224,9 @@ class StorageService:
             stored_count = 0
             
             for announcement in announcements:
+                if not _has_fields(announcement, ANNOUNCEMENT_REQUIRED):
+                    logger.warning("Skipping announcement without required fields: %s", announcement.get('url', 'unknown'))
+                    continue
                 try:
                     # Check if announcement already exists (based on URL)
                     existing = await self.db.execute(
@@ -232,7 +249,7 @@ class StorageService:
                         # Insert new announcement
                         announcement_data = {
                             'symbol': announcement['symbol'],
-                            'stock_name': announcement['stock_name'],
+                            'stock_name': announcement.get('stock_name') or announcement['symbol'],
                             'exchange': announcement['exchange'],
                             'announce_date': announcement['announce_date'],
                             'title': announcement['title'],

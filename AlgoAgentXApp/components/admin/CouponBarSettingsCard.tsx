@@ -62,7 +62,7 @@ export default function CouponBarSettingsCard() {
       <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
         <div>
           <h3 className="flex items-center gap-2 text-lg font-semibold text-white">
-            <Gift className="h-5 w-5 text-fuchsia-300" />
+            <Gift className="h-5 w-5 text-purple-300" />
             Coupon Announcement Bar
           </h3>
           <p className="mt-1 text-sm text-purple-100/65">Manage top promotional message shown to logged-in users.</p>
@@ -73,7 +73,7 @@ export default function CouponBarSettingsCard() {
             checked={config.enabled}
             disabled={loading}
             onChange={(e) => setConfig((prev) => ({ ...prev, enabled: e.target.checked }))}
-            className="h-5 w-5 accent-fuchsia-500"
+            className="h-5 w-5 accent-violet-500"
           />
           Enable coupon bar
         </label>
@@ -104,7 +104,7 @@ export default function CouponBarSettingsCard() {
           />
         </div>
         {error ? <div className="rounded-2xl border border-red-400/25 bg-red-500/10 px-4 py-3 text-sm text-red-100">{error}</div> : null}
-        <Button onClick={save} disabled={loading || saving} className="w-full rounded-2xl bg-gradient-to-r from-fuchsia-500 to-blue-500 py-6 text-white shadow-xl shadow-fuchsia-950/30 md:w-auto md:px-8">
+        <Button onClick={save} disabled={loading || saving} className="w-full rounded-2xl bg-gradient-to-r from-brand-purple to-brand-violet py-6 text-white shadow-xl shadow-black/30 md:w-auto md:px-8">
           <Save className="mr-2 h-5 w-5" />
           {saving ? "Saving..." : "Save coupon bar"}
         </Button>

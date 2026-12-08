@@ -4,6 +4,9 @@ from .types import CandleImportSummary, NormalizedCandle, ValidationErrorSample
 
 
 def _is_price_shape_valid(candle: NormalizedCandle) -> tuple[bool, str | None]:
+    # Zero/negative prices are vendor placeholders or corrupt rows; never store them as candles.
+    if any(value <= 0 for value in (candle.open, candle.high, candle.low, candle.close)):
+        return False, "open, high, low and close must be greater than 0"
     high_values = (candle.open, candle.close, candle.low)
     low_values = (candle.open, candle.close, candle.high)
     if any(candle.high < value for value in high_values):

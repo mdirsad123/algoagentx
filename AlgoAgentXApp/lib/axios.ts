@@ -1,7 +1,7 @@
 import axios, { AxiosError, AxiosInstance, AxiosRequestConfig } from "axios";
 import { API_TIMEOUT_MS } from "./api-timeouts";
 import { getApiBaseUrl } from "./api-base";
-import { clearAuthSession } from "./auth/session";
+import { clearAuthSession, csrfHeaders, hasSession } from "./auth/session";
 
 type ApiEnvelope<T> = {
   success?: boolean;
@@ -14,15 +14,17 @@ const API_BASE_URL = getApiBaseUrl();
 const SLOW_REQUEST_MESSAGE =
   "Request is still taking longer than expected. Please retry, or wait for backend to finish if this is a heavy report/backtest.";
 
-export const getStoredAccessToken = (): string | null => {
-  if (typeof window === "undefined") return null;
-  return localStorage.getItem("access_token");
-};
+/**
+ * Sessions are HttpOnly cookies the page cannot read. This only tells whether the
+ * browser appears signed in; the API stays the authority on every request.
+ */
+export const hasBrowserSession = (): boolean => hasSession();
 
 const apiClient: AxiosInstance = axios.create({
   baseURL: API_BASE_URL,
   timeout: API_TIMEOUT_MS,
-  withCredentials: false,
+  // Send the HttpOnly session cookie; never a script-readable bearer token.
+  withCredentials: true,
   headers: {
     "Content-Type": "application/json",
     Accept: "application/json",
@@ -30,9 +32,6 @@ const apiClient: AxiosInstance = axios.create({
 });
 
 apiClient.interceptors.request.use((config) => {
-  const token = getStoredAccessToken();
-  const shouldAttachAuth = (config as AxiosRequestConfig & { auth?: boolean }).auth !== false;
-
   config.headers = config.headers || ({} as any);
 
   if (typeof FormData !== "undefined" && config.data instanceof FormData) {
@@ -40,9 +39,9 @@ apiClient.interceptors.request.use((config) => {
     delete (config.headers as any)["content-type"];
   }
 
-  if (token && shouldAttachAuth) {
-    (config.headers as any).Authorization = `Bearer ${token}`;
-  }
+  Object.entries(csrfHeaders(config.method)).forEach(([key, value]) => {
+    (config.headers as any)[key] = value;
+  });
 
   return config;
 });
@@ -74,6 +73,10 @@ apiClient.interceptors.response.use(
       message = error.response.data.message;
     } else if (isTimeoutError) {
       message = SLOW_REQUEST_MESSAGE;
+    } else if (!error.response && error.request) {
+      // No response reached the page: API down, wrong API URL, or the API rejected this
+      // site's origin (CORS). The browser hides the real reason, so name the target.
+      message = `Cannot reach the API at ${API_BASE_URL}. Check that the backend is running and allows this site's origin (CORS).`;
     } else if (error.message) {
       message = error.message;
     }
@@ -99,6 +102,38 @@ apiClient.interceptors.response.use(
         }
       }
       message = "Your session has expired. Please sign in again.";
+    }
+
+    // Privilege changes need a recent admin MFA: send the admin through password + OTP
+    // again, then back to this page.
+    if (
+      error.response?.status === 403 &&
+      detail && typeof detail === "object" && detail.code === "ADMIN_REAUTH_REQUIRED" &&
+      typeof window !== "undefined"
+    ) {
+      const path = window.location.pathname + window.location.search;
+      window.setTimeout(() => window.location.assign(`/auth/admin-login?reauth=1&redirect=${encodeURIComponent(path)}`), 1200);
+    }
+
+    // A gated feature was turned off (globally or for this user) while the page was open:
+    // tell the feature-access provider to re-read permissions so navigation updates.
+    if (
+      error.response?.status === 403 &&
+      detail && typeof detail === "object" && detail.code === "FEATURE_DISABLED" &&
+      typeof window !== "undefined"
+    ) {
+      window.dispatchEvent(new CustomEvent("algoagentx:feature-access-changed"));
+    }
+
+    // The one 403 that DOES end the session: an admin deactivated this account. The API
+    // rejects every request from it, so keep the user on the login page with the reason.
+    if (
+      error.response?.status === 403 &&
+      detail && typeof detail === "object" && detail.code === "ACCOUNT_DEACTIVATED" &&
+      typeof window !== "undefined" && !window.location.pathname.startsWith("/auth/")
+    ) {
+      clearAuthSession();
+      window.setTimeout(() => window.location.replace("/auth/login?reason=deactivated"), 0);
     }
 
     error.message = message;

@@ -19,6 +19,8 @@ class MarketDataSyncConfig(Base):
     subaccount_id = Column(String(120), nullable=False)
     broker_symbol = Column(String(120), nullable=False)
     timeframe = Column(String(20), nullable=False)
+    # Candle price basis this feed delivers (BID/MID/ASK/UNKNOWN); NULL means UNKNOWN.
+    price_basis = Column(String(16), nullable=True)
     enabled = Column(Boolean, nullable=False, server_default=text("false"))
     is_archived = Column(Boolean, nullable=False, server_default=text("false"))
     is_primary = Column(Boolean, nullable=False, server_default=text("false"))

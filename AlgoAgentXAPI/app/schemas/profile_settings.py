@@ -30,8 +30,8 @@ class ProfileUpdate(BaseModel):
     company: str | None = Field(default=None, max_length=150)
 
 class ChangePasswordRequest(BaseModel):
-    current_password: str = Field(..., min_length=1)
-    new_password: str = Field(..., min_length=8)
+    current_password: str = Field(..., min_length=1, max_length=256)
+    new_password: str = Field(..., min_length=8, max_length=256)
 
 class SettingsResponse(BaseModel):
     preferences: dict[str, Any] = Field(default_factory=dict)

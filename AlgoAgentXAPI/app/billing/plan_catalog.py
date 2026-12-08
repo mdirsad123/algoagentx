@@ -9,6 +9,7 @@ from enum import Enum
 class PlanCode(str, Enum):
     """Plan codes"""
     FREE = "FREE"
+    BASIC = "BASIC"
     PRO = "PRO"
     PREMIUM = "PREMIUM"
     ULTIMATE = "ULTIMATE"
@@ -36,42 +37,19 @@ class PlanCatalog:
         Returns:
             Dictionary with plan features and limits
         """
-        base_features = {
-            PlanCode.FREE: {
-                "backtests_per_day": 5,
-                "ai_runs_per_day": 3,
-                "max_parallel_jobs": 1,
-                "max_date_range_days": 30,
-                "export_enabled": False,
-                "support_priority": "LOW"
-            },
-            PlanCode.PRO: {
-                "backtests_per_day": 50,
-                "ai_runs_per_day": 20,
-                "max_parallel_jobs": 3,
-                "max_date_range_days": 180,
-                "export_enabled": True,
-                "support_priority": "MEDIUM"
-            },
-            PlanCode.PREMIUM: {
-                "backtests_per_day": 200,
-                "ai_runs_per_day": 100,
-                "max_parallel_jobs": 5,
-                "max_date_range_days": 365,
-                "export_enabled": True,
-                "support_priority": "HIGH"
-            },
-            PlanCode.ULTIMATE: {
-                "backtests_per_day": 500,
-                "ai_runs_per_day": 300,
-                "max_parallel_jobs": 10,
-                "max_date_range_days": 730,
-                "export_enabled": True,
-                "support_priority": "PRIORITY"
-            }
-        }
-        
-        return base_features.get(plan_code, base_features[PlanCode.FREE])
+        # Single source of truth: the central plan entitlement defaults. Live values stored in
+        # the plans table (Admin Pricing Master) override these at runtime.
+        from app.services.subscriptions.entitlements import resolve_plan_features
+
+        code = str(getattr(plan_code, "value", plan_code) or "FREE").upper()
+        resolved = resolve_plan_features(code, {})
+        resolved["support_priority"] = (
+            "PRIORITY" if resolved.get("dedicated_account_manager")
+            else "HIGH" if resolved.get("priority_support")
+            else "MEDIUM" if code not in {"FREE", "BASIC"}
+            else "LOW"
+        )
+        return resolved
     
     @staticmethod
     def get_included_credits(plan_code: str, billing_period: str) -> int:
@@ -87,6 +65,8 @@ class PlanCatalog:
         """
         credit_map = {
             (PlanCode.FREE, BillingPeriod.NONE): 50,
+            (PlanCode.BASIC, BillingPeriod.MONTHLY): 50,
+            (PlanCode.BASIC, BillingPeriod.YEARLY): 600,
             (PlanCode.PRO, BillingPeriod.MONTHLY): 500,
             (PlanCode.PRO, BillingPeriod.YEARLY): 6000,
             (PlanCode.PREMIUM, BillingPeriod.MONTHLY): 1500,
@@ -111,6 +91,8 @@ class PlanCatalog:
         """
         price_map = {
             (PlanCode.FREE, BillingPeriod.NONE): 0,
+            (PlanCode.BASIC, BillingPeriod.MONTHLY): 663,
+            (PlanCode.BASIC, BillingPeriod.YEARLY): 6632,
             (PlanCode.PRO, BillingPeriod.MONTHLY): 999,
             (PlanCode.PRO, BillingPeriod.YEARLY): 9999,
             (PlanCode.PREMIUM, BillingPeriod.MONTHLY): 1999,
@@ -131,7 +113,7 @@ class PlanCatalog:
         """
         plans = {}
         
-        for plan_code in [PlanCode.FREE, PlanCode.PRO, PlanCode.PREMIUM, PlanCode.ULTIMATE]:
+        for plan_code in [PlanCode.FREE, PlanCode.BASIC, PlanCode.PRO, PlanCode.PREMIUM, PlanCode.ULTIMATE]:
             for billing_period in [BillingPeriod.NONE, BillingPeriod.MONTHLY, BillingPeriod.YEARLY]:
                 # Skip invalid combinations
                 if plan_code == PlanCode.FREE and billing_period != BillingPeriod.NONE:
@@ -165,6 +147,8 @@ class PlanCatalog:
         """
         valid_combinations = {
             (PlanCode.FREE, BillingPeriod.NONE),
+            (PlanCode.BASIC, BillingPeriod.MONTHLY),
+            (PlanCode.BASIC, BillingPeriod.YEARLY),
             (PlanCode.PRO, BillingPeriod.MONTHLY),
             (PlanCode.PRO, BillingPeriod.YEARLY),
             (PlanCode.PREMIUM, BillingPeriod.MONTHLY),

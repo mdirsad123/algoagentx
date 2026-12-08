@@ -78,7 +78,7 @@ class SentimentEngine:
     
     def analyze_news_sentiment(self, news_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Analyze sentiment for a list of news items"""
-        if not settings.AI_SCREENER_ENABLED:
+        if not settings.ai_screener_enabled:
             logger.info("AI Screener is disabled")
             return news_items
         
@@ -116,7 +116,7 @@ class SentimentEngine:
     
     def analyze_announcement_sentiment(self, announcements: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Analyze sentiment for a list of announcements"""
-        if not settings.AI_SCREENER_ENABLED:
+        if not settings.ai_screener_enabled:
             logger.info("AI Screener is disabled")
             return announcements
         

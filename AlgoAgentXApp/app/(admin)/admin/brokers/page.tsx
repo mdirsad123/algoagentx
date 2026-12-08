@@ -7,12 +7,13 @@ import { Button } from "@/components/ui/button";
 import { GlassCard } from "@/components/ui/GlassCard";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { PageShell } from "@/components/ui/PageShell";
+import { GlobalFeatureAccessCard } from "@/components/admin/GlobalFeatureAccessCard";
 import { useToast } from "@/components/shared/toast";
 import { liveTradingApi } from "@/lib/api/live-trading";
 import type { BrokerProvider } from "@/types/live-trading";
 
 function yn(value: boolean) {
-  return value ? <Badge className="border-lime-400/30 bg-lime-500/15 text-lime-100">Yes</Badge> : <Badge className="border-white/10 bg-white/10 text-purple-100">No</Badge>;
+  return value ? <Badge className="border-emerald-400/30 bg-emerald-500/15 text-emerald-100">Yes</Badge> : <Badge className="border-white/10 bg-white/10 text-purple-100">No</Badge>;
 }
 
 export default function AdminBrokersPage() {
@@ -55,10 +56,15 @@ export default function AdminBrokersPage() {
   return (
     <PageShell>
       <PageHeader title="Admin Brokers" subtitle="Manage broker providers for AlgoAgentX SaaS" />
+      <GlobalFeatureAccessCard
+        feature="brokers"
+        title="Global Broker User Access"
+        note="Controls who can open Brokers in the user workspace. It does not enable any broker provider — the Provider Catalog below stays independent."
+      />
       <GlassCard className="p-6" hoverEffect={false}>
         <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
           <div>
-            <h1 className="text-2xl font-bold text-lime-300">Broker Provider Catalog</h1>
+            <h1 className="text-2xl font-bold text-white">Broker Provider Catalog</h1>
             <p className="mt-2 text-purple-100">Manage supported broker adapters, including TradeLocker REST. Enabling a provider does not enable unvalidated order execution.</p>
           </div>
           <Button onClick={load} disabled={loading} className="gap-2 bg-white/10 text-white hover:bg-white/15"><RefreshCw className="h-4 w-4" /> Refresh</Button>
@@ -81,7 +87,7 @@ export default function AdminBrokersPage() {
                   <td className="px-4 py-4">{yn(p.supports_market_data)}</td>
                   <td className="px-4 py-4">{yn(p.supports_orders)}</td>
                   <td className="px-4 py-4">{yn(p.supports_websocket)}</td>
-                  <td className="px-4 py-4">{p.is_enabled ? <Badge className="bg-lime-500/20 text-lime-100">Enabled</Badge> : <Badge className="bg-red-500/20 text-red-100">Disabled</Badge>}</td>
+                  <td className="px-4 py-4">{p.is_enabled ? <Badge className="bg-emerald-500/20 text-emerald-100">Enabled</Badge> : <Badge className="bg-red-500/20 text-red-100">Disabled</Badge>}</td>
                   <td className="px-4 py-4"><Button disabled={savingId === p.id} onClick={() => toggle(p)} className="gap-2 bg-white/10 text-white hover:bg-white/15">{p.is_enabled ? <ShieldOff className="h-4 w-4" /> : <ShieldCheck className="h-4 w-4" />}{p.is_enabled ? "Disable" : "Enable"}</Button></td>
                 </tr>
               ))}

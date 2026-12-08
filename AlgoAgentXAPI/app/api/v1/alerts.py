@@ -27,6 +27,7 @@ from ...schemas.alerts import (
 from ...services.alerts.health import alert_health
 from ...services.alerts.telegram import resolve_chat_id, send_telegram
 from ...services.alerts.whatsapp import build_test_template_dispatch, resolve_whatsapp_recipient, send_whatsapp, whatsapp_configured, whatsapp_template_status
+from ...services.subscriptions.entitlements import enforce_resource_limit, resource_usage
 from ...utils.api_response import success_response
 
 router = APIRouter()
@@ -93,6 +94,7 @@ async def create_alert(
 ):
     user_id = _user_id(current_user)
     await _validate_broker_account(db, user_id=user_id, provider=payload.provider, broker_account_id=payload.broker_account_id)
+    await _enforce_alert_limit(db, current_user)
     if payload.whatsapp_enabled:
         if not whatsapp_configured():
             raise HTTPException(status_code=422, detail="Twilio WhatsApp is not configured on the API/alert worker")
@@ -128,6 +130,21 @@ async def create_alert(
     await db.commit()
     await db.refresh(row)
     return success_response(AlertOut.model_validate(row).model_dump(mode="json"), "Alert created")
+
+
+async def _enforce_alert_limit(db: AsyncSession, current_user: dict) -> None:
+    """Plan limit on ACTIVE alerts (admin-portal accounts are exempt)."""
+    if str(current_user.get("role") or "").lower() == "admin":
+        return
+    await enforce_resource_limit(db, _user_id(current_user), "max_active_alerts")
+
+
+@router.get("/plan-usage", response_model=dict)
+async def get_alert_plan_usage(
+    current_user: Annotated[dict, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    return success_response(await resource_usage(db, _user_id(current_user), "max_active_alerts"))
 
 
 @router.get("", response_model=dict)
@@ -396,6 +413,7 @@ async def update_alert(
         row.last_market_timestamp = None
         row.runtime_state = "ARMED"
         if row.status in {"COMPLETED", "EXPIRED"}:
+            await _enforce_alert_limit(db, current_user)
             row.status = "ACTIVE"
     if condition_changed or approach_changed:
         row.approach_state = "WAITING" if row.approach_enabled else "DISABLED"
@@ -411,6 +429,8 @@ async def enable_alert(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     row = await _owned_alert(db, alert_id, _user_id(current_user))
+    if str(row.status or "").upper() != "ACTIVE":
+        await _enforce_alert_limit(db, current_user)
     row.status = "ACTIVE"
     row.runtime_state = "ARMED"
     row.last_price = None

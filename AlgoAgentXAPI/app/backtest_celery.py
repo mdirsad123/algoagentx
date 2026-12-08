@@ -1,6 +1,13 @@
 """Dedicated worker configuration; does not change live worker policies."""
 from celery import Celery
 from app.core.config import settings
+from app.services.strategy_sandbox.seccomp import make_process_non_dumpable
+
+# This Celery app runs untrusted user strategies (backtests, verification) in sandbox
+# children that share the worker's OS user. Non-dumpable worker processes keep their
+# environment (DATABASE_URL and any secrets) and memory unreadable via /proc. Forked
+# pool processes inherit the flag. No-op off Linux.
+make_process_non_dumpable()
 
 backtest_app = Celery("algoagentx_backtest", broker=settings.redis_url, include=["app.backtest_tasks"])
 backtest_app.conf.update(

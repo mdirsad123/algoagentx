@@ -4,20 +4,21 @@ import json
 from datetime import datetime, timedelta
 from decimal import Decimal
 from math import ceil
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from uuid import uuid4
 import logging
 from pathlib import Path
 
-import bcrypt
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import String, and_, cast, delete, func, or_, select, text
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, StrictBool, field_validator
+from sqlalchemy import String, and_, case, cast, delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
-from ...core.dependencies import get_admin_user, get_current_user, get_db
+from ...core.dependencies import ensure_recent_admin_mfa, get_admin_user, get_current_user, get_db, get_recently_verified_admin
+from ...core.passwords import hash_password, validate_new_password
+from ...core.account_status import revoke_user_sessions
 from ...utils.api_response import success_response
 from ...db.models import (
     Trade,
@@ -40,9 +41,38 @@ from ...db.models import (
     UserSubscription,
     SupportTicket,
     SupportTicketReply,
+    UserFeatureAccess,
+    UserFeatureAccessAudit,
+    FeatureAccessGlobalAudit,
+    FeatureAccessGlobalSetting,
 )
 from ...db.compat import as_uuid_or_str, column_text, table_has_column
 from ...services.credits.management import CreditManagementService
+from ...services.credits.starter_credits import SOURCE_ADMIN_CREATE, provision_new_user_safely
+from ...core.account_status import invalidate_account_cache
+from ...services.feature_access import (
+    ACCESS_MODES,
+    ACTION_CLEAR,
+    ACTION_GRANT,
+    FEATURE_DESCRIPTIONS,
+    FEATURE_KEYS,
+    FEATURE_LABELS,
+    MODE_LABELS,
+    OVERRIDE_ACTIONS,
+    clear_feature_override,
+    default_mode_for,
+    effective_map,
+    get_feature_map,
+    get_feature_states,
+    get_global_modes,
+    get_override_counts,
+    get_override_details,
+    get_override_map,
+    operationally_enabled,
+    parse_user_uuid,
+    set_features,
+    set_global_mode,
+)
 from ...services.pricing.backtest_pricing_service import BacktestPricingService
 
 logger = logging.getLogger(__name__)
@@ -60,21 +90,27 @@ def _admin_to_int(value):
         return int(value) if value is not None else None
     except (TypeError, ValueError):
         return None
+from ...services.ai.providers import get_provider_router
+
 router = APIRouter()
+
+
+ALLOWED_ROLES = ("user", "admin")
+UserRole = Literal["user", "admin"]
 
 
 class UserCreateRequest(BaseModel):
     email: EmailStr
-    password: str = Field(..., min_length=6)
-    fullname: Optional[str] = None
-    mobile: Optional[str] = None
-    role: str = "user"
+    password: str = Field(..., max_length=256)
+    fullname: Optional[str] = Field(default=None, max_length=200)
+    mobile: Optional[str] = Field(default=None, max_length=32)
+    role: UserRole = "user"
 
 class UserUpdateRequest(BaseModel):
     email: Optional[EmailStr] = None
-    fullname: Optional[str] = None
-    mobile: Optional[str] = None
-    role: Optional[str] = None
+    fullname: Optional[str] = Field(default=None, max_length=200)
+    mobile: Optional[str] = Field(default=None, max_length=32)
+    role: Optional[UserRole] = None
 
 
 class UserStatusRequest(BaseModel):
@@ -82,7 +118,7 @@ class UserStatusRequest(BaseModel):
 
 
 class UserRoleRequest(BaseModel):
-    role: str
+    role: UserRole
 
 
 class CreditAdjustRequest(BaseModel):
@@ -256,7 +292,10 @@ async def _adjust_credits(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    credit_row = await _ensure_user_credit_row(db, str(user.id))
+    # Lock users -> user_credits (same order as every other wallet mutation) so an
+    # admin adjustment cannot lose an update racing a backtest charge or top-up.
+    await CreditManagementService._lock_user(db, str(user.id))
+    credit_row = await CreditManagementService._ensure_credit_row(db, str(user.id), for_update=True)
     balance_before = int(credit_row.balance or 0)
     signed_amount = amount if transaction_type != CreditTransactionType.DEBIT else -amount
     new_balance = balance_before + signed_amount
@@ -927,6 +966,22 @@ async def get_admin_users(
     user_ids = [str(row.id) for row in rows]
     balances = await _get_credit_balance_map(db, user_ids)
     subs = await _get_subscription_map(db, user_ids)
+    # Individual settings (True = granted, False = blocked, None = default) + effective access
+    # under the current global modes. Effective access is what the user's API gates enforce.
+    override_maps: dict[str, dict[str, Optional[bool]]] = {uid: {key: None for key in FEATURE_KEYS} for uid in user_ids}
+    global_modes = await get_global_modes(db)
+    if rows:
+        feature_rows = (
+            await db.execute(
+                select(UserFeatureAccess.user_id, UserFeatureAccess.feature_key, UserFeatureAccess.enabled)
+                .where(UserFeatureAccess.user_id.in_([row.id for row in rows]))
+                # Lapsed temporary overrides no longer apply.
+                .where(or_(UserFeatureAccess.expires_at.is_(None), UserFeatureAccess.expires_at > func.now()))
+            )
+        ).all()
+        for f_user_id, f_key, f_enabled in feature_rows:
+            if f_key in FEATURE_KEYS:
+                override_maps.setdefault(str(f_user_id), {key: None for key in FEATURE_KEYS})[f_key] = bool(f_enabled)
 
     items = []
     for user in rows:
@@ -943,10 +998,15 @@ async def get_admin_users(
                 "billing_period": subs.get(uid, {}).get("billing_period", "NONE"),
                 "subscription_status": subs.get(uid, {}).get("status"),
                 "credits": balances.get(uid, 0),
+                "feature_access": effective_map(global_modes, override_maps.get(uid, {})),
+                "feature_access_overrides": override_maps.get(uid, {key: None for key in FEATURE_KEYS}),
                 "created_at": _serialize(user.created_at),
             }
         )
-    return success_response({"items": items, "total": total, "skip": skip, "limit": limit}, "No data found" if not items else None)
+    return success_response(
+        {"items": items, "total": total, "skip": skip, "limit": limit, "feature_global_modes": global_modes},
+        "No data found" if not items else None,
+    )
 
 
 @router.post("/users", status_code=201)
@@ -955,21 +1015,34 @@ async def create_admin_user(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_admin_user),
 ):
-    exists = (await db.execute(select(User).where(User.email == payload.email))).scalar_one_or_none()
+    email = str(payload.email).strip().lower()
+    if payload.role == "admin":
+        # Creating an admin is a privilege grant: requires a fresh MFA session.
+        ensure_recent_admin_mfa(current_user)
+    exists = (await db.execute(select(User).where(func.lower(User.email) == email))).scalar_one_or_none()
     if exists:
         raise HTTPException(status_code=400, detail="User with this email already exists")
 
-    password_hash = bcrypt.hashpw(payload.password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+    validate_new_password(payload.password, email=email)
     user = User(
-        email=payload.email,
-        password_hash=password_hash,
+        email=email,
+        password_hash=hash_password(payload.password),
         role=payload.role,
         fullname=payload.fullname,
         mobile=payload.mobile,
+        email_verified=False,
+        session_version=0,
     )
     db.add(user)
     await db.flush()
     await _ensure_user_credit_row(db, str(user.id))
+    # Admin-created accounts get the same one-time starter allocation (idempotent).
+    await provision_new_user_safely(
+        db,
+        str(user.id),
+        source=SOURCE_ADMIN_CREATE,
+        actor_user_id=str(current_user.get("user_id") or ""),
+    )
     await db.commit()
     await db.refresh(user)
     return success_response({"user": {"id": str(user.id), "email": user.email}}, "User created successfully")
@@ -985,10 +1058,27 @@ async def update_admin_user(
     user = (await db.execute(select(User).where(column_text(User.id) == str(user_id)))).scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    changes = payload.model_dump(exclude_unset=True)
+    role_changed = "role" in changes and changes["role"] is not None and str(changes["role"]) != str(user.role or "user").lower()
+    email_changed = "email" in changes and changes["email"] is not None and str(changes["email"]).strip().lower() != str(user.email or "").lower()
+    if role_changed or email_changed:
+        ensure_recent_admin_mfa(current_user)
+    if role_changed and str(user.id) == str(current_user.get("user_id")):
+        raise HTTPException(status_code=400, detail="You cannot change your own role")
+    if "role" in changes and changes["role"] is None:
+        changes.pop("role")
+    if email_changed:
+        changes["email"] = str(changes["email"]).strip().lower()
+    for key, value in changes.items():
         setattr(user, key, value)
+    if email_changed:
+        user.email_verified = False
+    if role_changed or email_changed:
+        # Sessions issued under the old role/email never carry over (promotion included).
+        await revoke_user_sessions(db, user.id)
     await db.commit()
     await db.refresh(user)
+    invalidate_account_cache(user.id)
     return success_response({}, "User updated successfully")
 
 
@@ -1005,14 +1095,48 @@ async def delete_admin_user(
     if str(user.id) == str(current_user.get("user_id")):
         raise HTTPException(status_code=400, detail="You cannot delete your own admin account")
 
+    # Financial and activity records must never be destroyed (payments, ledger,
+    # subscriptions, invoices, backtest reports). This endpoint used to hard-delete
+    # them. A user with any such history is now deactivated instead (blocks login and
+    # every existing session); only an account with no history is removed.
+    history_checks = (
+        ("payments", "user_id"),
+        ("credit_transactions", "user_id"),
+        ("user_subscriptions", "user_id"),
+        ("billing_orders", "user_id"),
+        ("performance_metrics", "user_id"),
+        ("job_status", "user_id"),
+    )
+    has_history = False
+    for table_name, column_name in history_checks:
+        if not await table_has_column(db, table_name, column_name):
+            continue
+        found = await db.execute(
+            text(f"SELECT 1 FROM {table_name} WHERE CAST({column_name} AS TEXT) = :uid LIMIT 1"),
+            {"uid": str(user.id)},
+        )
+        if found.first() is not None:
+            has_history = True
+            break
+
+    if has_history:
+        if not await table_has_column(db, "users", "is_active"):
+            raise HTTPException(status_code=409, detail="User has financial/activity records and cannot be deleted; users.is_active is missing so it cannot be deactivated either")
+        await db.execute(text("UPDATE users SET is_active = false WHERE id = :user_id"), {"user_id": str(user.id)})
+        await revoke_user_sessions(db, user.id)
+        await db.commit()
+        invalidate_account_cache(user.id)
+        return success_response(
+            {"deleted": False, "deactivated": True},
+            "User has payment, credit or backtest history, so the account was deactivated and its records retained",
+        )
+
     await db.execute(delete(UserCredit).where(column_text(UserCredit.user_id) == str(user.id)))
-    await db.execute(delete(UserSubscription).where(column_text(UserSubscription.user_id) == str(user.id)))
-    await db.execute(delete(Payment).where(cast(Payment.user_id, String) == str(user.id)))
-    await db.execute(delete(CreditTransaction).where(CreditTransaction.user_id == user.id))
     await db.execute(delete(StrategyRequest).where(StrategyRequest.user_id == user.id))
     await db.execute(delete(User).where(User.id == user.id))
     await db.commit()
-    return success_response({}, "User deleted successfully")
+    invalidate_account_cache(user.id)
+    return success_response({"deleted": True, "deactivated": False}, "User deleted successfully")
 
 
 @router.patch("/users/{user_id}/status")
@@ -1027,8 +1151,13 @@ async def patch_admin_user_status(
         raise HTTPException(status_code=404, detail="User not found")
     if not await table_has_column(db, "users", "is_active"):
         raise HTTPException(status_code=400, detail="users.is_active column is missing in database")
-    await db.execute(text("UPDATE users SET is_active = :is_active WHERE id = :user_id"), {"user_id": user_id, "is_active": payload.is_active})
+    if not payload.is_active and str(user.id) == str(current_user.get("user_id")):
+        raise HTTPException(status_code=400, detail="You cannot deactivate your own account")
+    await db.execute(text("UPDATE users SET is_active = :is_active WHERE id = :user_id"), {"user_id": str(user.id), "is_active": payload.is_active})
+    if not payload.is_active:
+        await revoke_user_sessions(db, user.id)  # existing sessions end immediately
     await db.commit()
+    invalidate_account_cache(user.id)
     return success_response({}, f"User {'activated' if payload.is_active else 'deactivated'} successfully")
 
 
@@ -1037,14 +1166,378 @@ async def patch_admin_user_role(
     user_id: str,
     payload: UserRoleRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(get_admin_user),
+    current_user: dict = Depends(get_recently_verified_admin),
 ):
-    user = await db.get(User, user_id)
+    """Promote/demote. Requires an admin session with recent MFA; every session of the
+    target user is revoked, so a token issued before a promotion never gains admin
+    rights and a demoted admin is signed out immediately."""
+    user = (await db.execute(select(User).where(column_text(User.id) == str(user_id)))).scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    user.role = payload.role
+    if str(user.id) == str(current_user.get("user_id")):
+        raise HTTPException(status_code=400, detail="You cannot change your own role")
+    if str(user.role or "user").lower() != payload.role:
+        user.role = payload.role
+        await revoke_user_sessions(db, user.id)
     await db.commit()
+    invalidate_account_cache(user.id)
     return success_response({}, "User role updated successfully")
+
+
+def _validate_override_expiry(value: Optional[datetime]) -> Optional[datetime]:
+    """Temporary access must end in the future; naive datetimes are read as UTC."""
+    from datetime import timezone
+
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
+    if value <= now:
+        raise ValueError("expires_at must be in the future")
+    if value > now + timedelta(days=3650):
+        raise ValueError("expires_at must be within 10 years")
+    return value
+
+
+class UserFeatureAccessUpdateRequest(BaseModel):
+    """Partial update; omitted features stay unchanged. Unknown feature names are rejected (422).
+
+    ``reason`` and ``expires_at`` (optional) apply to every feature changed in this request.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    brokers: Optional[StrictBool] = None
+    live_trading: Optional[StrictBool] = None
+    alerts: Optional[StrictBool] = None
+    backtesting: Optional[StrictBool] = None
+    funded_backtesting: Optional[StrictBool] = None
+    backtest_ai_analysis: Optional[StrictBool] = None
+    ai_screener: Optional[StrictBool] = None
+    support_ai: Optional[StrictBool] = None
+    strategy_builder: Optional[StrictBool] = None
+    strategy_publishing: Optional[StrictBool] = None
+    advanced_exports: Optional[StrictBool] = None
+    community_strategies: Optional[StrictBool] = None
+    reason: Optional[str] = Field(default=None, max_length=500)
+    expires_at: Optional[datetime] = None
+
+    @field_validator("expires_at")
+    @classmethod
+    def _future_expiry(cls, value: Optional[datetime]) -> Optional[datetime]:
+        return _validate_override_expiry(value)
+
+
+class UserFeatureOverrideRequest(BaseModel):
+    """One audited override change: grant, block (revoke) or clear (back to the global default)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    feature: str = Field(..., min_length=1, max_length=64)
+    action: Literal["grant", "block", "clear"]
+    expires_at: Optional[datetime] = None
+    reason: str = Field(..., min_length=3, max_length=500)
+
+    @field_validator("expires_at")
+    @classmethod
+    def _future_expiry(cls, value: Optional[datetime]) -> Optional[datetime]:
+        return _validate_override_expiry(value)
+
+
+async def _get_user_for_feature_access(db: AsyncSession, user_id: str) -> User:
+    uid = parse_user_uuid(user_id)
+    if uid is None:
+        raise HTTPException(status_code=400, detail="Invalid user id")
+    user = (await db.execute(select(User).where(User.id == uid))).scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    return user
+
+
+def _feature_catalog() -> list[dict[str, Any]]:
+    from ...services.subscriptions.entitlements import FEATURE_TO_ENTITLEMENT
+
+    return [
+        {
+            "key": key,
+            "label": FEATURE_LABELS[key],
+            "description": FEATURE_DESCRIPTIONS.get(key, ""),
+            "default_mode": default_mode_for(key),
+            "plan_entitlement": FEATURE_TO_ENTITLEMENT.get(key),
+        }
+        for key in FEATURE_KEYS
+    ]
+
+
+async def _feature_access_payload(db: AsyncSession, user: User) -> dict[str, Any]:
+    audit_rows = (
+        await db.execute(
+            select(UserFeatureAccessAudit, User.email)
+            .outerjoin(User, User.id == UserFeatureAccessAudit.changed_by)
+            .where(UserFeatureAccessAudit.user_id == user.id)
+            .order_by(UserFeatureAccessAudit.changed_at.desc())
+            .limit(50)
+        )
+    ).all()
+    modes = await get_global_modes(db)
+    overrides = await get_override_map(db, user.id)
+    # Full decision per feature (operational switch, global mode, override, plan), i.e. exactly
+    # what this user's API gates enforce. Admin accounts are evaluated as if they were users.
+    states = await get_feature_states(db, user.id)
+    return {
+        "user_id": str(user.id),
+        "email": user.email,
+        "role": user.role,
+        # Active stored grants (absent/expired = False); kept for backward compatibility.
+        "features": await get_feature_map(db, user.id),
+        # True = granted, False = blocked, None = follows the global default (or lapsed).
+        "overrides": overrides,
+        "override_details": await get_override_details(db, user.id),
+        "global_modes": modes,
+        # Admin layer only (global mode + active override).
+        "effective": effective_map(modes, overrides),
+        # Admin layer AND plan layer AND operational switches.
+        "effective_details": states["states"],
+        "plan": states["plan"],
+        "available_features": _feature_catalog(),
+        "history": [
+            {
+                "feature": row.feature_key,
+                "action": row.action or (ACTION_GRANT if row.new_enabled else "block"),
+                "old_enabled": None if row.old_enabled is None else bool(row.old_enabled),
+                "new_enabled": None if row.new_enabled is None else bool(row.new_enabled),
+                "reason": row.reason,
+                "expires_at": _serialize(row.expires_at),
+                "changed_by": str(row.changed_by) if row.changed_by else None,
+                "changed_by_email": changed_by_email,
+                "changed_at": _serialize(row.changed_at),
+            }
+            for row, changed_by_email in audit_rows
+        ],
+    }
+
+
+@router.get("/users/{user_id}/overview")
+async def get_admin_user_overview(
+    user_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_admin_user),
+    provider_router=Depends(get_provider_router),
+):
+    """Read-only customer overview: account, subscription, credits, backtest and AI usage,
+    effective feature access and support history, from existing services (AC-5)."""
+    from ...services.admin_user_overview import build_user_overview
+
+    user = await _get_user_for_feature_access(db, user_id)
+    return success_response(await build_user_overview(db, user, provider_router))
+
+
+@router.get("/platform-operations")
+async def get_platform_operations(
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_admin_user),
+    provider_router=Depends(get_provider_router),
+):
+    """Read-only platform health snapshot (AC-6) built from the existing health sources.
+    Viewing never sends alerts and never changes infrastructure; alerts come from the alert
+    worker's periodic evaluation, deduplicated per condition."""
+    from ...services.platform_monitoring import build_snapshot
+
+    return success_response(await build_snapshot(db, provider_router))
+
+
+@router.get("/users/{user_id}/feature-access")
+async def get_admin_user_feature_access(
+    user_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_admin_user),
+):
+    user = await _get_user_for_feature_access(db, user_id)
+    return success_response(await _feature_access_payload(db, user))
+
+
+@router.put("/users/{user_id}/feature-access")
+async def update_admin_user_feature_access(
+    user_id: str,
+    payload: UserFeatureAccessUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_admin_user),
+):
+    changes = {key: value for key, value in payload.model_dump(exclude_none=True).items() if key in FEATURE_KEYS}
+    if not changes:
+        raise HTTPException(status_code=400, detail=f"Provide at least one feature: {', '.join(FEATURE_KEYS)}")
+    user = await _get_user_for_feature_access(db, user_id)
+    try:
+        await set_features(
+            db, user.id, changes, actor_user_id=current_user.get("user_id"),
+            reason=payload.reason, expires_at=payload.expires_at,
+        )
+        await db.commit()
+    except HTTPException:
+        raise
+    except Exception:
+        await db.rollback()
+        logger.exception("Failed to update feature access for user %s", user_id)
+        raise HTTPException(status_code=500, detail="Failed to update feature access")
+    logger.info(
+        "Feature access updated user=%s actor=%s changes=%s expires_at=%s", str(user.id), current_user.get("user_id"),
+        changes, payload.expires_at,
+    )
+    return success_response(await _feature_access_payload(db, user), "Feature access updated successfully")
+
+
+@router.post("/users/{user_id}/feature-access/overrides")
+async def change_admin_user_feature_override(
+    user_id: str,
+    payload: UserFeatureOverrideRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_admin_user),
+):
+    """Grant, block (revoke) or clear one feature for one user, with a mandatory admin reason and
+    an optional expiry (temporary access / temporary block). Every change is audited.
+
+    An override only satisfies the admin layer: it never bypasses an operational kill switch, a
+    global ``disabled`` mode, or the user's subscription plan.
+    """
+    if payload.feature not in FEATURE_KEYS:
+        raise HTTPException(status_code=404, detail=f"Unknown feature: {payload.feature}")
+    if payload.action == ACTION_CLEAR and payload.expires_at is not None:
+        raise HTTPException(status_code=422, detail="expires_at cannot be used with action 'clear'")
+    user = await _get_user_for_feature_access(db, user_id)
+    actor = current_user.get("user_id")
+    try:
+        if payload.action == ACTION_CLEAR:
+            await clear_feature_override(db, user.id, payload.feature, actor, reason=payload.reason)
+        else:
+            await set_features(
+                db, user.id, {payload.feature: payload.action == ACTION_GRANT}, actor_user_id=actor,
+                reason=payload.reason, expires_at=payload.expires_at,
+            )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        logger.exception("Failed to change feature override user=%s feature=%s", user_id, payload.feature)
+        raise HTTPException(status_code=500, detail="Failed to update feature access")
+    logger.info(
+        "Feature override user=%s actor=%s feature=%s action=%s expires_at=%s",
+        str(user.id), actor, payload.feature, payload.action, payload.expires_at,
+    )
+    return success_response(await _feature_access_payload(db, user), "Feature access updated successfully")
+
+
+# ---------------------------------------------------------------- global feature access
+
+
+class GlobalFeatureAccessUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: str = Field(..., description="disabled | selected | everyone")
+
+
+async def _global_feature_access_payload(db: AsyncSession) -> dict[str, Any]:
+    from ...services.subscriptions.entitlements import FEATURE_TO_ENTITLEMENT, PLAN_ORDER, plan_access_matrix
+
+    modes = await get_global_modes(db)
+    counts = await get_override_counts(db)
+    plan_keys = sorted({value for value in FEATURE_TO_ENTITLEMENT.values() if value})
+    plan_matrix = await plan_access_matrix(db, plan_keys)
+    settings_rows = {
+        row.feature_key: (row, email)
+        for row, email in (
+            await db.execute(
+                select(FeatureAccessGlobalSetting, User.email).outerjoin(User, User.id == FeatureAccessGlobalSetting.updated_by)
+            )
+        ).all()
+    }
+    audit_rows = (
+        await db.execute(
+            select(FeatureAccessGlobalAudit, User.email)
+            .outerjoin(User, User.id == FeatureAccessGlobalAudit.changed_by)
+            .order_by(FeatureAccessGlobalAudit.changed_at.desc())
+            .limit(60)
+        )
+    ).all()
+    features = []
+    for key in FEATURE_KEYS:
+        row, email = settings_rows.get(key, (None, None))
+        features.append(
+            {
+                "key": key,
+                "label": FEATURE_LABELS[key],
+                "description": FEATURE_DESCRIPTIONS.get(key, ""),
+                "mode": modes[key],
+                "default_mode": default_mode_for(key),
+                # Rule 1 of the resolution policy: a server kill switch overrides everything.
+                "operational": operationally_enabled(key),
+                "plan_entitlement": FEATURE_TO_ENTITLEMENT.get(key),
+                # Which plans include it (from Pricing Master); None = not plan-gated here.
+                "plans": plan_matrix.get(FEATURE_TO_ENTITLEMENT.get(key) or "", None),
+                "granted_users": counts[key]["granted"],
+                "blocked_users": counts[key]["blocked"],
+                "updated_by_email": email,
+                "updated_at": _serialize(row.updated_at) if row is not None else None,
+                "history": [
+                    {
+                        "old_mode": audit.old_mode,
+                        "new_mode": audit.new_mode,
+                        "changed_by": str(audit.changed_by) if audit.changed_by else None,
+                        "changed_by_email": changed_by_email,
+                        "changed_at": _serialize(audit.changed_at),
+                    }
+                    for audit, changed_by_email in audit_rows
+                    if audit.feature_key == key
+                ][:10],
+            }
+        )
+    return {
+        "features": features,
+        "modes": [{"key": mode, "label": MODE_LABELS[mode]} for mode in ACCESS_MODES],
+        "plan_codes": list(PLAN_ORDER),
+        "override_actions": list(OVERRIDE_ACTIONS),
+    }
+
+
+@router.get("/feature-access/global")
+async def get_global_feature_access(
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_admin_user),
+):
+    return success_response(await _global_feature_access_payload(db))
+
+
+@router.put("/feature-access/global/{feature_key}")
+async def update_global_feature_access(
+    feature_key: str,
+    payload: GlobalFeatureAccessUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_admin_user),
+):
+    """Change a feature's global access mode. Individual grants/blocks are never modified.
+
+    Availability only: execution safety settings, approvals, risk limits, broker provider
+    enablement and alert activation are unaffected.
+    """
+    if feature_key not in FEATURE_KEYS:
+        raise HTTPException(status_code=404, detail=f"Unknown feature: {feature_key}")
+    mode = str(payload.mode or "").strip().lower()
+    if mode not in ACCESS_MODES:
+        raise HTTPException(status_code=422, detail=f"mode must be one of: {', '.join(ACCESS_MODES)}")
+    try:
+        changed = await set_global_mode(db, feature_key, mode, actor_user_id=current_user.get("user_id"))
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        logger.exception("Failed to update global feature access feature=%s", feature_key)
+        raise HTTPException(status_code=500, detail="Failed to update global feature access")
+    if changed:
+        logger.info(
+            "Global feature access updated feature=%s mode=%s actor=%s", feature_key, mode, current_user.get("user_id")
+        )
+    return success_response(
+        await _global_feature_access_payload(db),
+        f"{FEATURE_LABELS[feature_key]} access set to: {MODE_LABELS[mode]}" if changed else "No change",
+    )
 
 
 @router.post("/credits/add")
@@ -1888,6 +2381,68 @@ async def get_admin_backtests(
         "page": page,
         "page_size": page_size,
         "total_pages": int(total_pages),
+        "summary": await _admin_backtest_summary(db, filters),
+    }
+
+
+async def _admin_backtest_summary(db: AsyncSession, filters: list) -> dict:
+    """AC-3: statistics over the COMPLETE filtered dataset (not the loaded page).
+
+    PnL is only summed within one account currency (the instrument's ``account_currency``); runs
+    with an unknown currency are counted separately and never added to any total.
+    """
+    pnl_expr = func.coalesce(PerformanceMetric.net_profit, PerformanceMetric.final_capital - PerformanceMetric.initial_capital)
+    return_expr = case(
+        (PerformanceMetric.initial_capital > 0, pnl_expr / PerformanceMetric.initial_capital * 100),
+        else_=None,
+    )
+    base = (
+        select(
+            func.lower(PerformanceMetric.status).label("status"),
+            return_expr.label("return_pct"),
+            PerformanceMetric.max_drawdown.label("max_drawdown"),
+            PerformanceMetric.win_rate.label("win_rate"),
+            PerformanceMetric.total_trades.label("total_trades"),
+            pnl_expr.label("pnl"),
+            func.upper(func.nullif(func.trim(Instrument.account_currency), "")).label("currency"),
+        )
+        .select_from(PerformanceMetric)
+        .outerjoin(Strategy, Strategy.id == PerformanceMetric.strategy_id)
+        .outerjoin(Instrument, Instrument.id == PerformanceMetric.instrument_id)
+        .outerjoin(User, cast(User.id, String) == cast(PerformanceMetric.user_id, String))
+    )
+    if filters:
+        base = base.where(*filters)
+    sub = base.subquery()
+    totals = (await db.execute(select(
+        func.count(),
+        func.avg(sub.c.return_pct),
+        func.avg(sub.c.max_drawdown),
+        func.avg(sub.c.win_rate),
+        func.coalesce(func.sum(sub.c.total_trades), 0),
+        func.coalesce(func.sum(case((sub.c.pnl > 0, 1), else_=0)), 0),
+        func.coalesce(func.sum(case((sub.c.pnl < 0, 1), else_=0)), 0),
+    ))).one()
+    statuses = (await db.execute(select(sub.c.status, func.count()).group_by(sub.c.status))).all()
+    currencies = (await db.execute(
+        select(sub.c.currency, func.count(), func.coalesce(func.sum(sub.c.pnl), 0)).where(sub.c.currency.isnot(None)).group_by(sub.c.currency)
+    )).all()
+    unknown_currency = int((await db.execute(select(func.count()).select_from(sub).where(sub.c.currency.is_(None)))).scalar() or 0)
+
+    def _f(value):
+        return round(float(value), 4) if value is not None else None
+
+    return {
+        "total_runs": int(totals[0] or 0),
+        "status_breakdown": {str(name or "unknown"): int(count) for name, count in statuses},
+        "avg_return_pct": _f(totals[1]),
+        "avg_max_drawdown": _f(totals[2]),
+        "avg_win_rate": _f(totals[3]),
+        "total_trades": int(totals[4] or 0),
+        "profitable_runs": int(totals[5] or 0),
+        "losing_runs": int(totals[6] or 0),
+        "pnl_by_currency": [{"currency": cur, "runs": int(n), "net_profit": _f(total)} for cur, n, total in sorted(currencies, key=lambda r: str(r[0]))],
+        "unknown_currency_runs": unknown_currency,
     }
 
 

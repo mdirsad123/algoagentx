@@ -1,0 +1,148 @@
+{
+ "builder": {
+  "indicators": [
+   {
+    "id": "ema_1",
+    "type": "EMA",
+    "params": {
+     "period": 9
+    },
+    "source": "Close"
+   },
+   {
+    "id": "ema_2",
+    "type": "EMA",
+    "params": {
+     "period": 21
+    },
+    "source": "Close"
+   },
+   {
+    "id": "rsi_1",
+    "type": "RSI",
+    "params": {
+     "period": 14
+    },
+    "source": "Close"
+   }
+  ],
+  "longEntry": {
+   "enabled": true,
+   "logic": "AND",
+   "conditions": [
+    {
+     "id": "long_1",
+     "left": {
+      "kind": "indicator",
+      "indicatorId": "ema_1",
+      "output": "value"
+     },
+     "comparator": "crosses_above",
+     "right": {
+      "kind": "indicator",
+      "indicatorId": "ema_2",
+      "output": "value"
+     }
+    },
+    {
+     "id": "long_2",
+     "left": {
+      "kind": "indicator",
+      "indicatorId": "rsi_1",
+      "output": "value"
+     },
+     "comparator": ">",
+     "right": {
+      "kind": "value",
+      "value": 50
+     }
+    }
+   ]
+  },
+  "shortEntry": {
+   "enabled": true,
+   "logic": "AND",
+   "conditions": [
+    {
+     "id": "short_1",
+     "left": {
+      "kind": "indicator",
+      "indicatorId": "ema_1",
+      "output": "value"
+     },
+     "comparator": "crosses_below",
+     "right": {
+      "kind": "indicator",
+      "indicatorId": "ema_2",
+      "output": "value"
+     }
+    },
+    {
+     "id": "short_2",
+     "left": {
+      "kind": "indicator",
+      "indicatorId": "rsi_1",
+      "output": "value"
+     },
+     "comparator": "<",
+     "right": {
+      "kind": "value",
+      "value": 50
+     }
+    }
+   ]
+  },
+  "exits": {
+   "slMode": "ATR",
+   "rrRatio": 2,
+   "atrPeriod": 14,
+   "atrMultiplier": 1.5,
+   "swingLookback": 5,
+   "fixedPriceRiskPct": 0.002,
+   "exitOnOppositeSignal": false,
+   "breakEvenEnabled": false,
+   "breakEvenTriggerR": 1,
+   "trailingEnabled": false,
+   "trailingMode": "ATR_TRAIL",
+   "trailStartR": 1.5,
+   "trailAtrMultiplier": 1
+  },
+  "risk": {
+   "riskPercent": 0.01,
+   "maxTradesPerDay": null
+  }
+ },
+ "strategy_params": {
+  "ema_1_period": 9,
+  "ema_2_period": 21,
+  "rsi_1_period": 14,
+  "warmup_bars": 64
+ },
+ "default_runtime_config": {
+  "risk": {
+   "risk_percent": 0.01
+  },
+  "execution": {
+   "allow_long": true,
+   "allow_short": true,
+   "max_trades_per_day": null,
+   "exit_on_opposite_signal": false
+  },
+  "sl_tp": {
+   "sl_mode": "ATR",
+   "rr_ratio": 2,
+   "atr_period": 14,
+   "atr_multiplier": 1.5,
+   "swing_lookback": 5,
+   "fixed_price_risk_pct": 0.002
+  },
+  "trade_management": {
+   "break_even_enabled": false,
+   "break_even_trigger_r": 1,
+   "trailing_enabled": false,
+   "trailing_mode": "ATR_TRAIL",
+   "trail_start_r": 1.5,
+   "trail_atr_multiplier": 1
+  }
+ }
+}

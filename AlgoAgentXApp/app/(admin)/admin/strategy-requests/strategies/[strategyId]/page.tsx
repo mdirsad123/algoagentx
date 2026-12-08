@@ -1012,8 +1012,8 @@ export default function AdminStrategyWorkspacePage() {
             ))}
           </CardContent>
         </Card>
-        <Card className="rounded-xl border border-lime-400/30 bg-card/30 shadow-xl backdrop-blur-xl">
-          <CardHeader><CardTitle className="flex items-center gap-2 text-base"><ShieldCheck className="h-4 w-4 text-lime-300" />Deployment Gate</CardTitle><CardDescription>Control which published strategies are allowed for PAPER and MT5 DEMO deployment.</CardDescription></CardHeader>
+        <Card className="rounded-xl border border-emerald-400/30 bg-card/30 shadow-xl backdrop-blur-xl">
+          <CardHeader><CardTitle className="flex items-center gap-2 text-base"><ShieldCheck className="h-4 w-4 text-emerald-300" />Deployment Gate</CardTitle><CardDescription>Control which published strategies are allowed for PAPER and MT5 DEMO deployment.</CardDescription></CardHeader>
           <CardContent className="space-y-3 text-sm">
             {[
               ["Verify Status", strategy?.verifiedAt || strategy?.verified_at ? "PASS" : "PENDING", strategy?.verifiedAt || strategy?.verified_at],
@@ -1437,7 +1437,7 @@ export default function AdminStrategyWorkspacePage() {
                     <XAxis dataKey="label" tick={{ fontSize: 12 }} stroke="rgba(255,255,255,0.45)" hide />
                     <YAxis tick={{ fontSize: 12 }} stroke="rgba(255,255,255,0.45)" />
                     <Tooltip />
-                    <Area type="monotone" dataKey="equity" stroke="#b7ff3c" fill="rgba(183,255,60,0.18)" />
+                    <Area type="monotone" dataKey="equity" stroke="#A78BFA" fill="rgba(139,92,246,0.2)" />
                   </AreaChart>
                 </ResponsiveContainer>
               </div>

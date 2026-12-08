@@ -2,7 +2,7 @@ import React from "react";
 import { cn } from "@/lib/utils";
 
 export function LoadingSkeleton({ className = "" }: { className?: string }) {
-  return <div className={cn("animate-pulse rounded-2xl border border-white/10 bg-white/10 backdrop-blur-xl", className)} />;
+  return <div className={cn("animate-pulse rounded-2xl border border-white/[0.06] bg-white/[0.05]", className)} />;
 }
 
 export function PageLoadingSkeleton() {

@@ -172,6 +172,124 @@ export interface User {
   billing_period?: string;
   subscription_status?: string;
   credits?: number;
+  /** Effective access under the current global modes. */
+  feature_access?: FeatureAccessMap;
+  /** Individual setting: true = granted, false = blocked, null = follows global default. */
+  feature_access_overrides?: FeatureOverrideMap;
+}
+
+/** The original opt-in features (default mode "selected"). */
+export type LegacyFeatureKey = "brokers" | "live_trading" | "alerts";
+/** AC-1 feature matrix: the legacy three plus features that default to "everyone". */
+export type FeatureKey =
+  | LegacyFeatureKey
+  | "backtesting"
+  | "funded_backtesting"
+  | "backtest_ai_analysis"
+  | "ai_screener"
+  | "support_ai"
+  | "strategy_builder"
+  | "strategy_publishing"
+  | "advanced_exports"
+  | "community_strategies";
+export type FeatureAccessMap = Record<FeatureKey, boolean>;
+export type FeatureOverrideAction = "grant" | "block" | "clear";
+export type PlanCode = "FREE" | "BASIC" | "PRO" | "PREMIUM" | "ULTIMATE";
+export type FeatureOverrideMap = Record<FeatureKey, boolean | null>;
+export type GlobalAccessMode = "disabled" | "selected" | "everyone";
+export type GlobalModeMap = Record<FeatureKey, GlobalAccessMode>;
+
+export interface GlobalFeatureAccessHistoryItem {
+  old_mode: GlobalAccessMode;
+  new_mode: GlobalAccessMode;
+  changed_by?: string | null;
+  changed_by_email?: string | null;
+  changed_at?: string | null;
+}
+
+export interface GlobalFeatureAccessItem {
+  key: FeatureKey;
+  label: string;
+  description?: string;
+  mode: GlobalAccessMode;
+  /** Mode used while no admin choice is stored. */
+  default_mode?: GlobalAccessMode;
+  /** False when a server kill switch has turned the feature off (overrides everything). */
+  operational?: boolean;
+  /** Pricing Master key that also gates it, or null when it is not plan-gated by the matrix. */
+  plan_entitlement?: string | null;
+  plans?: Partial<Record<PlanCode, boolean>> | null;
+  granted_users: number;
+  blocked_users: number;
+  updated_by_email?: string | null;
+  updated_at?: string | null;
+  history: GlobalFeatureAccessHistoryItem[];
+}
+
+export interface GlobalFeatureAccess {
+  features: GlobalFeatureAccessItem[];
+  modes: { key: GlobalAccessMode; label: string }[];
+  plan_codes?: PlanCode[];
+}
+
+export interface UserFeatureAccessHistoryItem {
+  feature: FeatureKey;
+  action?: FeatureOverrideAction;
+  /** null = no individual setting (before the first grant / after a clear). */
+  old_enabled: boolean | null;
+  new_enabled: boolean | null;
+  reason?: string | null;
+  expires_at?: string | null;
+  changed_by?: string | null;
+  changed_by_email?: string | null;
+  changed_at?: string | null;
+}
+
+export interface UserFeatureAccess {
+  user_id: string;
+  email: string;
+  role: string;
+  /** Stored grants (absent = false). */
+  features: FeatureAccessMap;
+  overrides: FeatureOverrideMap;
+  global_modes: GlobalModeMap;
+  effective: FeatureAccessMap;
+  available_features: { key: FeatureKey; label: string; description?: string; default_mode?: GlobalAccessMode; plan_entitlement?: string | null }[];
+  /** Stored override rows, including lapsed temporary ones (active = false). */
+  override_details?: Partial<Record<FeatureKey, UserFeatureOverrideDetail | null>>;
+  /** Final decision per feature: operational switch, global mode, override and plan. */
+  effective_details?: Partial<Record<FeatureKey, EffectiveFeatureState>>;
+  plan?: { code: string; billing_period: string; subscription_active: boolean; end_at: string | null };
+  history: UserFeatureAccessHistoryItem[];
+}
+
+export interface UserFeatureOverrideDetail {
+  enabled: boolean;
+  active: boolean;
+  expires_at: string | null;
+  reason: string | null;
+  updated_by_email: string | null;
+  updated_at: string | null;
+}
+
+export interface EffectiveFeatureState {
+  state: "available" | "upgrade_required" | "access_restricted" | "unavailable";
+  available: boolean;
+  admin_allowed: boolean;
+  plan_allowed: boolean;
+  operational?: boolean;
+  plan_gated?: boolean;
+  required_plan: string | null;
+  read_only_access: boolean;
+  message: string | null;
+}
+
+export interface UserFeatureOverrideRequest {
+  feature: FeatureKey;
+  action: FeatureOverrideAction;
+  /** ISO timestamp; omit for a permanent override. */
+  expires_at?: string | null;
+  reason: string;
 }
 
 export interface Payment {
@@ -415,12 +533,28 @@ export interface AdminBacktest {
   created_at: string;
 }
 
+/** AC-3: statistics over the complete filtered dataset (server-side), not the loaded page. */
+export interface AdminBacktestSummary {
+  total_runs: number;
+  status_breakdown: Record<string, number>;
+  avg_return_pct: number | null;
+  avg_max_drawdown: number | null;
+  avg_win_rate: number | null;
+  total_trades: number;
+  profitable_runs: number;
+  losing_runs: number;
+  /** PnL is only summed within one currency; unknown currencies are never added. */
+  pnl_by_currency: Array<{ currency: string; runs: number; net_profit: number | null }>;
+  unknown_currency_runs: number;
+}
+
 export interface AdminBacktestListResponse {
   items: AdminBacktest[];
   total: number;
   page: number;
   page_size: number;
   total_pages: number;
+  summary?: AdminBacktestSummary;
 }
 
 export interface OrderItem {
@@ -1068,7 +1202,13 @@ export interface AdminCouponListResponse {
   total: number;
 }
 
-export type CreditRuleOperationType = "BACKTEST" | "AI_SCREENER" | "LIVE_DEPLOYMENT" | "OTHER";
+export type CreditRuleOperationType =
+  | "BACKTEST"
+  | "AI_SCREENER"
+  | "BACKTEST_AI_ANALYSIS"
+  | "SUPPORT_AI"
+  | "LIVE_DEPLOYMENT"
+  | "OTHER";
 export type CreditRuleMarket = "FOREX" | "INDIAN" | "CRYPTO" | "ALL" | "";
 
 export interface AdminCreditRule {
@@ -1125,6 +1265,36 @@ export interface AdminPricingPlan {
   ai_screener_access: boolean;
   priority_support: boolean;
   dedicated_account_manager: boolean;
+  max_custom_strategies?: number | null;
+  monthly_strategy_requests?: number | null;
+  strategy_requests_access?: boolean | null;
+  brokers_access?: boolean | null;
+  alerts_access?: boolean | null;
+  live_trading_access?: boolean | null;
+  max_broker_connections?: number | null;
+  max_active_alerts?: number | null;
+  max_concurrent_backtests?: number | null;
+  support_ai_access?: boolean | null;
+  support_ai_daily_messages?: number | null;
+  backtest_ai_analysis_access?: boolean | null;
+  monthly_backtest_ai_analyses?: number | null;
+  monthly_support_ai_messages?: number | null;
+  funded_backtest_access?: boolean | null;
+  /** AC-3 funded-backtest limits: 0 = no funded-specific limit. */
+  daily_funded_backtests?: number | null;
+  max_concurrent_funded_backtests?: number | null;
+  max_funded_date_range_days?: number | null;
+  report_level?: "basic" | "standard" | "advanced" | null;
+  support_level?: "standard" | "priority" | "dedicated" | null;
+  /** Read-only yearly-vs-monthly check (policy: yearly = 10 x monthly). */
+  annual_pricing?: {
+    monthly_price_usd: number;
+    twelve_month_total_usd: number;
+    recommended_yearly_usd: number;
+    discount_pct: number;
+    is_consistent: boolean;
+    warning: string | null;
+  } | null;
   features: Record<string, any>;
   is_active: boolean;
   created_at?: string;
@@ -1145,6 +1315,27 @@ export interface AdminPricingPlanPayload {
   ai_screener_access: boolean;
   priority_support: boolean;
   dedicated_account_manager: boolean;
+  max_custom_strategies?: number | null;
+  monthly_strategy_requests?: number | null;
+  strategy_requests_access?: boolean | null;
+  brokers_access?: boolean | null;
+  alerts_access?: boolean | null;
+  live_trading_access?: boolean | null;
+  max_broker_connections?: number | null;
+  max_active_alerts?: number | null;
+  max_concurrent_backtests?: number | null;
+  support_ai_access?: boolean | null;
+  support_ai_daily_messages?: number | null;
+  backtest_ai_analysis_access?: boolean | null;
+  monthly_backtest_ai_analyses?: number | null;
+  monthly_support_ai_messages?: number | null;
+  funded_backtest_access?: boolean | null;
+  /** AC-3 funded-backtest limits: 0 = no funded-specific limit. */
+  daily_funded_backtests?: number | null;
+  max_concurrent_funded_backtests?: number | null;
+  max_funded_date_range_days?: number | null;
+  report_level?: "basic" | "standard" | "advanced" | null;
+  support_level?: "standard" | "priority" | "dedicated" | null;
   is_active: boolean;
 }
 
@@ -1198,11 +1389,23 @@ export interface MarketMasterInstrument {
   quantity_precision?: number | null;
   broker_symbol?: string | null;
   upstox_instrument_key?: string | null;
+  default_spread_price?: number | null;
+  commission_per_lot_round_turn?: number | null;
+  default_slippage_price?: number | null;
+  historical_price_basis?: string | null;
   is_tradeable_backtest: boolean;
   is_tradeable_live: boolean;
   is_active: boolean;
   created_at?: string | null;
   updated_at?: string | null;
+}
+
+export interface MarketMasterInstrumentFilters {
+  asset_class?: string;
+  exchange?: string;
+  is_active?: boolean;
+  is_tradeable_backtest?: boolean;
+  is_tradeable_live?: boolean;
 }
 
 export type MarketMasterInstrumentPayload = Partial<Omit<MarketMasterInstrument, "id" | "created_at" | "updated_at">> & {
@@ -1212,7 +1415,127 @@ export type MarketMasterInstrumentPayload = Partial<Omit<MarketMasterInstrument,
 export const duplicateAdminStrategyById = async (strategyId: string): Promise<ImplementedStrategy> =>
   unwrap(await axiosInstance.post(`/api/v1/admin/strategy-requests/strategies/${strategyId}/duplicate`));
 
+export interface AdminUserStrategy {
+  id: string;
+  name: string;
+  description?: string | null;
+  market?: string | null;
+  timeframe?: string | null;
+  creationMethod?: string | null;
+  visibility?: string | null;
+  lifecycleStatus?: string | null;
+  creatorName?: string | null;
+  createdBy?: string | null;
+  verifiedAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface AdminUserOverviewAIUsage {
+  feature: string
+  label?: string
+  enabled?: boolean
+  access?: boolean
+  reason?: string | null
+  limit_period?: string
+  limit?: number
+  used?: number
+  remaining?: number
+  resets_at?: string
+  unavailable?: boolean
+}
+
+// AC-6: read-only platform health snapshot from GET /api/v1/admin/platform-operations.
+export type PlatformStatus = "healthy" | "degraded" | "unhealthy" | "stale" | "not_reporting" | "unavailable" | "not_configured" | "not_deployed"
+
+export interface PlatformSection {
+  status: PlatformStatus
+  checked_at?: string | null
+  error?: string | null
+  note?: string
+  [key: string]: any
+}
+
+export interface PlatformWorker {
+  name: string
+  kind: "celery" | "process"
+  source: string
+  status: PlatformStatus
+  responding: boolean
+  /** False when this environment does not run the worker (PLATFORM_EXPECTED_* lists). */
+  expected?: boolean
+  last_heartbeat_at?: string | null
+  heartbeat_ttl_seconds?: number
+  reported_status?: string | null
+  checked_at: string
+}
+
+export interface PlatformAlertCondition {
+  key: string
+  severity: "critical" | "warning"
+  title: string
+  message: string
+}
+
+export interface PlatformOperationsSnapshot {
+  generated_at: string
+  overall: PlatformStatus
+  thresholds: Record<string, number>
+  api: PlatformSection
+  database: PlatformSection
+  redis: PlatformSection
+  workers: PlatformSection & { workers: PlatformWorker[]; ping_available: boolean; heartbeats_available: boolean; not_observable?: string[] }
+  jobs: PlatformSection
+  queues: PlatformSection & { queues?: Record<string, number>; backlogged?: string[] }
+  ai: PlatformSection
+  market_data: PlatformSection
+  email: PlatformSection
+  server: PlatformSection
+  alerts: PlatformAlertCondition[]
+}
+
+export interface AdminUserOverview {
+  generated_at: string
+  account: {
+    id: string; email: string; fullname?: string | null; mobile?: string | null; role: string; is_active: boolean
+    email_verified: boolean; auth_provider?: string | null; created_at?: string | null; last_login_at?: string | null
+    last_login_provider?: string | null; failed_login_count: number
+  }
+  subscription: {
+    plan_code: string; billing_period: string; status: string; active: boolean; lapse?: string | null
+    start_at?: string | null; end_at?: string | null; renews?: boolean | null; included_credits_remaining?: number | null
+    history: { id: string; plan_code?: string | null; billing_period?: string | null; status: string; start_at?: string | null; end_at?: string | null; price_inr?: number | null; created_at?: string | null }[]
+  }
+  credits: {
+    balance: number
+    transactions: { id: string; type: string; amount: number | null; balance_after: number | null; description?: string | null; source?: string | null; created_at?: string | null }[]
+  }
+  backtests: {
+    standard: { used_today: number; daily_limit: number; active: number; max_concurrent: number; total: number
+      recent: { id: string; strategy_id?: string | null; instrument_id?: number | null; timeframe?: string | null; status?: string | null; net_profit?: number | null; total_trades?: number | null; created_at?: string | null }[] }
+    funded: { used_today?: number | null; daily_limit?: number | null; active?: number | null; max_concurrent?: number | null; total: number
+      recent: { id: string; strategy_id?: string | null; instrument_id?: number | null; timeframe?: string | null; status?: string | null; initial_capital?: number | null; final_equity?: number | null; created_at?: string | null }[] }
+  }
+  ai: {
+    usage: Record<string, AdminUserOverviewAIUsage>
+    recent_analyses: { id: string; backtest_id: string; status: string; created_at?: string | null }[]
+  }
+  feature_access: {
+    plan?: { code?: string } | null
+    effective_details?: Record<string, { state?: string; admin_allowed?: boolean; plan_allowed?: boolean; reason?: string | null; [key: string]: unknown }> | null
+  }
+  support: {
+    total: number
+    by_status: Record<string, number>
+    recent: { id: string; subject: string; category?: string | null; priority?: string | null; status: string; created_at?: string | null; updated_at?: string | null }[]
+  }
+}
+
 export const adminApi = {
+  // Phase F: moderation of user-authored strategies (public library takedown).
+  getUserStrategies: async (): Promise<AdminUserStrategy[]> =>
+    unwrap(await axiosInstance.get("/api/v1/user-strategies/admin/all")),
+  unpublishUserStrategy: async (strategyId: string): Promise<{ id: string; visibility: string }> =>
+    unwrap(await axiosInstance.post(`/api/v1/user-strategies/admin/${encodeURIComponent(strategyId)}/unpublish`)),
 
   getMarketMasterAssetClasses: async (): Promise<MarketMasterAssetClass[]> =>
     unwrap(await axiosInstance.get("/api/v1/admin/market-master/asset-classes")),
@@ -1220,8 +1543,14 @@ export const adminApi = {
   getMarketMasterTimeframes: async (): Promise<MarketMasterTimeframe[]> =>
     unwrap(await axiosInstance.get("/api/v1/admin/market-master/timeframes")),
 
-  getMarketMasterInstruments: async (search?: string): Promise<MarketMasterInstrument[]> =>
-    unwrap(await axiosInstance.get("/api/v1/admin/market-master/instruments", { params: { ...(search ? { search } : {}) } })),
+  getMarketMasterInstruments: async (search?: string, filters: MarketMasterInstrumentFilters = {}): Promise<MarketMasterInstrument[]> => {
+    const params: Record<string, string | boolean> = {};
+    if (search) params.search = search;
+    for (const [key, value] of Object.entries(filters)) {
+      if (value !== undefined && value !== null && value !== "") params[key] = value;
+    }
+    return unwrap(await axiosInstance.get("/api/v1/admin/market-master/instruments", { params }));
+  },
 
   getMarketMasterInstrument: async (instrumentId: number): Promise<MarketMasterInstrument> =>
     unwrap(await axiosInstance.get(`/api/v1/admin/market-master/instruments/${instrumentId}`)),
@@ -1269,6 +1598,29 @@ export const adminApi = {
 
   updateUserRole: async (userId: string, role: string) =>
     unwrap(await axiosInstance.patch(`/api/v1/admin/users/${userId}/role`, { role })),
+
+  /** Read-only customer overview (account, subscription, credits, usage, access, support). */
+  getPlatformOperations: async (): Promise<PlatformOperationsSnapshot> =>
+    unwrap(await axiosInstance.get("/api/v1/admin/platform-operations")),
+
+  getUserOverview: async (userId: string): Promise<AdminUserOverview> =>
+    unwrap(await axiosInstance.get(`/api/v1/admin/users/${userId}/overview`)),
+
+  getUserFeatureAccess: async (userId: string): Promise<UserFeatureAccess> =>
+    unwrap(await axiosInstance.get(`/api/v1/admin/users/${userId}/feature-access`)),
+
+  updateUserFeatureAccess: async (userId: string, features: Partial<FeatureAccessMap>): Promise<UserFeatureAccess> =>
+    unwrap(await axiosInstance.put(`/api/v1/admin/users/${userId}/feature-access`, features)),
+
+  /** Grant, block or clear one feature for one user, with a reason and optional expiry (audited). */
+  changeUserFeatureOverride: async (userId: string, body: UserFeatureOverrideRequest): Promise<UserFeatureAccess> =>
+    unwrap(await axiosInstance.post(`/api/v1/admin/users/${userId}/feature-access/overrides`, body)),
+
+  getGlobalFeatureAccess: async (): Promise<GlobalFeatureAccess> =>
+    unwrap(await axiosInstance.get(`/api/v1/admin/feature-access/global`)),
+
+  updateGlobalFeatureAccess: async (feature: FeatureKey, mode: GlobalAccessMode): Promise<GlobalFeatureAccess> =>
+    unwrap(await axiosInstance.put(`/api/v1/admin/feature-access/global/${feature}`, { mode })),
 
   getPayments: async (
     skip = 0,
@@ -1752,11 +2104,11 @@ export interface MarketHistoryRun {
 const unboxHistory = <T>(response: any): T => response?.data?.success ? response.data.data as T : response.data as T;
 const historyBase = "/api/v1/admin/market-data/auto-sync";
 export const marketHistoryApi = {
-  overview: async () => unboxHistory<{ feature_enabled: boolean; enabled_count: number; config_count: number; next_scheduled_at: string; timezone: string; note: string }>(await axiosInstance.get(`${historyBase}/overview`)),
+  overview: async () => unboxHistory<{ feature_enabled: boolean; enabled_count: number; config_count: number; archived_count?: number; paused_inactive_count?: number; failed_count?: number; stale_run_count?: number; run_lease_hours?: number; next_scheduled_at: string; timezone: string; local_time?: string; note: string }>(await axiosInstance.get(`${historyBase}/overview`)),
   accounts: async (page = 1, search = "", page_size = 30) => unboxHistory<{ items: MarketHistoryAccount[]; total: number; page: number; page_size: number }>(await axiosInstance.get(`${historyBase}/accounts`, { params: { page, search, page_size } })),
   symbols: async (accountId: string, subaccount_id: string) => unboxHistory<{ items: MarketHistoryBrokerSymbol[]; total: number; provider: string }>(await axiosInstance.get(`${historyBase}/accounts/${accountId}/symbols`, {params:{subaccount_id}, timeout: 45000})),
   verify: async (id: string) => unboxHistory<MarketHistoryVerification>(await axiosInstance.get(`${historyBase}/configs/${id}/verification`)),
-  configs: async (page = 1) => unboxHistory<{ items: MarketHistoryConfig[]; total: number; page: number; page_size: number }>(await axiosInstance.get(`${historyBase}/configs`, { params: { page } })),
+  configs: async (page = 1, include_archived = false) => unboxHistory<{ items: MarketHistoryConfig[]; total: number; page: number; page_size: number }>(await axiosInstance.get(`${historyBase}/configs`, { params: { page, include_archived } })),
   runs: async (page = 1) => unboxHistory<{ items: MarketHistoryRun[]; total: number; page: number }>(await axiosInstance.get(`${historyBase}/runs`, { params: { page } })),
   create: async (data: { broker_account_id: string; subaccount_id: string; instrument_id: number; broker_symbol: string; timeframe: string; initial_start?: string | null; enabled?: boolean }) => unboxHistory<MarketHistoryConfig>(await axiosInstance.post(`${historyBase}/configs`, data)),
   edit: async (id: string, data: { enabled?: boolean; initial_start?: string | null; broker_symbol?: string }) => unboxHistory<MarketHistoryConfig>(await axiosInstance.patch(`${historyBase}/configs/${id}`, data)),
@@ -1765,6 +2117,7 @@ export const marketHistoryApi = {
   publishPreview: async (id: string) => unboxHistory<{ source_rows: number; overlapping_rows: number; missing_rows: number; different_ohlc_overlaps_preserved: number; source_first?: string | null; source_last?: string | null; mode: string; overwrites: number }>(await axiosInstance.get(`${historyBase}/configs/${id}/publish-preview`)),
   publishMissing: async (id: string) => unboxHistory<{status: string; run_id: string; publish_approved: boolean; mode: string; overwrites: number}>(await axiosInstance.post(`${historyBase}/configs/${id}/publish-missing`, {confirm_insert_missing_only: true})),
   archive: async (id: string) => unboxHistory<{status: string; note: string}>(await axiosInstance.post(`${historyBase}/configs/${id}/archive`)),
+  restore: async (id: string) => unboxHistory<MarketHistoryConfig & {status: string; note: string}>(await axiosInstance.post(`${historyBase}/configs/${id}/restore`)),
   primary: async (id: string) => unboxHistory<{ publish_approved: boolean; note: string }>(await axiosInstance.post(`${historyBase}/configs/${id}/primary`)),
   run: async (id: string, bootstrap_days = 7) => unboxHistory<{ status: string; run_id: string; bootstrap_days?: number | null }>(await axiosInstance.post(`${historyBase}/configs/${id}/run-now`, { bootstrap_days })),
   manual: async (id: string, start_date: string, end_date: string, dry_run: boolean) => unboxHistory<{ status: string; run_id: string; dry_run: boolean }>(await axiosInstance.post(`${historyBase}/configs/${id}/manual-fetch`, { start_date, end_date, dry_run })),

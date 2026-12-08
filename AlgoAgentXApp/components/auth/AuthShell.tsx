@@ -9,14 +9,14 @@ interface AuthShellProps {
 
 export default function AuthShell({ children, title, subtitle, icon }: AuthShellProps) {
   return (
-    <div className="min-h-[100dvh] w-full overflow-x-hidden bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900">
+    <div className="min-h-[100dvh] w-full overflow-x-hidden aax-auth-bg">
       {title && (
         <div className="absolute top-8 left-8 text-white">
           <div className="flex items-center gap-3">
             {icon}
             <div>
               <h1 className="text-2xl font-bold">{title}</h1>
-              {subtitle && <p className="text-purple-300 text-sm">{subtitle}</p>}
+              {subtitle && <p className="text-violet-300 text-sm">{subtitle}</p>}
             </div>
           </div>
         </div>

@@ -5,7 +5,7 @@ Handles plan information and cost preview functionality
 from fastapi import APIRouter, Depends, HTTPException
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from uuid import uuid4
 import json
 import logging
@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.schemas.billing import PlanResponse, CostPreviewRequest, CostPreviewResponse
 from app.billing.plan_catalog import PlanCatalog
+from app.services.subscriptions.entitlements import classify_plan_change, resolve_plan_features
 from app.billing.cost_rules import CostRules, CostType
 from app.core.dependencies import get_admin_user, get_current_user, get_user_entitlements, get_db
 from app.core.config import settings as app_settings
@@ -36,6 +37,11 @@ BILLING_SETTING_DEFAULTS = {
     "billing_enable_card_payment": "true",
     "billing_enable_crypto_payment": "true",
     "billing_live_trading_requires_subscription": "true",
+    # Custom credit top-up: one conversion formula, applied everywhere a custom amount is priced.
+    "billing_custom_topup_enabled": "true",
+    "billing_custom_topup_credits_per_usd": "10",
+    "billing_custom_topup_min_usd": "5",
+    "billing_custom_topup_max_usd": "1000",
 }
 
 
@@ -72,6 +78,10 @@ async def _ensure_app_settings_table(db: AsyncSession) -> None:
         "billing_enable_card_payment": "Enable card payment option",
         "billing_enable_crypto_payment": "Enable crypto payment option",
         "billing_live_trading_requires_subscription": "Require active paid subscription for live trading deployment and start actions",
+        "billing_custom_topup_enabled": "Allow users to buy a custom USD amount of wallet credits",
+        "billing_custom_topup_credits_per_usd": "Wallet credits granted per 1 USD for custom top-ups",
+        "billing_custom_topup_min_usd": "Minimum custom top-up amount in USD",
+        "billing_custom_topup_max_usd": "Maximum custom top-up amount in USD",
     }
     for key, value in BILLING_SETTING_DEFAULTS.items():
         await db.execute(text("""
@@ -93,7 +103,11 @@ async def _read_billing_settings(db: AsyncSession) -> dict[str, Any]:
             'billing_enable_razorpay_upi',
             'billing_enable_card_payment',
             'billing_enable_crypto_payment',
-            'billing_live_trading_requires_subscription'
+            'billing_live_trading_requires_subscription',
+            'billing_custom_topup_enabled',
+            'billing_custom_topup_credits_per_usd',
+            'billing_custom_topup_min_usd',
+            'billing_custom_topup_max_usd'
         )
     """))).mappings().all()
     saved = dict(BILLING_SETTING_DEFAULTS)
@@ -108,6 +122,12 @@ async def _read_billing_settings(db: AsyncSession) -> dict[str, Any]:
             "crypto": _to_bool(saved.get("billing_enable_crypto_payment"), True),
         },
         "live_trading_requires_subscription": _to_bool(saved.get("billing_live_trading_requires_subscription"), True),
+        "custom_topup": {
+            "enabled": _to_bool(saved.get("billing_custom_topup_enabled"), True),
+            "credits_per_usd": _to_float(saved.get("billing_custom_topup_credits_per_usd"), 10.0),
+            "min_usd": _to_float(saved.get("billing_custom_topup_min_usd"), 5.0),
+            "max_usd": _to_float(saved.get("billing_custom_topup_max_usd"), 1000.0),
+        },
     }
 
 
@@ -125,6 +145,7 @@ async def get_public_billing_settings(db: AsyncSession = Depends(get_db)):
             "gst_percent": 18,
             "payment_methods": {"razorpay_upi": True, "card": True, "crypto": True},
             "live_trading_requires_subscription": True,
+            "custom_topup": {"enabled": False, "credits_per_usd": 10, "min_usd": 5, "max_usd": 1000},
         }
 
 
@@ -171,6 +192,20 @@ async def admin_update_billing_settings(
     if not any([razorpay_upi, card, crypto]):
         raise HTTPException(status_code=422, detail="At least one payment method must remain enabled")
 
+    current = await _read_billing_settings(db)
+    custom = payload.get("custom_topup") if isinstance(payload.get("custom_topup"), dict) else {}
+    current_custom = current.get("custom_topup") or {}
+    custom_enabled = bool(custom.get("enabled", current_custom.get("enabled", True)))
+    credits_per_usd = _to_float(custom.get("credits_per_usd", current_custom.get("credits_per_usd", 10)), 0)
+    min_usd = _to_float(custom.get("min_usd", current_custom.get("min_usd", 5)), 0)
+    max_usd = _to_float(custom.get("max_usd", current_custom.get("max_usd", 1000)), 0)
+    if credits_per_usd <= 0 or credits_per_usd > 10000:
+        raise HTTPException(status_code=422, detail="Custom top-up credits per USD must be between 0 and 10000")
+    if min_usd < CUSTOM_TOPUP_GATEWAY_MIN_USD:
+        raise HTTPException(status_code=422, detail=f"Custom top-up minimum must be at least ${CUSTOM_TOPUP_GATEWAY_MIN_USD:g}")
+    if max_usd < min_usd or max_usd > CUSTOM_TOPUP_GATEWAY_MAX_USD:
+        raise HTTPException(status_code=422, detail=f"Custom top-up maximum must be between the minimum and ${CUSTOM_TOPUP_GATEWAY_MAX_USD:g}")
+
     await _ensure_app_settings_table(db)
     values = {
         "billing_base_currency": "USD",
@@ -180,6 +215,10 @@ async def admin_update_billing_settings(
         "billing_enable_card_payment": "true" if card else "false",
         "billing_enable_crypto_payment": "true" if crypto else "false",
         "billing_live_trading_requires_subscription": "true" if live_requires_subscription else "false",
+        "billing_custom_topup_enabled": "true" if custom_enabled else "false",
+        "billing_custom_topup_credits_per_usd": str(credits_per_usd),
+        "billing_custom_topup_min_usd": str(min_usd),
+        "billing_custom_topup_max_usd": str(max_usd),
     }
     for key, value in values.items():
         await db.execute(text("""
@@ -197,6 +236,7 @@ class CheckoutPreviewRequest(BaseModel):
     plan_code: Optional[str] = Field(default=None, max_length=50)
     billing_period: Optional[str] = Field(default=None, max_length=20)
     credit_amount: Optional[int] = Field(default=None, ge=0)
+    custom_amount_usd: Optional[Decimal] = Field(default=None, gt=0, max_digits=12, decimal_places=2)
     pack_code: Optional[str] = Field(default=None, max_length=80)
     coupon_code: Optional[str] = Field(default=None, max_length=80)
     payment_method: str = Field(default="RAZORPAY_UPI", max_length=30)
@@ -224,11 +264,42 @@ def _plan_price_usd(plan: Plan) -> Decimal:
     return _money(Decimal(price_inr) / Decimal("83"))
 
 
-def _credit_pack_price_usd(credits: int) -> Decimal:
-    mapping = {10: Decimal("1"), 100: Decimal("1"), 250: Decimal("25"), 500: Decimal("45"), 1000: Decimal("90")}
-    if credits in mapping:
-        return _money(mapping[credits])
-    return _money(Decimal(max(credits, 0)) / Decimal("10"))
+# Razorpay accepts INR orders from Rs 1; keep a USD floor/ceiling independent of admin config.
+CUSTOM_TOPUP_GATEWAY_MIN_USD = 1.0
+CUSTOM_TOPUP_GATEWAY_MAX_USD = 5000.0
+
+
+def custom_topup_quote(amount_usd: Any, config: dict[str, Any]) -> dict[str, Any]:
+    """Credits for a custom USD amount using the single admin-configured formula.
+
+    credits = floor(amount_usd x credits_per_usd). Amount must have at most 2 decimals and lie
+    within [min_usd, max_usd]. Raises 422 on any invalid input; never rounds an amount up.
+    """
+    if not bool(config.get("enabled")):
+        raise HTTPException(status_code=422, detail="Custom credit top-up is currently disabled")
+    try:
+        amount = Decimal(str(amount_usd))
+    except Exception:
+        raise HTTPException(status_code=422, detail="Enter a valid USD amount")
+    if not amount.is_finite() or amount <= 0:
+        raise HTTPException(status_code=422, detail="Enter a valid USD amount")
+    if amount != amount.quantize(Decimal("0.01")):
+        raise HTTPException(status_code=422, detail="Amount can have at most 2 decimal places")
+    min_usd = _money(config.get("min_usd") or 5)
+    max_usd = _money(config.get("max_usd") or 1000)
+    if amount < min_usd or amount > max_usd:
+        raise HTTPException(status_code=422, detail=f"Custom top-up must be between ${min_usd} and ${max_usd}")
+    rate = Decimal(str(config.get("credits_per_usd") or 10))
+    credits = int((amount * rate).to_integral_value(rounding=ROUND_FLOOR))
+    if credits <= 0:
+        raise HTTPException(status_code=422, detail="Amount is too small to buy any credits")
+    return {"amount_usd": _money(amount), "credits": credits, "credits_per_usd": float(rate)}
+
+
+def _credit_pack_price_usd(credits: int, credits_per_usd: Any = 10) -> Decimal:
+    """Legacy credit_amount checkout: priced with the same custom top-up formula (rounded up)."""
+    rate = Decimal(str(credits_per_usd or 10))
+    return (Decimal(max(credits, 0)) / rate).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
 
 
 def _pack_payload(row: Any) -> dict[str, Any]:
@@ -427,13 +498,19 @@ async def preview_billing_checkout(
         if not plan or not bool(getattr(plan, "is_active", False)):
             raise HTTPException(status_code=404, detail="Plan not found or inactive")
         subtotal_usd = _plan_price_usd(plan)
+        plan_change = await classify_plan_change(
+            db, str(current_user.get("user_id") or current_user.get("id") or ""), plan_code, billing_period
+        )
+        if not plan_change.get("allowed", True):
+            raise HTTPException(status_code=409, detail={"code": "DOWNGRADE_AT_RENEWAL", **plan_change})
         plan_payload = {
             "id": str(plan.id),
             "code": str(plan.code or "").upper(),
             "billing_period": str(plan.billing_period or "").upper(),
             "included_credits": int(plan.included_credits or 0),
             "price_usd": float(subtotal_usd),
-            "features": plan.features or {},
+            "features": resolve_plan_features(plan.code, plan.features or {}),
+            "plan_change": plan_change,
         }
     else:
         pack_code = str(payload.pack_code or "").strip().upper()
@@ -444,12 +521,20 @@ async def preview_billing_checkout(
                 raise HTTPException(status_code=404, detail="Credit top-up pack not found or inactive")
             credit_amount = int(pack_payload.get("total_credits") or 0)
             subtotal_usd = _money(pack_payload.get("price_usd") or 0)
+        elif payload.custom_amount_usd is not None:
+            # Custom USD amount: credits come from the single configured formula.
+            quote = custom_topup_quote(payload.custom_amount_usd, settings.get("custom_topup") or {})
+            credit_amount = int(quote["credits"])
+            subtotal_usd = quote["amount_usd"]
+            pack_payload = None
         else:
-            # Legacy/custom compatibility: keep old preview/create-order working for old URLs.
+            # Legacy credit_amount URLs: same formula and limits as a custom top-up.
             credit_amount = int(payload.credit_amount or 0)
             if credit_amount <= 0:
-                raise HTTPException(status_code=422, detail="pack_code is required for credit top-up")
-            subtotal_usd = _credit_pack_price_usd(credit_amount)
+                raise HTTPException(status_code=422, detail="pack_code or custom_amount_usd is required for credit top-up")
+            custom_config = settings.get("custom_topup") or {}
+            subtotal_usd = _credit_pack_price_usd(credit_amount, custom_config.get("credits_per_usd"))
+            custom_topup_quote(subtotal_usd, custom_config)  # enforce enabled/min/max
             pack_payload = None
 
     coupon_code = str(payload.coupon_code or "").strip().upper() or None
@@ -546,6 +631,7 @@ async def preview_billing_checkout(
         "pack": pack_payload if purchase_type == "CREDITS" else None,
         "bonus_credits": (pack_payload or {}).get("bonus_credits", 0) if purchase_type == "CREDITS" else 0,
         "base_credits": (pack_payload or {}).get("credits", credit_amount) if purchase_type == "CREDITS" else None,
+        "custom_topup": purchase_type == "CREDITS" and pack_payload is None,
         "plan": plan_payload,
         "base_currency": "USD",
         "subtotal_usd": float(subtotal_usd),
@@ -569,6 +655,7 @@ class CheckoutCreateOrderRequest(BaseModel):
     plan_code: Optional[str] = Field(default=None, max_length=50)
     billing_period: Optional[str] = Field(default=None, max_length=20)
     credit_amount: Optional[int] = Field(default=None, ge=0)
+    custom_amount_usd: Optional[Decimal] = Field(default=None, gt=0, max_digits=12, decimal_places=2)
     pack_code: Optional[str] = Field(default=None, max_length=80)
     coupon_code: Optional[str] = Field(default=None, max_length=80)
     payment_method: str = Field(default="RAZORPAY_UPI", max_length=30)
@@ -596,6 +683,7 @@ async def create_billing_checkout_order(
         plan_code=payload.plan_code,
         billing_period=payload.billing_period,
         credit_amount=payload.credit_amount,
+        custom_amount_usd=payload.custom_amount_usd,
         pack_code=payload.pack_code,
         coupon_code=payload.coupon_code,
         payment_method=payload.payment_method,
@@ -618,6 +706,7 @@ async def create_billing_checkout_order(
         "plan_code": preview.get("plan_code"),
         "billing_period": preview.get("billing_period"),
         "credit_amount": preview.get("credit_amount"),
+        "custom_topup": bool(preview.get("custom_topup")),
         "pack_code": preview.get("pack_code"),
         "pack_title": preview.get("pack_title"),
         "base_credits": preview.get("base_credits"),

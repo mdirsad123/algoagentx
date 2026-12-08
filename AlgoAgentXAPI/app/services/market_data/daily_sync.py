@@ -34,10 +34,25 @@ def enabled_globally() -> bool:
     return os.getenv("MARKET_DATA_DAILY_SYNC_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
 
 
+DEFAULT_SYNC_TIMEZONE = "Asia/Kolkata"
+DEFAULT_SYNC_LOCAL_TIME = "00:00"
+
+
+def sync_schedule() -> tuple[str, int, int]:
+    """Single source of truth for the Beat crontab and the admin 'next run' display."""
+    tz_name = (os.getenv("MARKET_DATA_SYNC_TIMEZONE") or DEFAULT_SYNC_TIMEZONE).strip()
+    ZoneInfo(tz_name)  # fail fast on an invalid timezone name
+    raw = (os.getenv("MARKET_DATA_SYNC_LOCAL_TIME") or DEFAULT_SYNC_LOCAL_TIME).strip()
+    hour_text, _, minute_text = raw.partition(":")
+    hour, minute = int(hour_text), int(minute_text or 0)
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError("MARKET_DATA_SYNC_LOCAL_TIME must be HH:MM (24h)")
+    return tz_name, hour, minute
+
+
 def next_daily_run(now=None) -> str:
-    tz = ZoneInfo(os.getenv("MARKET_DATA_SYNC_TIMEZONE", "Asia/Kolkata"))
-    local = (now or datetime.now(timezone.utc)).astimezone(tz)
-    hour, minute = [int(x) for x in os.getenv("MARKET_DATA_SYNC_LOCAL_TIME", "03:00").split(":")]
+    tz_name, hour, minute = sync_schedule()
+    local = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo(tz_name))
     next_at = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if next_at <= local:
         next_at += timedelta(days=1)

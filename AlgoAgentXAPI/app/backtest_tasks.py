@@ -25,6 +25,19 @@ def run_admin_strategy_sandbox(job_id, admin_user_id, strategy_id, payload_dict)
     )
 
 
+@backtest_app.task(name="app.tasks.run_user_strategy_verification", max_retries=0, time_limit=600, soft_time_limit=540)
+def run_user_strategy_verification(verification_id):
+    """Backtest-compatibility verification of a user-authored strategy.
+
+    Consumed only by the dedicated `strategy_verify` queue/worker. The task itself never
+    executes user code: it spawns the resource-limited sandbox child process.
+    """
+    import asyncio
+    from app.services.user_strategy_service import run_verification_in_worker
+
+    return asyncio.run(run_verification_in_worker(str(verification_id)))
+
+
 def _record_sandbox_terminal(job_id, status, message):
     import asyncio
     import logging

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { Check, Pencil, Plus, RefreshCw, Save, X } from "lucide-react";
 import { toast } from "sonner";
 
@@ -28,6 +28,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { AIFeatureComparison } from "@/components/admin/pricing/AIFeatureComparison";
+import { FeatureAccessMatrix } from "@/components/admin/FeatureAccessMatrix";
 
 type BillingPeriod = AdminPricingPlan["billing_period"];
 
@@ -46,11 +48,59 @@ type PlanFormState = {
   ai_screener_access: boolean;
   priority_support: boolean;
   dedicated_account_manager: boolean;
+  // Entitlements; null = not set (backend falls back to the central plan default for the code).
+  brokers_access: boolean | null;
+  alerts_access: boolean | null;
+  live_trading_access: boolean | null;
+  strategy_requests_access: boolean | null;
+  max_custom_strategies: number | null;
+  monthly_strategy_requests: number | null;
+  max_broker_connections: number | null;
+  max_active_alerts: number | null;
+  max_concurrent_backtests: number | null;
+  support_ai_access: boolean | null;
+  support_ai_daily_messages: number | null;
+  backtest_ai_analysis_access: boolean | null;
+  monthly_backtest_ai_analyses: number | null;
+  monthly_support_ai_messages: number | null;
+  funded_backtest_access: boolean | null;
+  daily_funded_backtests: number | null;
+  max_concurrent_funded_backtests: number | null;
+  max_funded_date_range_days: number | null;
+  report_level: "basic" | "standard" | "advanced" | null;
+  support_level: "standard" | "priority" | "dedicated" | null;
   is_active: boolean;
 };
 
+const ENTITLEMENT_NUMBER_FIELDS: Array<{ key: "max_custom_strategies" | "monthly_strategy_requests" | "max_broker_connections" | "max_active_alerts" | "max_concurrent_backtests" | "support_ai_daily_messages" | "monthly_support_ai_messages" | "monthly_backtest_ai_analyses" | "daily_funded_backtests" | "max_concurrent_funded_backtests" | "max_funded_date_range_days"; label: string; min: number; placeholder?: string }> = [
+  { key: "max_custom_strategies", label: "Active Custom Strategies", min: 0 },
+  { key: "monthly_strategy_requests", label: "Strategy Requests / Month", min: 0 },
+  { key: "max_broker_connections", label: "Broker Connections", min: 0 },
+  { key: "max_active_alerts", label: "Active Alerts", min: 0 },
+  { key: "max_concurrent_backtests", label: "Concurrent Backtests", min: 1 },
+  { key: "support_ai_daily_messages", label: "Support AI Messages / Day", min: 0 },
+  { key: "monthly_support_ai_messages", label: "Support AI Messages / Month", min: 0 },
+  { key: "monthly_backtest_ai_analyses", label: "Monthly AI Analysis Limit", min: 0 },
+  // AC-3: 0 (or empty) = no funded-specific limit; standard backtest limits are separate.
+  { key: "daily_funded_backtests", label: "Funded Backtests / Day (0 = no limit)", min: 0, placeholder: "0 = no limit" },
+  { key: "max_concurrent_funded_backtests", label: "Concurrent Funded Backtests (0 = no limit)", min: 0, placeholder: "0 = no limit" },
+  { key: "max_funded_date_range_days", label: "Funded Date Range Days (0 = no limit)", min: 0, placeholder: "0 = no limit" },
+];
+
+const ENTITLEMENT_BOOL_FIELDS: Array<{ key: "brokers_access" | "alerts_access" | "live_trading_access" | "strategy_requests_access" | "support_ai_access" | "backtest_ai_analysis_access" | "funded_backtest_access"; label: string }> = [
+  { key: "brokers_access", label: "Brokers" },
+  { key: "alerts_access", label: "Alerts" },
+  { key: "live_trading_access", label: "Live Trading" },
+  { key: "strategy_requests_access", label: "Strategy Requests" },
+  { key: "support_ai_access", label: "Support AI" },
+  { key: "backtest_ai_analysis_access", label: "AI Backtest Analysis Access" },
+  { key: "funded_backtest_access", label: "Funded Backtesting" },
+];
+
 const PLAN_PRESETS: Array<{ label: string; code: string; billing_period: BillingPeriod }> = [
   { label: "FREE / NONE", code: "FREE", billing_period: "NONE" },
+  { label: "BASIC / MONTHLY", code: "BASIC", billing_period: "MONTHLY" },
+  { label: "BASIC / YEARLY", code: "BASIC", billing_period: "YEARLY" },
   { label: "PRO / MONTHLY", code: "PRO", billing_period: "MONTHLY" },
   { label: "PRO / YEARLY", code: "PRO", billing_period: "YEARLY" },
   { label: "PREMIUM / MONTHLY", code: "PREMIUM", billing_period: "MONTHLY" },
@@ -74,12 +124,33 @@ const emptyForm = (): PlanFormState => ({
   ai_screener_access: false,
   priority_support: false,
   dedicated_account_manager: false,
+  brokers_access: null,
+  alerts_access: null,
+  live_trading_access: null,
+  strategy_requests_access: null,
+  max_custom_strategies: null,
+  monthly_strategy_requests: null,
+  max_broker_connections: null,
+  max_active_alerts: null,
+  max_concurrent_backtests: null,
+  support_ai_access: null,
+  support_ai_daily_messages: null,
+  backtest_ai_analysis_access: null,
+  monthly_backtest_ai_analyses: null,
+  monthly_support_ai_messages: null,
+  funded_backtest_access: null,
+  daily_funded_backtests: null,
+  max_concurrent_funded_backtests: null,
+  max_funded_date_range_days: null,
+  report_level: null,
+  support_level: null,
   is_active: true,
 });
 
 const planSortOrder = (code: string): number => {
   const normalized = String(code || "").toUpperCase();
   if (normalized === "FREE") return 1;
+  if (normalized === "BASIC") return 1.5;
   if (normalized === "PRO") return 2;
   if (normalized === "PREMIUM") return 3;
   if (normalized === "ULTIMATE") return 4;
@@ -109,6 +180,26 @@ const toFormState = (plan: AdminPricingPlan): PlanFormState => ({
   ai_screener_access: !!plan.ai_screener_access,
   priority_support: !!plan.priority_support,
   dedicated_account_manager: !!plan.dedicated_account_manager,
+  brokers_access: plan.brokers_access ?? null,
+  alerts_access: plan.alerts_access ?? null,
+  live_trading_access: plan.live_trading_access ?? null,
+  strategy_requests_access: plan.strategy_requests_access ?? null,
+  max_custom_strategies: plan.max_custom_strategies ?? null,
+  monthly_strategy_requests: plan.monthly_strategy_requests ?? null,
+  max_broker_connections: plan.max_broker_connections ?? null,
+  max_active_alerts: plan.max_active_alerts ?? null,
+  max_concurrent_backtests: plan.max_concurrent_backtests ?? null,
+  support_ai_access: plan.support_ai_access ?? null,
+  support_ai_daily_messages: plan.support_ai_daily_messages ?? null,
+  backtest_ai_analysis_access: plan.backtest_ai_analysis_access ?? null,
+  monthly_backtest_ai_analyses: plan.monthly_backtest_ai_analyses ?? null,
+  monthly_support_ai_messages: plan.monthly_support_ai_messages ?? null,
+  funded_backtest_access: plan.funded_backtest_access ?? null,
+  daily_funded_backtests: plan.daily_funded_backtests ?? null,
+  max_concurrent_funded_backtests: plan.max_concurrent_funded_backtests ?? null,
+  max_funded_date_range_days: plan.max_funded_date_range_days ?? null,
+  report_level: plan.report_level ?? null,
+  support_level: plan.support_level ?? null,
   is_active: !!plan.is_active,
 });
 
@@ -127,8 +218,94 @@ const toPayload = (form: PlanFormState): AdminPricingPlanPayload => ({
   ai_screener_access: !!form.ai_screener_access,
   priority_support: !!form.priority_support,
   dedicated_account_manager: !!form.dedicated_account_manager,
+  // Only send entitlements that are set, so untouched keys keep their stored/default value.
+  ...Object.fromEntries(
+    ENTITLEMENT_BOOL_FIELDS.filter(({ key }) => form[key] !== null).map(({ key }) => [key, !!form[key]]),
+  ),
+  ...Object.fromEntries(
+    ENTITLEMENT_NUMBER_FIELDS.filter(({ key }) => form[key] !== null).map(({ key, min }) => [
+      key,
+      Math.max(min, Math.floor(Number(form[key] || 0))),
+    ]),
+  ),
+  ...(form.report_level ? { report_level: form.report_level } : {}),
+  ...(form.support_level ? { support_level: form.support_level } : {}),
   is_active: !!form.is_active,
 });
+
+const renderEntitlementFields = (
+  form: PlanFormState,
+  setField: <K extends keyof PlanFormState>(key: K, value: PlanFormState[K]) => void,
+) => (
+  <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+    <div className="md:col-span-2 xl:col-span-4 text-xs text-muted-foreground">
+      Entitlements and limits (enforced server-side). Admin feature restrictions always override the plan; credits never grant features.
+    </div>
+    {ENTITLEMENT_BOOL_FIELDS.map(({ key, label }) => (
+      <div key={key} className="flex items-center gap-2 rounded-xl border border-border/50 bg-card/20 px-3 py-2">
+        <Checkbox checked={!!form[key]} onCheckedChange={(checked) => setField(key, !!checked)} />
+        <span className="text-sm text-foreground">{label}</span>
+      </div>
+    ))}
+    {ENTITLEMENT_NUMBER_FIELDS.map(({ key, label, min, placeholder }) => (
+      <div key={key} className="space-y-1.5">
+        <Label>{label}</Label>
+        <Input
+          type="number"
+          min={min}
+          value={form[key] ?? ""}
+          placeholder={placeholder || "Plan default"}
+          onChange={(e) => setField(key, e.target.value === "" ? null : Number(e.target.value))}
+          className="rounded-xl border-border/50 bg-card/20 text-foreground"
+        />
+      </div>
+    ))}
+    <div className="space-y-1.5">
+      <Label>Reports</Label>
+      <Select value={form.report_level ?? ""} onValueChange={(value) => setField("report_level", value as PlanFormState["report_level"])}>
+        <SelectTrigger className="rounded-xl border-border/50 bg-card/20 text-foreground">
+          <SelectValue placeholder="Plan default" />
+        </SelectTrigger>
+        <SelectContent className="border-border/50 bg-card text-foreground">
+          <SelectItem value="basic">Basic</SelectItem>
+          <SelectItem value="standard">Standard</SelectItem>
+          <SelectItem value="advanced">Advanced</SelectItem>
+        </SelectContent>
+      </Select>
+    </div>
+    <div className="space-y-1.5">
+      <Label>Support Level</Label>
+      <Select value={form.support_level ?? ""} onValueChange={(value) => setField("support_level", value as PlanFormState["support_level"])}>
+        <SelectTrigger className="rounded-xl border-border/50 bg-card/20 text-foreground">
+          <SelectValue placeholder="Plan default" />
+        </SelectTrigger>
+        <SelectContent className="border-border/50 bg-card text-foreground">
+          <SelectItem value="standard">Standard</SelectItem>
+          <SelectItem value="priority">Priority</SelectItem>
+          <SelectItem value="dedicated">Dedicated account manager</SelectItem>
+        </SelectContent>
+      </Select>
+    </div>
+  </div>
+);
+
+const entitlementSummary = (plan: AdminPricingPlan) => {
+  const parts = [
+    plan.brokers_access ? `Brokers ${plan.max_broker_connections ?? "—"}` : "No brokers",
+    plan.alerts_access ? `Alerts ${plan.max_active_alerts ?? "—"}` : "No alerts",
+    plan.live_trading_access ? "Live" : "No live",
+    `Strategies ${plan.max_custom_strategies ?? "—"}`,
+    `Requests ${plan.monthly_strategy_requests ?? 0}/mo`,
+    `Concurrent ${plan.max_concurrent_backtests ?? "—"}`,
+    plan.support_ai_access ? `Support AI ${plan.support_ai_daily_messages ?? "—"}/day` : "No support AI",
+    plan.backtest_ai_analysis_access ? `Backtest AI ${plan.monthly_backtest_ai_analyses ?? "—"}/mo` : "No backtest AI",
+    plan.funded_backtest_access === false
+      ? "No funded backtests"
+      : `Funded ${plan.daily_funded_backtests ? `${plan.daily_funded_backtests}/day` : "no daily cap"}${plan.max_concurrent_funded_backtests ? `, ${plan.max_concurrent_funded_backtests} concurrent` : ""}${plan.max_funded_date_range_days ? `, ${plan.max_funded_date_range_days}d range` : ""}`,
+    `Support ${plan.support_level ?? "standard"}`,
+  ];
+  return parts.join(" · ");
+};
 
 export default function AdminPricingPage() {
   const [plans, setPlans] = useState<AdminPricingPlan[]>([]);
@@ -348,14 +525,14 @@ export default function AdminPricingPage() {
 
       <div className="flex items-center gap-2 rounded-xl border border-border/50 bg-card/20 px-3 py-2">
         <Checkbox checked={form.export_results} onCheckedChange={(checked) => setField("export_results", !!checked)} />
-        <span className="text-sm text-foreground">Export Results</span>
+        <span className="text-sm text-foreground">Export Results <span className="text-xs text-muted-foreground">(Excel/PDF/CSV exports)</span></span>
       </div>
       <div className="flex items-center gap-2 rounded-xl border border-border/50 bg-card/20 px-3 py-2">
         <Checkbox
           checked={form.advanced_strategies}
           onCheckedChange={(checked) => setField("advanced_strategies", !!checked)}
         />
-        <span className="text-sm text-foreground">Advanced Strategies</span>
+        <span className="text-sm text-foreground">Advanced Strategies <span className="text-xs text-muted-foreground">(display only, not enforced)</span></span>
       </div>
       <div className="flex items-center gap-2 rounded-xl border border-border/50 bg-card/20 px-3 py-2">
         <Checkbox
@@ -375,6 +552,7 @@ export default function AdminPricingPage() {
         />
         <span className="text-sm text-foreground">Dedicated Account Manager</span>
       </div>
+      <div className="md:col-span-2 xl:col-span-4">{renderEntitlementFields(form, setField)}</div>
     </div>
   );
 
@@ -476,6 +654,9 @@ export default function AdminPricingPage() {
         </Card>
       </div>
 
+      {!loading ? <AIFeatureComparison plans={plans} /> : null}
+      {!loading ? <FeatureAccessMatrix /> : null}
+
       <Card className="rounded-xl border border-border/50 bg-card/30 shadow-xl backdrop-blur-xl">
         <CardHeader>
           <CardTitle className="text-foreground">Pricing Plans Table</CardTitle>
@@ -509,6 +690,7 @@ export default function AdminPricingPage() {
                     <TableHead className="text-center">AI Screener Access</TableHead>
                     <TableHead className="text-center">Priority Support</TableHead>
                     <TableHead className="text-center">Dedicated Account Manager</TableHead>
+                    <TableHead>Entitlements</TableHead>
                     <TableHead>Summary</TableHead>
                     <TableHead>Active Status</TableHead>
                     <TableHead className="w-[220px]">Actions</TableHead>
@@ -522,7 +704,8 @@ export default function AdminPricingPage() {
                     const isSaving = savingId === plan.id;
 
                     return (
-                      <TableRow key={plan.id} className="border-border/40 hover:bg-card/40">
+                      <Fragment key={plan.id}>
+                      <TableRow className="border-border/40 hover:bg-card/40">
                         <TableCell>
                           {isEditing ? (
                             <Input
@@ -565,7 +748,16 @@ export default function AdminPricingPage() {
                               className="h-9 rounded-xl border-border/50 bg-card/20 text-foreground"
                             />
                           ) : (
-                            <span className="text-foreground">${Number(plan.price_usd || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })}</span>
+                            <div>
+                              <span className="text-foreground">${Number(plan.price_usd || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })}</span>
+                              {plan.annual_pricing?.warning ? (
+                                <div className="mt-1 max-w-[220px] text-[11px] leading-snug text-amber-400" title={plan.annual_pricing.warning}>
+                                  Not cheaper than 12× monthly. Recommended ${plan.annual_pricing.recommended_yearly_usd.toFixed(2)}
+                                </div>
+                              ) : plan.annual_pricing ? (
+                                <div className="mt-1 text-[11px] text-emerald-400">{plan.annual_pricing.discount_pct}% vs monthly</div>
+                              ) : null}
+                            </div>
                           )}
                         </TableCell>
 
@@ -682,6 +874,14 @@ export default function AdminPricingPage() {
 
                         <TableCell>
                           {isEditing ? (
+                            <span className="text-xs text-muted-foreground">Edit below ↓</span>
+                          ) : (
+                            <span className="block max-w-[320px] text-xs text-muted-foreground">{entitlementSummary(plan)}</span>
+                          )}
+                        </TableCell>
+
+                        <TableCell>
+                          {isEditing ? (
                             <Input
                               value={row.summary}
                               onChange={(e) => updateDraft("summary", e.target.value)}
@@ -756,6 +956,14 @@ export default function AdminPricingPage() {
                           </div>
                         </TableCell>
                       </TableRow>
+                      {isEditing && editingDraft ? (
+                        <TableRow className="border-border/40 bg-card/30 hover:bg-card/30">
+                          <TableCell colSpan={16} className="p-4">
+                            {renderEntitlementFields(editingDraft, updateDraft)}
+                          </TableCell>
+                        </TableRow>
+                      ) : null}
+                      </Fragment>
                     );
                   })}
                 </TableBody>

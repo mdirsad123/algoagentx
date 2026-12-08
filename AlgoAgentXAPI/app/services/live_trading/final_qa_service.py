@@ -16,6 +16,7 @@ from ..live.order_preview_service import build_live_order_preview
 from ..live.paper_broker import fill_market_order
 from ..live.pnl_service import to_decimal
 from ..live.position_service import open_position
+from ..live.trading_safety import check_new_order_gate
 from .readiness_service import build_live_deployment_readiness
 
 
@@ -221,6 +222,9 @@ async def run_demo_micro_order_test(db: AsyncSession, deployment: StrategyDeploy
         raise ValueError("Demo micro order test is allowed only for DEMO deployments.")
     if not deployment.broker_account_id:
         raise ValueError("DEMO micro order requires a connected demo broker account.")
+    gate = await check_new_order_gate(db)
+    if not gate.allowed:
+        raise ValueError(gate.reason)
     broker = (await db.execute(select(BrokerAccount).where(BrokerAccount.id == deployment.broker_account_id))).scalar_one_or_none()
     if broker is None or broker.status != "CONNECTED":
         raise ValueError("DEMO micro order requires broker status CONNECTED.")

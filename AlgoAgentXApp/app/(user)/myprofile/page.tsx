@@ -6,6 +6,7 @@ import { useUser } from "@/contexts/user-context";
 import axiosInstance from "@/lib/axios";
 import { toast } from "sonner";
 import Cookies from "js-cookie";
+import { logout } from "@/lib/auth/session";
 import { useRouter } from "next/navigation";
 import { formatDateIST } from "@/lib/timezone";
 
@@ -113,19 +114,9 @@ export default function MyProfilePage() {
   };
 
   // Logout function
-  const handleLogout = () => {
-    // Remove all authentication data
-    Cookies.remove("accessToken");
-    Cookies.remove("loggedinuserid");
-    Cookies.remove("loggedinusername");
-    Cookies.remove("loggedinuserfullname");
-    Cookies.remove("loggedinuserroleid");
-    Cookies.remove("loggedinuseremail");
-    Cookies.remove("loggedinuserrole");
-
-    if (typeof window !== 'undefined') {
-      localStorage.removeItem('access_token');
-    }
+  const handleLogout = async () => {
+    // Revokes the session on the server and clears the HttpOnly cookie and local data.
+    await logout();
 
     toast.success("Logged out successfully");
     router.push('/auth/login');
@@ -140,7 +131,7 @@ export default function MyProfilePage() {
   if (loading) {
     return (
       <div className="flex items-center justify-center min-h-[400px]">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600"></div>
+        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-brand-violet"></div>
       </div>
     );
   }
@@ -151,7 +142,7 @@ export default function MyProfilePage() {
         <div className="text-gray-500">Failed to load profile data</div>
         <button 
           onClick={fetchProfile}
-          className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors"
+          className="px-4 py-2 bg-brand-purple text-white rounded-lg hover:bg-brand-violet transition-colors"
         >
           Try Again
         </button>
@@ -164,12 +155,12 @@ export default function MyProfilePage() {
 
   return (
     <div className="p-6 max-w-4xl mx-auto">
-      <div className="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700">
+      <div className="bg-white dark:bg-navy-800 rounded-xl shadow-sm border border-gray-200 dark:border-white/10">
         
         {/* Header */}
-        <div className="px-6 py-4 border-b border-gray-200 dark:border-gray-700">
+        <div className="px-6 py-4 border-b border-gray-200 dark:border-white/10">
           <h1 className="text-2xl font-bold text-gray-900 dark:text-white">My Profile</h1>
-          <p className="text-gray-600 dark:text-gray-400 mt-1">Manage your account settings and preferences</p>
+          <p className="text-gray-600 dark:text-ink-muted mt-1">Manage your account settings and preferences</p>
         </div>
 
         {/* Profile Content */}
@@ -178,7 +169,7 @@ export default function MyProfilePage() {
             
             {/* Avatar */}
             <div className="flex-shrink-0">
-              <div className="w-20 h-20 rounded-full bg-gradient-to-br from-blue-400 to-blue-600 flex items-center justify-center">
+              <div className="w-20 h-20 rounded-full bg-gradient-to-br from-brand-purple to-brand-violet flex items-center justify-center">
                 <span className="text-white font-bold text-2xl">{avatarLetter}</span>
               </div>
             </div>
@@ -191,7 +182,7 @@ export default function MyProfilePage() {
                 
                 {/* Name Field */}
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+                  <label className="block text-sm font-medium text-gray-700 dark:text-ink-secondary mb-2">
                     <User className="w-4 h-4 inline mr-2" />
                     Full Name
                   </label>
@@ -201,7 +192,7 @@ export default function MyProfilePage() {
                         type="text"
                         value={editedName}
                         onChange={(e) => setEditedName(e.target.value)}
-                        className="flex-1 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                        className="flex-1 px-3 py-2 border border-gray-300 dark:border-white/15 rounded-lg bg-white dark:bg-navy-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-brand-lavender focus:border-transparent"
                         placeholder="Enter your full name"
                       />
                       <button
@@ -223,12 +214,12 @@ export default function MyProfilePage() {
                     </div>
                   ) : (
                     <div className="flex items-center gap-2">
-                      <span className="px-3 py-2 bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg text-gray-900 dark:text-white flex-1">
+                      <span className="px-3 py-2 bg-gray-50 dark:bg-navy-700 border border-gray-200 dark:border-white/15 rounded-lg text-gray-900 dark:text-white flex-1">
                         {displayName}
                       </span>
                       <button
                         onClick={() => setIsEditing(true)}
-                        className="px-3 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors"
+                        className="px-3 py-2 bg-brand-purple text-white rounded-lg hover:bg-brand-violet transition-colors"
                       >
                         <Edit2 className="w-4 h-4" />
                       </button>
@@ -238,7 +229,7 @@ export default function MyProfilePage() {
 
                 {/* Email */}
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+                  <label className="block text-sm font-medium text-gray-700 dark:text-ink-secondary mb-2">
                     <Mail className="w-4 h-4 inline mr-2" />
                     Email Address
                   </label>
@@ -246,13 +237,13 @@ export default function MyProfilePage() {
                     type="email"
                     value={profile.email}
                     disabled
-                    className="w-full px-3 py-2 bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg text-gray-500 dark:text-gray-400 cursor-not-allowed"
+                    className="w-full px-3 py-2 bg-gray-50 dark:bg-navy-700 border border-gray-200 dark:border-white/15 rounded-lg text-gray-500 dark:text-ink-muted cursor-not-allowed"
                   />
                 </div>
 
                 {/* Role */}
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+                  <label className="block text-sm font-medium text-gray-700 dark:text-ink-secondary mb-2">
                     <Shield className="w-4 h-4 inline mr-2" />
                     Role
                   </label>
@@ -260,25 +251,25 @@ export default function MyProfilePage() {
                     type="text"
                     value={profile.role}
                     disabled
-                    className="w-full px-3 py-2 bg-gray-50 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg text-gray-500 dark:text-gray-400 cursor-not-allowed"
+                    className="w-full px-3 py-2 bg-gray-50 dark:bg-navy-700 border border-gray-200 dark:border-white/15 rounded-lg text-gray-500 dark:text-ink-muted cursor-not-allowed"
                   />
                 </div>
 
                 {/* Plan */}
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+                  <label className="block text-sm font-medium text-gray-700 dark:text-ink-secondary mb-2">
                     Plan
                   </label>
                   <div className="flex items-center gap-2">
                     <span className={`px-3 py-1 rounded-full text-sm font-medium ${
                       profile.plan === "Pro" ? "bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-400" :
                       profile.plan === "Trial" ? "bg-yellow-100 text-yellow-800 dark:bg-yellow-900/30 dark:text-yellow-400" :
-                      "bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-300"
+                      "bg-gray-100 text-gray-800 dark:bg-navy-700 dark:text-ink-secondary"
                     }`}>
                       {profile.plan || "Free"}
                     </span>
                     {profile.credits !== undefined && (
-                      <span className="text-sm text-gray-600 dark:text-gray-400">
+                      <span className="text-sm text-gray-600 dark:text-ink-muted">
                         {profile.credits} credits
                       </span>
                     )}
@@ -288,12 +279,12 @@ export default function MyProfilePage() {
               </div>
 
               {/* Account Details */}
-              <div className="border-t border-gray-200 dark:border-gray-700 pt-6">
+              <div className="border-t border-gray-200 dark:border-white/10 pt-6">
                 <h3 className="text-lg font-semibold text-gray-900 dark:text-white mb-4">Account Information</h3>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   
                   <div>
-                    <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                    <label className="block text-sm font-medium text-gray-700 dark:text-ink-secondary mb-1">
                       <Calendar className="w-4 h-4 inline mr-2" />
                       Member Since
                     </label>
@@ -304,7 +295,7 @@ export default function MyProfilePage() {
 
                   {profile.last_login && (
                     <div>
-                      <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                      <label className="block text-sm font-medium text-gray-700 dark:text-ink-secondary mb-1">
                         Last Login
                       </label>
                       <span className="text-gray-900 dark:text-white">
@@ -317,7 +308,7 @@ export default function MyProfilePage() {
               </div>
 
               {/* Actions */}
-              <div className="border-t border-gray-200 dark:border-gray-700 pt-6">
+              <div className="border-t border-gray-200 dark:border-white/10 pt-6">
                 <div className="flex gap-4">
                   <button
                     onClick={handleLogout}

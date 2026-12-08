@@ -27,3 +27,11 @@ tests/local_debug/
 AlgoAgentXMT5Agent/.venv/
 # MT5 Agent token config runs on the Windows MT5 host, never in the API image.
 AlgoAgentXMT5Agent/config.json
+
+# Secrets and archives never enter images
+*.env
+*.zip
+*.pem
+*.key
+*.p12
+*.pfx

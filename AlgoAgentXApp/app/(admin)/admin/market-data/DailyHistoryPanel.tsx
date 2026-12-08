@@ -21,6 +21,7 @@ export function DailyHistoryPanel({ catalog, view }: { catalog: AdminMarketDataC
   const [configs, setConfigs] = useState<MarketHistoryConfig[]>([]);
   const [configPage, setConfigPage] = useState(1);
   const [configTotal, setConfigTotal] = useState(0);
+  const [showArchived, setShowArchived] = useState(false);
   const [runs, setRuns] = useState<MarketHistoryRun[]>([]);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -64,14 +65,16 @@ export function DailyHistoryPanel({ catalog, view }: { catalog: AdminMarketDataC
     try {
       const [meta, acct, cfg, history] = await Promise.all([
         marketHistoryApi.overview(), marketHistoryApi.accounts(accountPage, search),
-        marketHistoryApi.configs(configPage), marketHistoryApi.runs(1),
+        marketHistoryApi.configs(configPage, showArchived), marketHistoryApi.runs(1),
       ]);
       setOverview(meta); setAccounts(acct.items); setAccountTotal(acct.total);
       setConfigs(cfg.items); setConfigTotal(cfg.total); setRuns(history.items);
     } catch (e) {
       toast.error(String(errorText(e)));
     } finally { setLoading(false); }
-  }, [accountPage, configPage, search]);
+  }, [accountPage, configPage, search, showArchived]);
+  const scheduleLabel = `${overview?.local_time || "00:00"} ${overview?.timezone === "Asia/Kolkata" || !overview?.timezone ? "IST" : overview.timezone}`;
+  const activeConfigs = useMemo(() => configs.filter(c => !c.is_archived), [configs]);
 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
@@ -149,14 +152,14 @@ export function DailyHistoryPanel({ catalog, view }: { catalog: AdminMarketDataC
         </div>}
       </div>
       <div className="text-xs text-muted-foreground">MT5, TradeLocker and other account connection forms remain available under the existing Brokers page. Use that page to connect them, then choose their accounts in Automatic Daily Sync here. The current connection flow and credentials remain unchanged.</div>
-      <a href="/brokers" className="inline-block text-sm text-primary underline">Open full Broker Connections</a>
+      <a href="/brokers" className="inline-block text-sm text-violet-300 underline">Open full Broker Connections</a>
     </div>
   );
 
   return <div className="space-y-5">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <div><h3 className="text-base font-semibold">Automatic Daily Sync</h3>
-        <p className="text-xs text-muted-foreground">One batch at 03:00 IST, cTrader first. Source-isolated historical candles; no live trading worker changes.</p></div>
+        <p className="text-xs text-muted-foreground">One batch daily at {scheduleLabel} for Auto Fetch feeds only. Source-isolated historical candles; no live trading worker changes.</p></div>
       <Button variant="outline" onClick={() => void load()} disabled={loading}>{loading ? "Loading…" : "Refresh Status"}</Button>
     </div>
     <div className="grid gap-3 md:grid-cols-3 text-sm">
@@ -164,7 +167,12 @@ export function DailyHistoryPanel({ catalog, view }: { catalog: AdminMarketDataC
       <div className="rounded-xl border border-border/60 p-3"><p className="text-xs text-muted-foreground">Next scheduled</p><b>{overview?.next_scheduled_at ? formatDateTimeIST(overview.next_scheduled_at) : "—"}</b></div>
       <div className="rounded-xl border border-border/60 p-3"><p className="text-xs text-muted-foreground">Enabled feeds</p><b>{overview?.enabled_count || 0} / {overview?.config_count || 0}</b></div>
     </div>
-    {!overview?.feature_enabled && <p className="rounded-lg border border-amber-500/30 p-3 text-xs text-amber-200">Automatic 03:00 scheduling is OFF. Set MARKET_DATA_DAILY_SYNC_ENABLED=true on the dedicated scheduler/worker after applying SQL. Explicit Run Now remains available.</p>}
+    {(Boolean(overview?.failed_count) || Boolean(overview?.stale_run_count) || Boolean(overview?.paused_inactive_count)) && <div className="flex flex-wrap gap-3 rounded-lg border border-red-500/30 p-3 text-xs text-red-200">
+      {Boolean(overview?.failed_count) && <span>{overview?.failed_count} feed(s) in a failed state (see Last status / error below)</span>}
+      {Boolean(overview?.stale_run_count) && <span>{overview?.stale_run_count} run(s) stuck beyond the {overview?.run_lease_hours ?? 6}h lease; Run Now on that feed closes them as RUN_LEASE_EXPIRED and starts a fresh run</span>}
+      {Boolean(overview?.paused_inactive_count) && <span className="text-amber-200">{overview?.paused_inactive_count} Auto Fetch feed(s) paused because the instrument is inactive in Market Master</span>}
+    </div>}
+    {!overview?.feature_enabled && <p className="rounded-lg border border-amber-500/30 p-3 text-xs text-amber-200">Automatic {scheduleLabel} scheduling is OFF. Set MARKET_DATA_DAILY_SYNC_ENABLED=true on the dedicated scheduler/worker after applying SQL. Explicit Run Now remains available.</p>}
     <form onSubmit={e => {e.preventDefault(); void doAction(async () => {
       if (!accountId || !subId || !instrumentId || !symbol.trim()) throw new Error("Account, trading subaccount, instrument and verified broker symbol are required");
       const data = await marketHistoryApi.create({ broker_account_id: accountId, subaccount_id: subId,
@@ -206,7 +214,7 @@ export function DailyHistoryPanel({ catalog, view }: { catalog: AdminMarketDataC
       <h4 className="text-sm font-semibold">Manual cTrader / TradeLocker date-range fetch</h4>
       <p className="text-xs text-muted-foreground">Preserves the existing MT5 manual tab. For cloud brokers, historical candles are fetched into their isolated feed through the same low-priority history worker (up to 120 days per job). For older years, run additional date ranges.</p>
       <div className="grid gap-3 md:grid-cols-3">
-        <HistorySelect value={manualFeedId} onChange={setManualFeedId} placeholder="Select configured feed" options={configs.map(c => ({value:c.id,label:`${c.provider} / ${c.broker_symbol} / ${c.timeframe} / •••${c.subaccount_id.slice(-4)}`}))} />
+        <HistorySelect value={manualFeedId} onChange={setManualFeedId} placeholder="Select configured feed" options={activeConfigs.map(c => ({value:c.id,label:`${c.provider} / ${c.broker_symbol} / ${c.timeframe} / •••${c.subaccount_id.slice(-4)}`}))} />
         <label className="text-xs text-muted-foreground">From (UTC)<input type="date" required className={`${field} mt-1`} value={manualFrom} onChange={e => setManualFrom(e.target.value)} /></label>
         <label className="text-xs text-muted-foreground">To (inclusive, UTC)<input type="date" required className={`${field} mt-1`} value={manualTo} onChange={e => setManualTo(e.target.value)} /></label>
       </div>
@@ -218,10 +226,27 @@ export function DailyHistoryPanel({ catalog, view }: { catalog: AdminMarketDataC
       <Button type="submit" disabled={busy || !manualFeedId || !manualFrom || !manualTo}>Fetch & Save Range</Button></div>
     </form>
     <p className="rounded-lg border border-border/60 bg-background/20 p-3 text-xs text-muted-foreground"><b className="text-foreground">Primary</b> chooses the ONE broker source allowed to fill absent backtest timestamps. On an existing MT5 dataset, click <b>Publish Missing</b> and explicitly approve mixing the sources. Existing MT5 prices are NEVER overwritten. Previously imported source candles and future daily imports can then fill missing canonical timestamps; all new published timestamps are audited.</p>
+    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+      <span className="text-muted-foreground">{showArchived ? `Showing active and archived feeds (${overview?.archived_count ?? 0} archived)` : `Showing active feeds${overview?.archived_count ? ` • ${overview.archived_count} archived hidden` : ""}`}</span>
+      <label className="flex items-center gap-2"><input type="checkbox" aria-label="Show archived feeds" checked={showArchived} onChange={e => {setShowArchived(e.target.checked); setConfigPage(1);}} /> Show Archived</label>
+    </div>
     <div className="overflow-x-auto rounded-xl border border-border/60">
       <table className="w-full min-w-[1540px] text-left text-xs">
         <thead className="border-b border-border/60 bg-background/20"><tr>{["Broker / Account", "Instrument / Symbol", "Timeframe", "Stored candles", "Last source candle / UTC grid target", "Result", "Primary", "Auto Fetch", "Actions"].map(x => <th className="p-3" key={x}>{x}</th>)}</tr></thead>
-        <tbody>{configs.map(c => <tr className="border-b border-border/40" key={c.id}>
+        <tbody>{configs.map(c => c.is_archived ? <tr className="border-b border-border/40 opacity-60" key={c.id}>
+          <td className="p-3">{c.provider}<div className="text-muted-foreground">•••{c.subaccount_id.slice(-4)}</div></td>
+          <td className="p-3">{catalog.instruments.find(x => x.id === c.instrument_id)?.symbol || c.instrument_id}<div className="text-muted-foreground">{c.broker_symbol}</div></td>
+          <td className="p-3">{c.timeframe}</td>
+          <td className="p-3"><b>{Number(c.source_count ?? 0).toLocaleString()}</b><div className="text-muted-foreground">Preserved</div></td>
+          <td className="p-3">{c.last_candle ? formatDateTimeIST(c.last_candle) : "—"}</td>
+          <td className="p-3"><span className="rounded border border-amber-500/40 px-1.5 py-0.5 text-amber-200">ARCHIVED</span></td>
+          <td className="p-3">—</td>
+          <td className="p-3">Off</td>
+          <td className="p-3"><div className="flex gap-2">
+            <Button size="sm" variant="outline" disabled={verifyingId === c.id} onClick={() => void verifyData(c.id)}>{verifyingId === c.id ? "Checking…" : "Verify Stored Data"}</Button>
+            <Button size="sm" variant="outline" disabled={busy} title="Return this feed to the active list with Auto Fetch OFF and publishing approval OFF" onClick={() => {if (window.confirm(`Restore ${c.provider} ${c.broker_symbol} ${c.timeframe}?\n\nIt returns with Auto Fetch OFF, as Secondary, with publishing approval OFF. Stored candles are unchanged.`)) void doAction(() => marketHistoryApi.restore(c.id), "Feed restored (Auto Fetch OFF)");}}>Restore</Button>
+          </div></td>
+        </tr> : <tr className="border-b border-border/40" key={c.id}>
           <td className="p-3">{c.provider}<div className="text-muted-foreground">•••{c.subaccount_id.slice(-4)}</div></td>
           <td className="p-3">{catalog.instruments.find(x => x.id === c.instrument_id)?.symbol || c.instrument_id}<div className="text-muted-foreground">{c.broker_symbol}</div></td>
           <td className="p-3">{c.timeframe}</td>
@@ -240,13 +265,13 @@ export function DailyHistoryPanel({ catalog, view }: { catalog: AdminMarketDataC
                 void doAction(async () => { const r = await marketHistoryApi.primary(c.id); toast.info(r.note); }, "Primary selected");
             }}>Primary</Button>}
             <Button size="sm" variant="ghost" disabled={busy} onClick={() => {if (window.confirm("Disable automatic fetching? The feed remains listed, with candles and history retained.")) void doAction(() => marketHistoryApi.disable(c.id), "Feed disabled");}}>Disable</Button>
-            <Button size="sm" variant="outline" disabled={busy} title="Remove this row from schedule and active list, but keep historical candles and run audit" onClick={() => {if (window.confirm(`DELETE ${c.provider} ${c.broker_symbol} ${c.timeframe} from scheduled configurations?\n\nStored candles and all audit records will be preserved. This cannot run while a job is queued or running.`)) void doAction(() => marketHistoryApi.archive(c.id), "Schedule configuration deleted; stored candles preserved");}}>Delete</Button>
+            <Button size="sm" variant="outline" disabled={busy || ["QUEUED", "RUNNING"].includes(c.last_status)} title="Archive: remove from schedule and the active list. Stored candles and run audit are kept; restore any time via Show Archived." onClick={() => {if (window.confirm(`Archive ${c.provider} ${c.broker_symbol} ${c.timeframe}?\n\nIt stops auto-fetching and is hidden from the active list. Stored candles and all audit records are preserved, and you can Restore it from "Show Archived". Not allowed while a job is queued or running.`)) void doAction(() => marketHistoryApi.archive(c.id), "Feed archived; stored candles preserved");}}>Archive</Button>
           </div></td>
         </tr>)}</tbody>
       </table>
-      {configs.length === 0 && <p className="p-5 text-xs text-muted-foreground">No configured feeds yet. Select an account, trading subaccount, instrument and timeframe above.</p>}
+      {configs.length === 0 && <p className="p-5 text-xs text-muted-foreground">{showArchived ? "No feeds found." : "No active feeds."} Select an account, trading subaccount, instrument and timeframe above.</p>}
     </div>
-    {verification && <section aria-label="Saved broker candle verification" className="space-y-3 rounded-xl border border-emerald-400/35 bg-[#241444]/55 p-4 text-sm">
+    {verification && <section aria-label="Saved broker candle verification" className="space-y-3 rounded-xl border border-emerald-400/35 bg-navy-800/55 p-4 text-sm">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div><h4 className="font-semibold">Verified PostgreSQL storage • {verification.provider} {verification.broker_symbol} {verification.timeframe}</h4>
           <p className="mt-1 text-xs text-violet-200">Read-only inspection. Primary/secondary settings do not automatically copy candles into the legacy backtest table.</p></div>
@@ -275,7 +300,7 @@ export function DailyHistoryPanel({ catalog, view }: { catalog: AdminMarketDataC
         </table>
       </div>
     </section>}
-    {editingConfig && <div className="rounded-xl border border-violet-400/40 bg-[#241444]/45 p-4 space-y-3">
+    {editingConfig && <div className="rounded-xl border border-violet-400/40 bg-navy-800/45 p-4 space-y-3">
       <h4 className="text-sm font-semibold">Fix broker symbol • {editingConfig.provider} / •••{editingConfig.subaccount_id.slice(-4)}</h4>
       <p className="text-xs text-violet-200">Saved: {editingConfig.broker_symbol}. Choose the exact symbol from this account. Existing candles cannot be relabeled or mixed with another broker source.</p>
       <BrokerSymbolPicker accountId={editingConfig.broker_account_id} subId={editingConfig.subaccount_id} provider={editingConfig.provider}
@@ -294,6 +319,6 @@ export function DailyHistoryPanel({ catalog, view }: { catalog: AdminMarketDataC
     <div className="space-y-2"><h4 className="text-sm font-semibold">Recent daily/manual sync runs</h4>
       <div className="overflow-x-auto rounded-xl border border-border/60"><table className="w-full min-w-[650px] text-left text-xs"><thead><tr>{["Started", "Status", "Fetched", "Inserted", "Published from new sync", "Invalid", "Last after"].map(x => <th className="p-3" key={x}>{x}</th>)}</tr></thead><tbody>{runs.map(r => <tr className="border-t border-border/40" key={r.id}><td className="p-3">{formatDateTimeIST(r.started_at)}</td><td className="p-3">{r.status} {r.error || ""}</td><td className="p-3">{r.fetched}</td><td className="p-3">{r.inserted}</td><td className="p-3">{r.updated ?? 0}</td><td className="p-3">{r.invalid}</td><td className="p-3">{formatDateTimeIST(r.last_after)}</td></tr>)}</tbody></table></div>
     </div>
-    <p className="text-xs text-muted-foreground">*The UTC grid target is not a market-hours calendar. Primary + Publish Missing allows explicitly approved insert-only mixing of historical broker sources; existing canonical OHLCV never changes on overlap. To repair gaps missing from the source feed itself, use the manual cTrader/TradeLocker date-range fetch, then republish. Delete archives a configuration and retains source candles/audit.</p>
+    <p className="text-xs text-muted-foreground">*The UTC grid target is not a market-hours calendar. Primary + Publish Missing allows explicitly approved insert-only mixing of historical broker sources; existing canonical OHLCV never changes on overlap. To repair gaps missing from the source feed itself, use the manual cTrader/TradeLocker date-range fetch, then republish. Archive hides a configuration and stops its schedule but retains source candles/audit; Restore brings it back with Auto Fetch OFF.</p>
   </div>;
 }

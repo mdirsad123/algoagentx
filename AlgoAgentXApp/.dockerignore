@@ -15,3 +15,11 @@ yarn-error.log*
 .DS_Store
 *.tsbuildinfo
 *.log
+
+# Secrets and archives never enter images
+*.env
+*.zip
+*.pem
+*.key
+*.p12
+*.pfx

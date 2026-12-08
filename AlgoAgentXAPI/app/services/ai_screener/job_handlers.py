@@ -18,6 +18,10 @@ from ...schemas.screener import ScreenerNewsCreate, ScreenerAnnouncementsCreate
 logger = logging.getLogger(__name__)
 
 
+class AIScreenerError(Exception):
+    """An AI Screener refresh job failed."""
+
+
 class AIScreenerJobService:
     """Service for handling AI Screener background jobs"""
     
@@ -45,7 +49,7 @@ class AIScreenerJobService:
         job_id = str(uuid4())
 
         # Create job record in JobStatus table
-        from ..db.models import JobStatus
+        from ...db.models import JobStatus
         job = JobStatus(
             id=job_id,
             user_id=user_id,
@@ -104,7 +108,7 @@ class AIScreenerJobService:
             try:
                 logger.info(f"Submitting AI Screener job {job_id} to Celery with Redis backend")
                 # Import tasks here to avoid circular imports
-                from ..tasks import run_ai_screener_news_task, run_ai_screener_announcements_task
+                from ...tasks import run_ai_screener_news_task, run_ai_screener_announcements_task
                 
                 if job_type == "ai_screener_news_refresh":
                     run_ai_screener_news_task.delay(job_id, user_id, job_data)
@@ -234,10 +238,8 @@ class AIScreenerJobService:
                     )
 
                     # Fetch news for symbol
-                    news_items = await news_fetcher.fetch_news_for_symbol(
-                        symbol=symbol,
-                        top_n=job_data.get("top_n", 10),
-                        sources=settings.ai_screener_sources.split(",")
+                    news_items = await news_fetcher.fetch_and_normalize_news(
+                        [symbol], limit=job_data.get("top_n", 10)
                     )
 
                     if news_items:
@@ -312,9 +314,8 @@ class AIScreenerJobService:
                     )
 
                     # Fetch announcements for symbol
-                    announcements = await announcements_fetcher.fetch_announcements_for_symbol(
-                        symbol=symbol,
-                        top_n=job_data.get("top_n", 10)
+                    announcements = await announcements_fetcher.fetch_and_normalize_announcements(
+                        [symbol], limit=job_data.get("top_n", 10)
                     )
 
                     if announcements:
@@ -365,7 +366,7 @@ class AIScreenerJobService:
         Returns:
             True if retry was initiated, False otherwise
         """
-        from ..db.models import JobStatus
+        from ...db.models import JobStatus
         
         result = await db.execute(
             select(JobStatus).where(
@@ -421,7 +422,7 @@ class AIScreenerJobService:
         result_data: Optional[Dict] = None
     ) -> None:
         """Update job status in database with proper error handling."""
-        from ..db.models import JobStatus
+        from ...db.models import JobStatus
         
         update_data = {
             "status": status,
@@ -449,7 +450,7 @@ class AIScreenerJobService:
     @staticmethod
     async def _get_job_started_at(db: AsyncSession, job_id: str) -> Optional[datetime]:
         """Check if job has been started."""
-        from ..db.models import JobStatus
+        from ...db.models import JobStatus
         
         result = await db.execute(
             select(JobStatus.started_at).where(JobStatus.id == job_id)
@@ -464,12 +465,12 @@ def _handle_job_failure(task_self, job_id: str, user_id: str, exc: Exception) ->
     """Handle AI Screener job failure with retry logic."""
     try:
         # Get current retry count
-        from ..db.session import get_db_session
+        from ...db.session import get_db_session
         import asyncio
         
         async def get_retry_info():
             async with get_db_session() as db:
-                from ..db.models import JobStatus
+                from ...db.models import JobStatus
                 result = await db.execute(
                     select(JobStatus.retry_count, JobStatus.max_retries)
                     .where(JobStatus.id == job_id)

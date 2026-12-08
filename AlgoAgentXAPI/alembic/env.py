@@ -1,3 +1,5 @@
+import os
+import sys
 from logging.config import fileConfig
 
 from sqlalchemy import engine_from_config
@@ -18,6 +20,7 @@ if config.config_file_name is not None:
 # This is critical - without this, alembic won't detect any models
 try:
     import app.db.models.users
+    import app.db.models.user_feature_access
     import app.db.models.strategies
     import app.db.models.instruments
     import app.db.models.market_data
@@ -84,6 +87,35 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+PROD_LIKE_ENVIRONMENTS = {"production", "prod", "staging"}
+DEV_LIKE_ENVIRONMENTS = {"development", "dev", "local", "test"}
+
+
+def _guard_database_target(url: str, environment: str | None) -> None:
+    """Print the migration target (never the password) and refuse a dev/prod mismatch.
+
+    A development environment must never migrate the production database, and a production
+    environment must never migrate a development database. There is deliberately no bypass flag.
+    """
+    from sqlalchemy.engine import make_url
+
+    target = make_url(url)
+    host = str(target.host or "")
+    database = str(target.database or "")
+    env = str(environment or "").strip().lower()
+    print(
+        f"[alembic] target environment={env or 'unknown'} host={host}:{target.port or ''} "
+        f"database={database} user={target.username}",
+        file=sys.stderr,
+    )
+    prod_target = host == "postgres_prod" or database.endswith("_prod")
+    dev_target = host == "postgres_dev" or database.endswith("_dev")
+    if env in DEV_LIKE_ENVIRONMENTS and prod_target:
+        raise SystemExit(f"[alembic] REFUSED: environment '{env}' points at production database '{database}' on '{host}'.")
+    if env in PROD_LIKE_ENVIRONMENTS and dev_target:
+        raise SystemExit(f"[alembic] REFUSED: environment '{env}' points at development database '{database}' on '{host}'.")
+
+
 def run_migrations_online() -> None:
     """Run migrations in 'online' mode.
 
@@ -99,6 +131,7 @@ def run_migrations_online() -> None:
     from app.core.config import settings
     # Convert async URL to sync for migrations
     sync_url = settings.database_url.replace("postgresql+asyncpg://", "postgresql://")
+    _guard_database_target(sync_url, os.getenv("ENVIRONMENT") or os.getenv("ENV") or settings.env)
     configuration["sqlalchemy.url"] = sync_url
 
     connectable = engine_from_config(
@@ -106,6 +139,29 @@ def run_migrations_online() -> None:
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
     )
+
+    def ensure_version_table_width(connection):
+        """Revision ids here exceed Alembic's default varchar(32) (production uses 64).
+
+        Create the version table with room for them, or widen a narrow one. Never shrinks or
+        drops anything; a no-op on databases that are already correct.
+        """
+        if connection.dialect.name != "postgresql":
+            return
+        from sqlalchemy import text
+
+        length = connection.execute(text(
+            "SELECT character_maximum_length FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'alembic_version' AND column_name = 'version_num'"
+        )).scalar()
+        if length is None:
+            connection.execute(text(
+                "CREATE TABLE IF NOT EXISTS alembic_version ("
+                "version_num varchar(64) NOT NULL, CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num))"
+            ))
+        elif length < 64:
+            connection.execute(text("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE varchar(64)"))
+        connection.commit()
 
     def do_migrations(connection):
         # Configure context with SQLite-specific options if needed
@@ -125,6 +181,7 @@ def run_migrations_online() -> None:
             context.run_migrations()
 
     with connectable.connect() as connection:
+        ensure_version_table_width(connection)
         do_migrations(connection)
 
 

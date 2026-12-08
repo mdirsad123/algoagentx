@@ -10,7 +10,7 @@ const LoadingSkeleton = React.forwardRef<HTMLDivElement, LoadingSkeletonProps>(
     <div
       ref={ref}
       className={cn(
-        "animate-pulse rounded-xl bg-gray-200 dark:bg-gray-800",
+        "animate-pulse rounded-xl bg-gray-200 dark:bg-navy-800",
         className
       )}
       {...props}

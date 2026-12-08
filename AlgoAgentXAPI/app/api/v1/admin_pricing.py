@@ -9,32 +9,48 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core.dependencies import get_admin_user, get_db
 from ...db.models import Plan, User
+from ...services.subscriptions.entitlements import plan_rank, resolve_plan_features
 from ...utils.api_response import success_response
 
 router = APIRouter()
 
-DEFAULT_FEATURES: dict[str, Any] = {
-    "summary": "",
-    "daily_backtests": 0,
-    "daily_ai_screener_runs": 0,
-    "max_date_range_days": 0,
-    "export_results": False,
-    "advanced_strategies": False,
-    "ai_screener_access": False,
-    "priority_support": False,
-    "dedicated_account_manager": False,
-}
+# Annual discount policy: yearly price = 10 x monthly ("two months free").
+ANNUAL_PRICE_MONTHS = 10
 
+# Every structured plan setting editable in Admin Pricing Master. Values missing from a stored
+# plan fall back to the central plan defaults (services/subscriptions/entitlements.py).
 STRUCTURED_FEATURE_KEYS = {
     "summary",
     "daily_backtests",
     "daily_ai_screener_runs",
     "max_date_range_days",
+    "max_custom_strategies",
+    "monthly_strategy_requests",
+    "strategy_requests_access",
+    "brokers_access",
+    "alerts_access",
+    "live_trading_access",
+    "report_level",
+    "max_broker_connections",
+    "max_active_alerts",
+    "max_concurrent_backtests",
+    "support_level",
     "export_results",
     "advanced_strategies",
     "ai_screener_access",
     "priority_support",
     "dedicated_account_manager",
+    # AI features are controlled independently of each other and of AI Screener.
+    "support_ai_access",
+    "support_ai_daily_messages",
+    "backtest_ai_analysis_access",
+    "monthly_backtest_ai_analyses",
+    "monthly_support_ai_messages",
+    "funded_backtest_access",
+    # AC-3 funded-backtest limits (0 = no funded-specific limit).
+    "daily_funded_backtests",
+    "max_concurrent_funded_backtests",
+    "max_funded_date_range_days",
 }
 
 
@@ -92,19 +108,9 @@ def _to_bool(value: Any, default: bool = False) -> bool:
     return default
 
 
-def _extract_structured_features(features: dict[str, Any] | None) -> dict[str, Any]:
-    source = features or {}
-    return {
-        "summary": str(source.get("summary") or "").strip(),
-        "daily_backtests": max(0, _to_int(source.get("daily_backtests"), default=0)),
-        "daily_ai_screener_runs": max(0, _to_int(source.get("daily_ai_screener_runs"), default=0)),
-        "max_date_range_days": max(0, _to_int(source.get("max_date_range_days"), default=0)),
-        "export_results": _to_bool(source.get("export_results"), default=False),
-        "advanced_strategies": _to_bool(source.get("advanced_strategies"), default=False),
-        "ai_screener_access": _to_bool(source.get("ai_screener_access"), default=False),
-        "priority_support": _to_bool(source.get("priority_support"), default=False),
-        "dedicated_account_manager": _to_bool(source.get("dedicated_account_manager"), default=False),
-    }
+def _extract_structured_features(features: dict[str, Any] | None, plan_code: str = "FREE") -> dict[str, Any]:
+    resolved = resolve_plan_features(plan_code, features or {})
+    return {key: resolved.get(key) for key in STRUCTURED_FEATURE_KEYS}
 
 
 class PlanCreateRequest(BaseModel):
@@ -123,6 +129,27 @@ class PlanCreateRequest(BaseModel):
     ai_screener_access: bool = False
     priority_support: bool = False
     dedicated_account_manager: bool = False
+
+    max_custom_strategies: Optional[int] = Field(default=None, ge=0, le=10000)
+    monthly_strategy_requests: Optional[int] = Field(default=None, ge=0, le=1000)
+    strategy_requests_access: Optional[bool] = None
+    brokers_access: Optional[bool] = None
+    alerts_access: Optional[bool] = None
+    live_trading_access: Optional[bool] = None
+    report_level: Optional[str] = Field(default=None, pattern="^(basic|standard|advanced)$")
+    max_broker_connections: Optional[int] = Field(default=None, ge=0, le=1000)
+    max_active_alerts: Optional[int] = Field(default=None, ge=0, le=10000)
+    max_concurrent_backtests: Optional[int] = Field(default=None, ge=1, le=50)
+    support_level: Optional[str] = Field(default=None, pattern="^(standard|priority|dedicated)$")
+    support_ai_access: Optional[bool] = None
+    support_ai_daily_messages: Optional[int] = Field(default=None, ge=0, le=10000)
+    backtest_ai_analysis_access: Optional[bool] = None
+    monthly_backtest_ai_analyses: Optional[int] = Field(default=None, ge=0, le=10000)
+    monthly_support_ai_messages: Optional[int] = Field(default=None, ge=0, le=100000)
+    funded_backtest_access: Optional[bool] = None
+    daily_funded_backtests: Optional[int] = Field(default=None, ge=0, le=10000)
+    max_concurrent_funded_backtests: Optional[int] = Field(default=None, ge=0, le=50)
+    max_funded_date_range_days: Optional[int] = Field(default=None, ge=0, le=36500)
 
     features: Optional[dict[str, Any]] = None
     is_active: bool = True
@@ -155,6 +182,27 @@ class PlanUpdateRequest(BaseModel):
     priority_support: Optional[bool] = None
     dedicated_account_manager: Optional[bool] = None
 
+    max_custom_strategies: Optional[int] = Field(default=None, ge=0, le=10000)
+    monthly_strategy_requests: Optional[int] = Field(default=None, ge=0, le=1000)
+    strategy_requests_access: Optional[bool] = None
+    brokers_access: Optional[bool] = None
+    alerts_access: Optional[bool] = None
+    live_trading_access: Optional[bool] = None
+    report_level: Optional[str] = Field(default=None, pattern="^(basic|standard|advanced)$")
+    max_broker_connections: Optional[int] = Field(default=None, ge=0, le=1000)
+    max_active_alerts: Optional[int] = Field(default=None, ge=0, le=10000)
+    max_concurrent_backtests: Optional[int] = Field(default=None, ge=1, le=50)
+    support_level: Optional[str] = Field(default=None, pattern="^(standard|priority|dedicated)$")
+    support_ai_access: Optional[bool] = None
+    support_ai_daily_messages: Optional[int] = Field(default=None, ge=0, le=10000)
+    backtest_ai_analysis_access: Optional[bool] = None
+    monthly_backtest_ai_analyses: Optional[int] = Field(default=None, ge=0, le=10000)
+    monthly_support_ai_messages: Optional[int] = Field(default=None, ge=0, le=100000)
+    funded_backtest_access: Optional[bool] = None
+    daily_funded_backtests: Optional[int] = Field(default=None, ge=0, le=10000)
+    max_concurrent_funded_backtests: Optional[int] = Field(default=None, ge=0, le=50)
+    max_funded_date_range_days: Optional[int] = Field(default=None, ge=0, le=36500)
+
     features: Optional[dict[str, Any]] = None
     is_active: Optional[bool] = None
 
@@ -178,64 +226,75 @@ def _build_features_payload(
     request_payload: PlanCreateRequest | PlanUpdateRequest,
     fields_set: set[str],
     existing_features: dict[str, Any] | None,
-    force_all_structured_fields: bool,
+    plan_code: str,
 ) -> dict[str, Any]:
-    features: dict[str, Any] = dict(existing_features or {})
+    """Apply only the fields the admin actually sent; never invent values for untouched keys.
 
+    Untouched keys keep their stored value (or stay absent and fall back to the central plan
+    defaults when read), so editing one field cannot silently change another entitlement.
+    """
+    features: dict[str, Any] = dict(existing_features or {})
     if request_payload.features is not None:
         features.update(request_payload.features)
-
-    structured_fields: dict[str, Any] = {
-        "summary": request_payload.summary,
-        "daily_backtests": request_payload.daily_backtests,
-        "daily_ai_screener_runs": request_payload.daily_ai_screener_runs,
-        "max_date_range_days": request_payload.max_date_range_days,
-        "export_results": request_payload.export_results,
-        "advanced_strategies": request_payload.advanced_strategies,
-        "ai_screener_access": request_payload.ai_screener_access,
-        "priority_support": request_payload.priority_support,
-        "dedicated_account_manager": request_payload.dedicated_account_manager,
-    }
-
-    for key, value in structured_fields.items():
-        if force_all_structured_fields or key in fields_set:
-            if value is None:
-                continue
-            features[key] = value
-
-    if not features:
-        features.update(DEFAULT_FEATURES)
-
-    normalized_structured = _extract_structured_features(features)
-    for key, value in normalized_structured.items():
-        features[key] = value
-
+    for key in STRUCTURED_FEATURE_KEYS:
+        if key in fields_set:
+            value = getattr(request_payload, key, None)
+            if value is not None:
+                features[key] = value.strip() if isinstance(value, str) else value
+    # Keep the legacy aliases in step so older readers see the same limits.
+    if "daily_backtests" in features:
+        features["backtests_per_day"] = features["daily_backtests"]
+    if "daily_ai_screener_runs" in features:
+        features["ai_runs_per_day"] = features["daily_ai_screener_runs"]
     return features
 
 
 def _serialize_plan(plan: Plan) -> dict[str, Any]:
     features = plan.features or {}
-    structured = _extract_structured_features(features)
+    code = str(plan.code or "").upper()
+    structured = _extract_structured_features(features, code)
     return {
         "id": str(plan.id),
-        "code": str(plan.code or "").upper(),
+        "code": code,
         "billing_period": _normalize_billing_period(str(plan.billing_period or "")),
         "price_usd": _price_usd_from_plan(plan),
         "price_inr": int(plan.price_inr or 0),
         "included_credits": int(plan.included_credits or 0),
-        "summary": structured["summary"],
-        "daily_backtests": structured["daily_backtests"],
-        "daily_ai_screener_runs": structured["daily_ai_screener_runs"],
-        "max_date_range_days": structured["max_date_range_days"],
-        "export_results": structured["export_results"],
-        "advanced_strategies": structured["advanced_strategies"],
-        "ai_screener_access": structured["ai_screener_access"],
-        "priority_support": structured["priority_support"],
-        "dedicated_account_manager": structured["dedicated_account_manager"],
+        **structured,
         "features": features,
         "is_active": bool(plan.is_active),
         "created_at": plan.created_at.isoformat() if getattr(plan, "created_at", None) else None,
     }
+
+
+def _annual_pricing_checks(items: list[dict[str, Any]]) -> None:
+    """Annotate YEARLY plans with their discount versus 12 monthly payments (read-only check).
+
+    Pricing policy: yearly = 10 x monthly ("two months free"). Prices are never changed here;
+    a yearly price at or above 12 monthly payments is flagged for an admin to correct.
+    """
+    monthly = {item["code"]: item for item in items if item["billing_period"] == "MONTHLY"}
+    for item in items:
+        if item["billing_period"] != "YEARLY":
+            continue
+        month = monthly.get(item["code"])
+        if not month or float(month.get("price_usd") or 0) <= 0:
+            item["annual_pricing"] = None
+            continue
+        twelve = round(float(month["price_usd"]) * 12, 2)
+        yearly = float(item.get("price_usd") or 0)
+        discount_pct = round((1 - yearly / twelve) * 100, 1) if twelve else 0.0
+        item["annual_pricing"] = {
+            "monthly_price_usd": float(month["price_usd"]),
+            "twelve_month_total_usd": twelve,
+            "recommended_yearly_usd": round(float(month["price_usd"]) * ANNUAL_PRICE_MONTHS, 2),
+            "discount_pct": discount_pct,
+            "is_consistent": yearly > 0 and yearly < twelve,
+            "warning": None if yearly < twelve else (
+                f"Yearly price ${yearly:.2f} is not cheaper than 12 monthly payments (${twelve:.2f}). "
+                f"Policy is {ANNUAL_PRICE_MONTHS} x monthly = ${float(month['price_usd']) * ANNUAL_PRICE_MONTHS:.2f}."
+            ),
+        }
 
 
 def _validate_plan_combo(code: str, billing_period: str) -> None:
@@ -253,6 +312,8 @@ async def list_pricing_plans(
 ):
     result = await db.execute(select(Plan).order_by(func.upper(Plan.code).asc(), func.upper(Plan.billing_period).asc()))
     items = [_serialize_plan(plan) for plan in result.scalars().all()]
+    _annual_pricing_checks(items)
+    items.sort(key=lambda item: (plan_rank(item["code"]), item["billing_period"]))
     return success_response(items)
 
 
@@ -282,7 +343,7 @@ async def create_pricing_plan(
         request_payload=payload,
         fields_set=set(payload.model_fields_set),
         existing_features=None,
-        force_all_structured_fields=False,
+        plan_code=payload.code,
     )
 
     plan = Plan(
@@ -348,7 +409,7 @@ async def update_pricing_plan(
             request_payload=payload,
             fields_set=fields_set,
             existing_features=plan.features,
-            force_all_structured_fields=False,
+            plan_code=next_code,
         )
 
     if payload.is_active is not None:
@@ -357,3 +418,15 @@ async def update_pricing_plan(
     await db.commit()
     await db.refresh(plan)
     return success_response(_serialize_plan(plan), message="Plan updated successfully")
+
+
+@router.post("/subscriptions/lifecycle-sweep")
+async def run_lifecycle_sweep(
+    dry_run: bool = True,
+    _current_admin: User = Depends(get_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Run the subscription expiry/reminder/entitlement sweep now. Defaults to a dry run."""
+    from ...services.subscriptions.expiry import run_subscription_lifecycle_sweep
+
+    return success_response(await run_subscription_lifecycle_sweep(db, dry_run=dry_run))

@@ -95,6 +95,10 @@ class BacktestRunRequest(BaseModel):
     advanced_filters: Optional[BacktestAdvancedFilters] = None
     runtime_config: Optional[dict[str, Any]] = None
     strategy_preset_id: Optional[str] = None
+    # Optional version token for user-authored strategies (the verified content hash the
+    # user selected). Only used to reject a run when the strategy changed since selection;
+    # the executed version is always pinned server-side from the database.
+    strategy_version: Optional[str] = Field(default=None, max_length=64)
 
     @field_validator("start_date", "end_date", mode="before")
     @classmethod
@@ -110,6 +114,9 @@ class BacktestCostPreviewRequest(BaseModel):
     end_date: date
     capital: Optional[Decimal] = None
     advanced_filters: Optional[BacktestAdvancedFilters] = None
+    # Optional: when it carries a ``costs`` section the preview validates the trading
+    # costs (settings + effective dataset price basis) exactly as Run will.
+    runtime_config: Optional[dict[str, Any]] = None
 
     @field_validator("start_date", "end_date", mode="before")
     @classmethod

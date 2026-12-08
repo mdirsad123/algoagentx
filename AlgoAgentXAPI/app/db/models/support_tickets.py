@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -38,7 +38,7 @@ class SupportTicket(Base):
     assigned_admin_id = Column(PGUUID(as_uuid=True), ForeignKey("users.id"), nullable=True, index=True)
     last_reply_by = Column(String(20), nullable=False, default="user", server_default="user")
     last_reply_at = Column(DateTime(timezone=True), nullable=True)
-    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
     closed_at = Column(DateTime(timezone=True), nullable=True)
 
@@ -57,6 +57,8 @@ class SupportTicketMessage(Base):
     sender_role = Column(String(20), nullable=False, default="user", server_default="user")
     message = Column(Text, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (Index("ix_support_ticket_messages_ticket_role_created", "ticket_id", "sender_role", "created_at"),)
 
     ticket = relationship("SupportTicket", back_populates="messages")
     sender = relationship("User", foreign_keys=[sender_id], back_populates="support_messages")
@@ -94,3 +96,50 @@ class SupportTicketReply(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     user = relationship("User", back_populates="support_replies")
+
+
+class SupportTicketInternalNote(Base):
+    """Private admin note on a ticket. NEVER returned by user-facing endpoints.
+
+    Deliberately a separate table: the user ticket view returns every row of
+    support_ticket_messages, so notes must not live there.
+    """
+
+    __tablename__ = "support_ticket_internal_notes"
+
+    id = Column(PGUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    ticket_id = Column(PGUUID(as_uuid=True), ForeignKey("support_tickets.id", ondelete="CASCADE"), nullable=False, index=True)
+    author_id = Column(PGUUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    body = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class SupportTicketEventType:
+    CREATED = "created"
+    USER_REPLY = "user_reply"
+    ADMIN_REPLY = "admin_reply"
+    STATUS_CHANGED = "status_changed"
+    PRIORITY_CHANGED = "priority_changed"
+    CATEGORY_CHANGED = "category_changed"
+    ASSIGNED = "assigned"
+    UNASSIGNED = "unassigned"
+    NOTE_ADDED = "note_added"
+    CLOSED_BY_USER = "closed_by_user"
+    REOPENED = "reopened"
+
+
+class SupportTicketEvent(Base):
+    """Append-only ticket activity history (admin-only view). Values are short labels/ids, never message text."""
+
+    __tablename__ = "support_ticket_events"
+
+    id = Column(PGUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    ticket_id = Column(PGUUID(as_uuid=True), ForeignKey("support_tickets.id", ondelete="CASCADE"), nullable=False, index=True)
+    actor_id = Column(PGUUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    actor_role = Column(String(20), nullable=False, default="system", server_default="system")
+    event_type = Column(String(40), nullable=False)
+    from_value = Column(String(120), nullable=True)
+    to_value = Column(String(120), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (Index("ix_support_ticket_events_type_created", "event_type", "created_at"),)
