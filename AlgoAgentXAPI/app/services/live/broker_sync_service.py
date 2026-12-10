@@ -849,6 +849,20 @@ async def sync_copy_target_positions(db: AsyncSession, deployment: StrategyDeplo
     return {"provider_code": provider_code, "positions_count": len(positions), **copy_order_result, **result}
 
 
+async def _record_funded_account_snapshot(db: AsyncSession, deployment: StrategyDeployment, broker_account_id: Any,
+                                          account_info: dict[str, Any] | None, now: datetime, source: str) -> dict[str, Any] | None:
+    """FUNDED deployments only: feed this sync's verified balance/equity to the account-level
+    funded state (savepoint inside this transaction; never raises). STANDARD is untouched."""
+    if str(getattr(deployment, "account_policy_type", "STANDARD") or "STANDARD").upper() != "FUNDED":
+        return None
+    if not (isinstance(account_info, dict) and account_info.get("connected")):
+        return None
+    from .funded_account_state_service import record_broker_snapshot_safely
+    result = await record_broker_snapshot_safely(db, broker_account_id=broker_account_id, info=account_info,
+                                                 observed_at=now, source=source)
+    return {"outcome": result.outcome, "state_version": result.state_version, "status": result.status, "reason": result.reason}
+
+
 async def sync_deployment_broker_state(db: AsyncSession, deployment_id: UUID | str) -> dict[str, Any]:
     deployment = (await db.execute(select(StrategyDeployment).where(StrategyDeployment.id == deployment_id))).scalar_one_or_none()
     if deployment is None:
@@ -866,6 +880,10 @@ async def sync_deployment_broker_state(db: AsyncSession, deployment_id: UUID | s
     positions: list[dict[str, Any]] = []
     warnings: list[str] = []
     account_info: dict[str, Any] | None = None
+    # Funded exposure (Phase 1D): the broker's ACTIVE orders, before final-history rows are added.
+    active_orders: list[dict[str, Any]] = []
+    active_orders_ok = hasattr(adapter, "get_orders")
+    history_rows: list[dict[str, Any]] = []  # TradeLocker /ordersHistory rows (final by API definition)
 
     # Always refresh account financial state as part of broker sync. Funded live
     # trading requires fresh balance + equity and must never rely on deployment
@@ -940,9 +958,12 @@ async def sync_deployment_broker_state(db: AsyncSession, deployment_id: UUID | s
             # pending, but the independently verified positions can still sync.
             warnings.append(f'TradeLocker active orders unavailable; outstanding orders remain unconfirmed: {exc}')
             orders = []
+            active_orders_ok = False
         if orders and isinstance(orders[0], dict) and orders[0].get("success") is False:
             warnings.append(str(orders[0].get("message") or "Broker orders fetch failed"))
             orders = []
+            active_orders_ok = False
+        active_orders = list(orders)
         if provider_code == "TRADELOCKER" and hasattr(adapter, "get_order_history"):
             # Final market-order fills disappear from /orders. Only fetch
             # recent final history for locally unconfirmed broker order IDs;
@@ -956,7 +977,8 @@ async def sync_deployment_broker_state(db: AsyncSession, deployment_id: UUID | s
             ))).scalars().all()
             if pending_ids:
                 try:
-                    orders.extend(await adapter.get_order_history(pending_ids))
+                    history_rows = list(await adapter.get_order_history(pending_ids) or [])
+                    orders.extend(history_rows)
                 except Exception as exc:
                     warnings.append(f"TradeLocker order history not available; outstanding orders remain unconfirmed: {exc}")
     if provider_code != 'TRADELOCKER' and hasattr(adapter, "get_positions"):
@@ -987,6 +1009,15 @@ async def sync_deployment_broker_state(db: AsyncSession, deployment_id: UUID | s
     deployment.live_sync_error_count = 0
     deployment.live_sync_last_error = None
     deployment.last_heartbeat_at = now
+    funded_account_state = await _record_funded_account_snapshot(
+        db, deployment, broker.id, account_info, now, "DEPLOYMENT_SYNC")
+    funded_exposure = None
+    if str(getattr(deployment, "account_policy_type", "STANDARD") or "STANDARD").upper() == "FUNDED":
+        from .funded_broker_exposure import sync_funded_exposure_safely
+        funded_exposure = await sync_funded_exposure_safely(
+            db, deployment=deployment, provider_code=provider_code, positions=positions, orders=active_orders,
+            orders_ok=active_orders_ok, observed_at=now, adapter=adapter, source="DEPLOYMENT_SYNC",
+            history_rows=history_rows)
     funded_guard = None
     if str(getattr(deployment, "account_policy_type", "STANDARD") or "STANDARD").upper() == "FUNDED":
         try:
@@ -1003,7 +1034,9 @@ async def sync_deployment_broker_state(db: AsyncSession, deployment_id: UUID | s
         "BROKER_STATE_SYNCED" if not warnings else "BROKER_SYNC_WARNING",
         f"{provider_code} broker sync completed" if not warnings else f"{provider_code} broker sync completed with warnings",
         "INFO" if not warnings else "WARNING",
-        {"provider_code": provider_code, "orders_count": len(orders), "positions_count": len(positions), "warnings": warnings, "account_info": _safe_payload(account_info or {}), "funded_guard": funded_guard, **order_result, **position_result},
+        {"provider_code": provider_code, "orders_count": len(orders), "positions_count": len(positions), "warnings": warnings, "account_info": _safe_payload(account_info or {}), "funded_guard": funded_guard, **order_result, **position_result,
+         **({"funded_account_state": funded_account_state} if funded_account_state is not None else {}),
+         **({"funded_exposure": _safe_payload(funded_exposure)} if funded_exposure is not None else {})},
     )
     await db.commit()
     return {
@@ -1177,6 +1210,12 @@ async def sync_ctrader_deployment_via_gateway(
     deployment.live_sync_error_count = 0
     deployment.live_sync_last_error = None
     deployment.last_heartbeat_at = now
+    await _record_funded_account_snapshot(db, deployment, broker.id, account_info, now, "CTRADER_GATEWAY_SYNC")
+    if str(getattr(deployment, "account_policy_type", "STANDARD") or "STANDARD").upper() == "FUNDED":
+        from .funded_broker_exposure import sync_funded_exposure_safely
+        await sync_funded_exposure_safely(
+            db, deployment=deployment, provider_code="CTRADER", positions=positions, orders=orders,
+            orders_ok=True, observed_at=now, source="CTRADER_GATEWAY_SYNC")
 
     funded_guard = None
     if str(getattr(deployment, "account_policy_type", "STANDARD") or "STANDARD").upper() == "FUNDED":

@@ -201,6 +201,22 @@ class BrokerAccountOut(LiveBaseModel):
     last_connected_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
+    # Read-only display view: verified broker balance/equity/day P&L with snapshot time and freshness
+    # (same view Live Trading uses). Display only; never used for sizing.
+    financial: Optional[dict[str, Any]] = None
+    funded_daily: Optional[dict[str, Any]] = None
+
+    @model_validator(mode="after")
+    def _fill_financial(self):
+        if self.financial is None:
+            from app.services.live.account_snapshot_service import account_financial_view
+            meta = self.metadata_json if isinstance(self.metadata_json, dict) else {}
+            last = meta.get("last_test") if isinstance(meta.get("last_test"), dict) else (self.last_connection_result or {})
+            try:
+                self.financial = account_financial_view(self.broker_code or self.broker_name, meta, last if isinstance(last, dict) else {})
+            except Exception:
+                self.financial = None
+        return self
 
 
 class StrategyDeploymentCreate(LiveBaseModel):
@@ -436,6 +452,15 @@ class FundedRiskPlanUpdate(LiveBaseModel):
 
 class FundedPhaseAdvanceRequest(LiveBaseModel):
     broker_account_id: Optional[UUID] = None
+    confirm: bool = False
+
+
+class FundedOfficialPassConfirmRequest(LiveBaseModel):
+    confirm: bool = False
+    note: Optional[str] = None
+
+
+class FundedPhaseTransitionRequest(LiveBaseModel):
     confirm: bool = False
 
 
@@ -749,3 +774,33 @@ class RunStrategyOnceOut(LiveBaseModel):
     order_status: Optional[str] = None
     error_message: Optional[str] = None
     symbol: Optional[str] = None
+
+
+class FundedCopyFollowersUpdate(LiveBaseModel):
+    """Funded V1 Phase 5: the complete list of FUNDED follower deployments for a FUNDED source."""
+    target_deployment_ids: list[UUID] = Field(default_factory=list, max_length=20)
+
+
+class FundedFollowerSpec(LiveBaseModel):
+    """One new FUNDED follower configured from Settings (its own account, profile, phase and risk)."""
+    broker_account_id: UUID
+    funded_profile_id: UUID
+    funded_phase_number: Optional[int] = None
+    funded_attach_mode: str = "NEW_OR_RESET_ACCOUNT"
+    funded_fixed_risk_pct: Decimal
+    funded_safety_buffer_pct: Decimal = Decimal("0.05")
+    funded_configured_max_risk_pct: Optional[Decimal] = None
+
+    @field_validator("funded_attach_mode")
+    @classmethod
+    def validate_attach_mode(cls, value: str):
+        value = _upper(value)
+        if value not in FUNDED_ATTACH_MODES:
+            raise ValueError(f"Invalid funded_attach_mode. Allowed: {sorted(FUNDED_ATTACH_MODES)}")
+        return value
+
+
+class FundedFollowersApply(LiveBaseModel):
+    """Kept existing follower deployments plus new followers to create through the normal workflow."""
+    keep_deployment_ids: list[UUID] = Field(default_factory=list, max_length=20)
+    new_followers: list[FundedFollowerSpec] = Field(default_factory=list, max_length=10)

@@ -1110,6 +1110,85 @@ async def _execute_upstox_close(db: AsyncSession, deployment: StrategyDeployment
     return order
 
 
+def _funded_risk_pct(funded_decision, funded_budget):
+    """Preview sizes by percent of broker balance: scale the guard's percent to the reserved cap."""
+    if funded_decision is None:
+        return None
+    pct = funded_decision.effective_risk_pct
+    base = to_decimal(funded_decision.effective_risk_amount, "0")
+    if funded_budget is None or funded_budget.risk_cap is None or pct is None or base <= 0:
+        return pct
+    if funded_budget.risk_cap >= base:
+        return pct
+    return to_decimal(pct, "0") * funded_budget.risk_cap / base
+
+
+async def _funded_reject(db, deployment, signal, event: str, reason: str, metadata: Optional[dict] = None) -> None:
+    signal.status = "REJECTED"
+    signal.rejection_reason = reason
+    await _log(db, deployment, event, reason, "WARNING", {"signal_id": str(signal.id), **(metadata or {})})
+
+
+async def _funded_entry_budget(db: AsyncSession, deployment: StrategyDeployment, signal: LiveSignal, funded_decision):
+    """Funded signal-time validation (Phase 1D). None => entry refused (signal already rejected)."""
+    from . import funded_execution_service as funded_exec
+    if not funded_exec.lock_held(order_request_context.get()):
+        # Never take the non-reentrant account lock here: without it, no new funded risk.
+        await _funded_reject(db, deployment, signal, "FUNDED_RISK_LOCK_REQUIRED",
+                             "Funded entry requires the account execution lock; new entry blocked")
+        return None
+    fast_reason = await funded_exec.fast_precheck(deployment.broker_account_id)
+    if fast_reason:
+        await _funded_reject(db, deployment, signal, "FUNDED_RISK_BLOCKED", fast_reason, {"source": "REDIS_PRECHECK"})
+        return None
+    try:
+        result = await funded_exec.budget(db, deployment, guard_risk=getattr(funded_decision, "effective_risk_amount", None))
+    except Exception as exc:
+        await _funded_reject(db, deployment, signal, "FUNDED_RISK_BLOCKED", f"Funded risk budget check failed safely: {type(exc).__name__}")
+        return None
+    if not result.allowed:
+        await _funded_reject(db, deployment, signal, "FUNDED_RISK_BLOCKED", result.reason or "Funded risk budget unavailable",
+                             {"available_risk": str(result.available_risk) if result.available_risk is not None else None})
+        return None
+    await _log(db, deployment, "FUNDED_RISK_BUDGET", "Funded account risk budget checked", metadata={
+        "signal_id": str(signal.id), "available_risk": str(result.available_risk), "risk_cap": str(result.risk_cap)})
+    return result
+
+
+async def _reserve_funded_entry(db: AsyncSession, deployment: StrategyDeployment, signal: LiveSignal, funded_budget, *,
+                                client_order_id: str, symbol: str, side: str, qty, quantity_unit: str, entry_price, stop_loss):
+    """Durable account-wide reservation, COMMITTED before any broker I/O. None => refused."""
+    from . import funded_execution_service as funded_exec
+    from .funded_reservation_service import FundedReservationError
+    try:
+        spec_reason = await funded_exec.verify_contract_specs(db, deployment, symbol=symbol, qty=qty)
+    except Exception as exc:
+        spec_reason = f"Contract specification check failed safely: {type(exc).__name__}"
+    if spec_reason:
+        await _funded_reject(db, deployment, signal, "FUNDED_CONTRACT_SPEC_BLOCKED", spec_reason)
+        return None
+    try:
+        result = await funded_exec.reserve(db, deployment, signal, client_order_id=client_order_id, symbol=symbol,
+                                           side=side, qty=qty, quantity_unit=quantity_unit, entry_price=entry_price,
+                                           stop_loss=stop_loss, max_risk=funded_budget.risk_cap)
+    except FundedReservationError as exc:
+        await _funded_reject(db, deployment, signal, "FUNDED_RISK_RESERVATION_REFUSED", f"Funded risk reservation refused: {exc}")
+        return None
+    meta = {"reservation_id": str(result.reservation.id), "client_order_id": client_order_id,
+            "approved_risk": str(result.reservation.approved_risk), "available_after": str(result.available_risk)}
+    if result.outcome == "DUPLICATE":
+        await _funded_reject(db, deployment, signal, "FUNDED_RISK_RESERVATION_DUPLICATE",
+                             f"Order intent already has a funded reservation ({result.reservation.status}); not resent", meta)
+        return None
+    await db.commit()  # reservation (or the audited refusal) is durable before any broker call
+    if result.outcome != "RESERVED":
+        await _funded_reject(db, deployment, signal, "FUNDED_RISK_RESERVATION_REFUSED",
+                             f"Funded risk reservation refused: {result.reason}", meta)
+        return None
+    await _log(db, deployment, "FUNDED_RISK_RESERVED", "Funded account risk reserved before submission", metadata=meta)
+    return result.reservation.id
+
+
 async def _execute_signal_for_account(db: AsyncSession, deployment: StrategyDeployment, signal: LiveSignal) -> Optional[LiveOrder]:
     # Primary and copies share the same request-priority mechanism. Copy tasks
     # already carry the original candle deadline; never reset it mid-execution.
@@ -1202,6 +1281,20 @@ async def _execute_signal_for_account_inner(db: AsyncSession, deployment: Strate
         signal.rejection_reason = "PAPER deployments are deprecated. Please create a DEMO or LIVE broker deployment."
         await _log(db, deployment, "PAPER_DEPRECATED", signal.rejection_reason, "WARNING", {"signal_id": str(signal.id)})
         return None
+
+    # Funded V1 Phase 5 cross-policy isolation (narrow): a broker account assigned to a funded
+    # account policy is FUNDED-only. A STANDARD deployment (or a Standard copy target, which runs
+    # through this same path) may not open new exposure on it. Risk-reducing EXIT is untouched.
+    if (str(getattr(deployment, "account_policy_type", "STANDARD") or "STANDARD").upper() != "FUNDED"
+            and str(signal.signal_type or "").upper() in {"BUY", "SELL"} and deployment.broker_account_id):
+        from .funded_account_state_service import funded_policy_blocks_account
+        funded_block = await funded_policy_blocks_account(db, deployment.broker_account_id)
+        if funded_block:
+            signal.status = "REJECTED"
+            signal.rejection_reason = funded_block
+            await _log(db, deployment, "FUNDED_ACCOUNT_POLICY_BLOCKED", funded_block, "WARNING",
+                       {"signal_id": str(signal.id), "broker_account_id": str(deployment.broker_account_id)})
+            return None
 
     # Broker state is execution truth. Refresh it immediately before risk checks
     # so a position that was closed by broker SL/TP/manual action cannot remain
@@ -1435,6 +1528,7 @@ async def _execute_signal_for_account_inner(db: AsyncSession, deployment: Strate
             return latest_order
 
         funded_decision = None
+        funded_budget = None
         if str(getattr(deployment, "account_policy_type", "STANDARD") or "STANDARD").upper() == "FUNDED":
             # A reverse signal has already completed its close leg above. Refresh
             # broker truth and re-run funded rules before adding any new risk.
@@ -1472,6 +1566,10 @@ async def _execute_signal_for_account_inner(db: AsyncSession, deployment: Strate
                     signal.status = "REJECTED"
                     signal.rejection_reason = "Max trades per day reached"
                     await _log(db, deployment, "MAX_TRADES_REACHED", signal.rejection_reason, "WARNING", {"signal_id": str(signal.id)})
+                    return latest_order
+            if deployment.mode in {"DEMO", "LIVE"}:
+                funded_budget = await _funded_entry_budget(db, deployment, signal, funded_decision)
+                if funded_budget is None:
                     return latest_order
 
         current_open_positions = await get_open_positions(db, deployment.id, deployment.broker_account_id)
@@ -1515,8 +1613,9 @@ async def _execute_signal_for_account_inner(db: AsyncSession, deployment: Strate
             strict_instrument=deployment.mode in {"DEMO", "LIVE"},
             preview_mode="AUTO_LIVE_SIGNAL",
             funded_guard=funded_decision.to_dict() if funded_decision is not None else None,
-            risk_amount_override=funded_decision.effective_risk_amount if funded_decision is not None else None,
-            risk_percent_override=funded_decision.effective_risk_pct if funded_decision is not None else None,
+            risk_amount_override=(funded_budget.risk_cap if funded_budget is not None
+                                  else funded_decision.effective_risk_amount if funded_decision is not None else None),
+            risk_percent_override=_funded_risk_pct(funded_decision, funded_budget),
         )
         preview_log_metadata = {
             "signal_id": str(signal.id),
@@ -1637,12 +1736,35 @@ async def _execute_signal_for_account_inner(db: AsyncSession, deployment: Strate
             signal.status = "EXECUTED"
             await _log(db, deployment, "PAPER_ORDER_SIZED", "Paper order sized with shared risk engine", metadata={"signal_id": str(signal.id), "sizing": sizing_metadata})
         elif deployment.mode in {"DEMO", "LIVE"}:
-            if broker is not None and get_broker_code(broker) == "UPSTOX":
-                latest_order = await _execute_upstox_entry(db, deployment, signal, order_side, position_side, qty, price, stop_loss, target, sizing_metadata=sizing_metadata)
-            elif _is_ctrader_broker(broker):
-                latest_order = await _execute_ctrader_entry(db, deployment, signal, order_side, position_side, qty, price, stop_loss, target, sizing_metadata=sizing_metadata)
-            else:
-                latest_order = await _execute_demo_entry(db, deployment, signal, order_side, position_side, qty, price, stop_loss, target, sizing_metadata=sizing_metadata)
+            funded_reservation_id = funded_client_id = None
+            if funded_budget is not None:
+                funded_client_id = (_ctrader_client_order_id(deployment, signal, "ENTRY") if _is_ctrader_broker(broker)
+                                    else _client_order_id(deployment, signal, "ENTRY"))
+                funded_reservation_id = await _reserve_funded_entry(
+                    db, deployment, signal, funded_budget, client_order_id=funded_client_id,
+                    symbol=preview.get("symbol") or signal.symbol or deployment.instrument, side=order_side, qty=qty,
+                    quantity_unit=str(preview.get("quantity_mode") or "").upper(), entry_price=price, stop_loss=stop_loss)
+                if funded_reservation_id is None:
+                    return latest_order
+            try:
+                if broker is not None and get_broker_code(broker) == "UPSTOX":
+                    latest_order = await _execute_upstox_entry(db, deployment, signal, order_side, position_side, qty, price, stop_loss, target, sizing_metadata=sizing_metadata)
+                elif _is_ctrader_broker(broker):
+                    latest_order = await _execute_ctrader_entry(db, deployment, signal, order_side, position_side, qty, price, stop_loss, target, sizing_metadata=sizing_metadata)
+                else:
+                    latest_order = await _execute_demo_entry(db, deployment, signal, order_side, position_side, qty, price, stop_loss, target, sizing_metadata=sizing_metadata)
+            except Exception as exc:
+                if funded_reservation_id is not None:
+                    from .funded_execution_service import mark_unknown_safely
+                    await mark_unknown_safely(db, funded_reservation_id, f"Submission raised {type(exc).__name__}")
+                raise
+            if funded_reservation_id is not None:
+                from .funded_execution_service import record_outcome_safely
+                funded_outcome = await record_outcome_safely(db, funded_reservation_id, latest_order, funded_client_id)
+                await _log(db, deployment, "FUNDED_RESERVATION_OUTCOME", f"Funded risk reservation {funded_outcome}",
+                           "INFO" if funded_outcome != "OUTCOME_NOT_RECORDED" else "ERROR",
+                           {"signal_id": str(signal.id), "reservation_id": str(funded_reservation_id),
+                            "order_id": str(getattr(latest_order, "id", "") or ""), "outcome": funded_outcome})
         if (
             latest_order is not None
             and str(getattr(deployment, "account_policy_type", "STANDARD") or "STANDARD").upper() == "FUNDED"
@@ -1658,6 +1780,36 @@ async def _execute_signal_for_account_inner(db: AsyncSession, deployment: Strate
 
 
 async def execute_signal(db: AsyncSession, deployment: StrategyDeployment, signal: LiveSignal) -> Optional[LiveOrder]:
+    """Entry point. STANDARD deployments go straight to the unchanged path below.
+
+    Funded V1 Phase 5: for a FUNDED source with explicit funded followers, durable per-follower
+    dispatch rows are committed BEFORE the source executes, then each follower runs concurrently
+    in its own session with its own real deployment. The source's own result (fill, failure, lock,
+    rejection) never gates followers, and follower failures never affect the source.
+    """
+    deployment_state = object.__getattribute__(deployment, "__dict__")
+    if str(deployment_state.get("account_policy_type", "STANDARD") or "STANDARD").upper() != "FUNDED":
+        return await _execute_signal_core(db, deployment, signal)
+    from .funded_copy_service import prepare_dispatches, run_dispatch
+    dispatch_ids = await prepare_dispatches(db, deployment, signal)
+    if not dispatch_ids:
+        return await _execute_signal_core(db, deployment, signal)
+    await db.commit()  # the signal + dispatch rows are durable before anything is sent anywhere
+    owner = f"inline:{uuid4().hex[:12]}"
+    timeout = float(getattr(settings, "funded_copy_dispatch_timeout_seconds", 120) or 120)
+    tasks = [asyncio.create_task(asyncio.wait_for(run_dispatch(async_session, dispatch_id, owner=owner), timeout=timeout))
+             for dispatch_id in dispatch_ids]
+    try:
+        return await _execute_signal_core(db, deployment, signal)
+    finally:
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                # Leased RUNNING rows are recovered by the reconcile worker (persisted order first).
+                _trace_logger.warning("FUNDED_COPY_INLINE_DISPATCH_ERROR error_type=%s", type(result).__name__)
+
+
+async def _execute_signal_core(db: AsyncSession, deployment: StrategyDeployment, signal: LiveSignal) -> Optional[LiveOrder]:
     """Execute one signal with the legacy primary path plus an isolated copy layer.
 
     IMPORTANT: the primary account path is intentionally unchanged.  Copy trading

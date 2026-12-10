@@ -13,11 +13,15 @@ export const formatPercent = (value?: number | string | null, digits = 2): strin
 export const terminalFundedStatuses = new Set([
   "PASSED", "FAILED_DAILY_DD", "FAILED_MAX_DD", "FAILED_OTHER_RULE", "INCOMPLETE",
   "PAYOUT_ELIGIBLE", "PAYOUT_READY", "SIMULATION_ERROR", "ERROR",
+  // Funded V1 single-phase outcomes.
+  "PASS_READY", "TARGET_PENDING_QUALIFICATION", "BREACHED", "RULES_INCOMPLETE",
 ]);
 
 export const isFundedRunTerminal = (status?: string | null) => terminalFundedStatuses.has(String(status || "").toUpperCase());
-export const isFundedRunFailure = (status?: string | null) => ["FAILED_DAILY_DD", "FAILED_MAX_DD", "FAILED_OTHER_RULE"].includes(String(status || "").toUpperCase());
-export const isFundedRunSuccess = (status?: string | null) => ["PASSED", "PAYOUT_ELIGIBLE", "PAYOUT_READY"].includes(String(status || "").toUpperCase());
+export const isFundedRunFailure = (status?: string | null) => ["FAILED_DAILY_DD", "FAILED_MAX_DD", "FAILED_OTHER_RULE", "BREACHED"].includes(String(status || "").toUpperCase());
+export const isFundedRunSuccess = (status?: string | null) => ["PASSED", "PAYOUT_ELIGIBLE", "PAYOUT_READY", "PASS_READY"].includes(String(status || "").toUpperCase());
+// Calculated by the simulator only; a prop firm must still confirm it.
+export const isFundedRunUnofficialPass = (status?: string | null) => String(status || "").toUpperCase() === "PASS_READY";
 
 export const fundedStatusLabel = (status?: string | null): string => ({
   PENDING: "Pending",
@@ -30,6 +34,10 @@ export const fundedStatusLabel = (status?: string | null): string => ({
   INCOMPLETE: "Simulation Incomplete",
   PAYOUT_ELIGIBLE: "Payout Eligible",
   PAYOUT_READY: "Payout Ready",
+  PASS_READY: "Pass Ready (calculated, not official)",
+  TARGET_PENDING_QUALIFICATION: "Target Reached — Pending Minimum Days",
+  BREACHED: "Breached",
+  RULES_INCOMPLETE: "Rules Incomplete",
   SIMULATION_ERROR: "Simulation Error",
   ERROR: "Simulation Error",
 }[String(status || "").toUpperCase()] || String(status || "Unknown").replaceAll("_", " "));

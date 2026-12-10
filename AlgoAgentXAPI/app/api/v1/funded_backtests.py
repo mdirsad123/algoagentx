@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 import csv
 import io
 import logging
 import os
 import time as time_module
+from copy import deepcopy
 from decimal import Decimal
 from uuid import UUID
 from typing import Any
@@ -24,6 +25,7 @@ from ...core.logging_config import get_activity_logger
 from ...db.models import (
     FundedAccountPhase,
     FundedAccountProfile,
+    FundedAccountProfileVersion,
     FundedBacktestDailySnapshot,
     FundedBacktestEvent,
     FundedBacktestPhase,
@@ -33,12 +35,17 @@ from ...db.models import (
     Instrument,
     Strategy,
 )
-from ...schemas.funded_backtests import FundedProfileCreate, FundedProfileUpdate, FundedRunRequest
+from ...schemas.funded_backtests import FundedProfileCreate, FundedProfileDuplicateRequest, FundedProfileUpdate, FundedRunRequest
 from ...services.backtest_service import BacktestError, BacktestService, MarketDataNotFoundError, StrategyNotFoundError
 from ...services.instrument_eligibility import backtest_block_reason
 from ...services.funded_backtest import FUNDED_RULE_ENGINE_VERSION
 from ...services.funded_backtest.simulator import FundedBacktestSimulator, FundedOpportunity
+from ...services.funded_backtest.phase_simulator import FundedPhaseSimulator
+from ...services.funded_backtest.v1_rules import (RULES_INCOMPLETE, RulesIncompleteError, phase_rule_issues, profile_dict_from_snapshot,
+                                                  profile_level_issues, profile_rule_validation, resolve_phase_rules)
+from ...services.funded_backtest.snapshots import build_profile_snapshot
 from ...services.funded_backtest.snapshots import build_run_snapshots
+from ...services.funded_backtest.profile_versioning import profile_version_schema_ready
 from ...services.funded_backtest.report_exports import build_funded_excel, build_funded_pdf
 from ...services.funded_backtest.billing_service import build_funded_credit_quote
 from ...services.credits.management import CreditManagementService
@@ -69,14 +76,32 @@ def _json_safe(value: Any):
     return value
 
 
-async def _load_profile(db: AsyncSession, profile_id: UUID, current_user: dict, *, write: bool = False):
+async def _require_profile_version_schema(db: AsyncSession) -> None:
+    if not await profile_version_schema_ready(db):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "FUNDED_PROFILE_SCHEMA_NOT_READY",
+                "message": "Funded Profile Manager is unavailable until migration 20270105_funded_profile_versions is applied.",
+            },
+        )
+
+
+async def _load_profile(db: AsyncSession, profile_id: UUID, current_user: dict, *, write: bool = False, lock: bool = False):
+    await _require_profile_version_schema(db)
     stmt = select(FundedAccountProfile).options(
         selectinload(FundedAccountProfile.phases), selectinload(FundedAccountProfile.risk_tiers)
     ).where(FundedAccountProfile.id == profile_id)
     if write and not _is_admin(current_user):
         stmt = stmt.where(FundedAccountProfile.user_id == current_user["user_id"], FundedAccountProfile.is_template.is_(False))
+    elif write:
+        # Admins write shared templates and their own private profiles only. Another user's private
+        # profile is read-only here (Admin -> Funded Profiles inspects it); no silent admin edits.
+        stmt = stmt.where(or_(FundedAccountProfile.is_template.is_(True), FundedAccountProfile.user_id == current_user["user_id"]))
     elif not _is_admin(current_user):
         stmt = stmt.where(or_(FundedAccountProfile.user_id == current_user["user_id"], FundedAccountProfile.is_template.is_(True)))
+    if lock:
+        stmt = stmt.with_for_update(of=FundedAccountProfile)
     profile = (await db.execute(stmt)).scalar_one_or_none()
     if profile is None:
         raise HTTPException(status_code=404, detail="Funded account profile not found or not accessible")
@@ -101,17 +126,92 @@ def _risk_payload(row):
     return {c.name: getattr(row, c.name) for c in row.__table__.columns if c.name not in {"id", "profile_id", "created_at", "updated_at"}}
 
 
+def _sorted_children(profile):
+    return (sorted(profile.phases, key=lambda x: x.sequence), sorted(profile.risk_tiers, key=lambda x: x.sort_order))
+
+
+def _profile_snapshot(profile) -> dict:
+    phases, tiers = _sorted_children(profile)
+    snapshot = build_profile_snapshot(profile, phases, tiers)
+    # Activation/deactivation and ORM timestamps are lifecycle metadata, not rule versions.
+    profile_data = snapshot.get("profile") or {}
+    for key in ("is_active", "created_at", "updated_at"):
+        profile_data.pop(key, None)
+    return snapshot
+
+
+def _profile_validation(profile, phase_number: int | None = None) -> dict:
+    """Phase 6: COMPLETE / RULES_INCOMPLETE from the same snapshot a run or deployment would freeze."""
+    prof, phases = profile_dict_from_snapshot(_profile_snapshot(profile))
+    return profile_rule_validation(prof, phases, phase_number)
+
+
 def _profile_payload(profile):
+    phases, tiers = _sorted_children(profile)
     return {
         "id": str(profile.id), "user_id": str(profile.user_id) if profile.user_id else None,
         "name": profile.name, "provider_name": profile.provider_name, "challenge_type": profile.challenge_type,
         "account_size": profile.account_size, "account_currency": profile.account_currency,
         "is_template": profile.is_template, "is_active": profile.is_active, "description": profile.description,
         "payout_config": profile.payout_config, "rules_json": profile.rules_json,
-        "phases": [_phase_payload(p) for p in sorted(profile.phases, key=lambda x: x.sequence)],
-        "risk_tiers": [_risk_payload(t) for t in sorted(profile.risk_tiers, key=lambda x: x.sort_order)],
+        "metadata_json": profile.metadata_json or {},
+        "version": int(profile.version or 1),
+        "source_template_id": str(profile.source_template_id) if profile.source_template_id else None,
+        "source_template_version": profile.source_template_version,
+        "ownership": "TEMPLATE" if profile.is_template else "PRIVATE",
+        "rule_validation": _profile_validation(profile),
+        "phases": [_phase_payload(p) for p in phases],
+        "risk_tiers": [_risk_payload(t) for t in tiers],
         "created_at": profile.created_at, "updated_at": profile.updated_at,
     }
+
+
+def _metadata_json(payload) -> dict | None:
+    return payload.metadata_json.model_dump(mode="json") if payload.metadata_json is not None else None
+
+
+def _rules_incomplete_http(validation: dict, message: str) -> HTTPException:
+    return HTTPException(status_code=400, detail={"code": RULES_INCOMPLETE, "message": message, "issues": validation["issues"]})
+
+
+def _require_complete(profile, message: str) -> None:
+    validation = _profile_validation(profile)
+    if validation["status"] != "COMPLETE":
+        raise _rules_incomplete_http(validation, message)
+
+
+async def _reload_profile(db: AsyncSession, profile_id) -> FundedAccountProfile:
+    """Re-read inside the open transaction (server defaults, children) without implicit lazy I/O."""
+    stmt = select(FundedAccountProfile).options(
+        selectinload(FundedAccountProfile.phases), selectinload(FundedAccountProfile.risk_tiers)
+    ).where(FundedAccountProfile.id == profile_id).execution_options(populate_existing=True)
+    return (await db.execute(stmt)).scalar_one()
+
+
+async def _record_version(db: AsyncSession, profile, created_by) -> None:
+    """Persist the profile's CURRENT version as an immutable snapshot (idempotent per version)."""
+    exists = (await db.execute(select(FundedAccountProfileVersion.id).where(
+        FundedAccountProfileVersion.profile_id == profile.id,
+        FundedAccountProfileVersion.version == int(profile.version or 1)))).scalar_one_or_none()
+    if exists is not None:
+        return
+    snapshot = _profile_snapshot(profile)
+    prof, phases = profile_dict_from_snapshot(snapshot)
+    db.add(FundedAccountProfileVersion(profile_id=profile.id, version=int(profile.version or 1), snapshot=snapshot,
+                                       rule_status=profile_rule_validation(prof, phases)["status"], created_by=created_by))
+    await db.flush()
+
+
+async def _audit_template_change(db: AsyncSession, current_user: dict, action: str, profile, **details) -> None:
+    """Hash-chained admin audit entry for a shared-template write; commits with the change it describes."""
+    if not profile.is_template:
+        return
+    from ...services.support_kb.audit import record_audit
+
+    await record_audit(db, actor_id=current_user.get("user_id"), action=f"funded_template.{action}", entity_type="funded_profile",
+                       entity_id=profile.id, details={"name": profile.name, "version": int(profile.version or 1),
+                                                      "is_active": bool(profile.is_active), "challenge_type": profile.challenge_type,
+                                                      **details})
 
 
 async def _replace_children(profile, payload, db: AsyncSession | None = None):
@@ -139,24 +239,43 @@ async def _replace_children(profile, payload, db: AsyncSession | None = None):
 
 @router.post("/profiles", status_code=status.HTTP_201_CREATED)
 async def create_profile(payload: FundedProfileCreate, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    await _require_profile_version_schema(db)
     if payload.is_template and not _is_admin(current_user):
         raise HTTPException(status_code=403, detail="Only admins may create shared funded-account templates")
-    data = payload.model_dump(exclude={"phases", "risk_tiers"})
-    if data.get("payout_config") is not None:
-        data["payout_config"] = payload.payout_config.model_dump(mode="json")
-    profile = FundedAccountProfile(user_id=None if payload.is_template else current_user["user_id"], **data)
+    data = payload.model_dump(exclude={"phases", "risk_tiers", "payout_config", "metadata_json"})
+    profile = FundedAccountProfile(user_id=None if payload.is_template else current_user["user_id"], version=1, **data)
+    profile.payout_config = payload.payout_config.model_dump(mode="json") if payload.payout_config is not None else None
+    profile.metadata_json = _metadata_json(payload)
     await _replace_children(profile, payload)
     db.add(profile)
+    await db.flush()
+    profile = await _reload_profile(db, profile.id)
+    if profile.is_template and profile.is_active:
+        try:
+            _require_complete(profile, "A shared template must define every firm rule before it is active.")
+        except HTTPException:
+            await db.rollback()
+            raise
+    await _record_version(db, profile, current_user["user_id"])
+    await _audit_template_change(db, current_user, "created", profile)
     await db.commit()
     profile = await _load_profile(db, profile.id, current_user)
     return success_response(_profile_payload(profile), "Funded account profile created")
 
 
 @router.get("/profiles")
-async def list_profiles(current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    stmt = select(FundedAccountProfile).options(selectinload(FundedAccountProfile.phases), selectinload(FundedAccountProfile.risk_tiers)).where(FundedAccountProfile.is_active.is_(True))
+async def list_profiles(include_inactive: bool = False, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    await _require_profile_version_schema(db)
+    stmt = select(FundedAccountProfile).options(selectinload(FundedAccountProfile.phases), selectinload(FundedAccountProfile.risk_tiers))
+    if not include_inactive:
+        stmt = stmt.where(FundedAccountProfile.is_active.is_(True))
+    # Normal flows (admins included) list the caller's own profiles plus shared templates; other users'
+    # private profiles appear only in the admin oversight API (/admin/funded-profiles).
+    # Inactive shared templates are hidden from users; their own inactive profiles may be listed.
+    visible_templates = FundedAccountProfile.is_template.is_(True)
     if not _is_admin(current_user):
-        stmt = stmt.where(or_(FundedAccountProfile.user_id == current_user["user_id"], FundedAccountProfile.is_template.is_(True)))
+        visible_templates = visible_templates & FundedAccountProfile.is_active.is_(True)
+    stmt = stmt.where(or_(FundedAccountProfile.user_id == current_user["user_id"], visible_templates))
     rows = (await db.execute(stmt.order_by(FundedAccountProfile.is_template.desc(), FundedAccountProfile.created_at.desc()))).scalars().unique().all()
     return success_response([_profile_payload(x) for x in rows])
 
@@ -166,17 +285,61 @@ async def get_profile(profile_id: UUID, current_user: dict = Depends(get_current
     return success_response(_profile_payload(await _load_profile(db, profile_id, current_user)))
 
 
+@router.get("/profiles/{profile_id}/validation")
+async def validate_profile(profile_id: UUID, phase_number: int | None = Query(None, ge=1), current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    return success_response(_profile_validation(await _load_profile(db, profile_id, current_user), phase_number))
+
+
+@router.get("/profiles/{profile_id}/versions")
+async def list_profile_versions(profile_id: UUID, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    profile = await _load_profile(db, profile_id, current_user)
+    rows = (await db.execute(select(FundedAccountProfileVersion).where(FundedAccountProfileVersion.profile_id == profile.id)
+                             .order_by(FundedAccountProfileVersion.version.desc()))).scalars().all()
+    out = [{"version": r.version, "rule_status": r.rule_status, "created_at": r.created_at, "recorded": True,
+            "current": r.version == int(profile.version or 1), "snapshot": r.snapshot} for r in rows]
+    if not any(r["current"] for r in out):  # profile created before versioning, never edited since
+        validation = _profile_validation(profile)
+        out.insert(0, {"version": int(profile.version or 1), "rule_status": validation["status"], "created_at": profile.updated_at,
+                       "recorded": False, "current": True, "snapshot": _profile_snapshot(profile)})
+    return success_response(out)
+
+
 @router.put("/profiles/{profile_id}")
 async def update_profile(profile_id: UUID, payload: FundedProfileUpdate, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    profile = await _load_profile(db, profile_id, current_user, write=True)
-    if payload.is_template and not _is_admin(current_user):
-        raise HTTPException(status_code=403, detail="Only admins may create shared funded-account templates")
-    for key, value in payload.model_dump(exclude={"phases", "risk_tiers", "payout_config"}).items():
+    profile = await _load_profile(db, profile_id, current_user, write=True, lock=True)
+    if int(payload.expected_version) != int(profile.version or 1):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "FUNDED_PROFILE_VERSION_CONFLICT",
+                "message": f"This profile changed after it was opened. Current version is {int(profile.version or 1)}; reload before saving.",
+                "expected_version": int(payload.expected_version),
+                "current_version": int(profile.version or 1),
+            },
+        )
+    if bool(payload.is_template) != bool(profile.is_template):
+        raise HTTPException(status_code=403 if payload.is_template and not _is_admin(current_user) else 400,
+                            detail="A profile cannot be converted between a shared template and a private profile. Duplicate it instead.")
+    activating = bool(payload.is_active) and not bool(profile.is_active)
+    # The version being replaced is preserved first (lazy backfill for pre-versioning profiles).
+    await _record_version(db, profile, None)
+    for key, value in payload.model_dump(exclude={"phases", "risk_tiers", "payout_config", "metadata_json", "expected_version"}).items():
         setattr(profile, key, value)
     profile.payout_config = payload.payout_config.model_dump(mode="json") if payload.payout_config else None
+    profile.metadata_json = _metadata_json(payload)
+    profile.version = int(profile.version or 1) + 1
     try:
         await _replace_children(profile, payload, db=db)
+        await db.flush()
+        profile = await _reload_profile(db, profile_id)
+        if (profile.is_template and profile.is_active) or activating:
+            _require_complete(profile, "Every firm rule must be defined before this profile is active.")
+        await _record_version(db, profile, current_user["user_id"])
+        await _audit_template_change(db, current_user, "updated", profile, previous_version=int(payload.expected_version))
         await db.commit()
+    except HTTPException:
+        await db.rollback()
+        raise
     except IntegrityError as exc:
         await db.rollback()
         raise HTTPException(
@@ -186,10 +349,52 @@ async def update_profile(profile_id: UUID, payload: FundedProfileUpdate, current
     return success_response(_profile_payload(await _load_profile(db, profile_id, current_user)), "Funded account profile updated")
 
 
+@router.post("/profiles/{profile_id}/duplicate", status_code=status.HTTP_201_CREATED)
+async def duplicate_profile(profile_id: UUID, payload: FundedProfileDuplicateRequest | None = None,
+                            current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """Independent PRIVATE copy for the caller (also for admins). Later source edits never reach it."""
+    source = await _load_profile(db, profile_id, current_user)
+    if source.is_template and not source.is_active:
+        raise HTTPException(status_code=400, detail="Inactive templates cannot be duplicated")
+    await _record_version(db, source, None)   # the copied version exists as an immutable snapshot
+    phases, tiers = _sorted_children(source)
+    copy = FundedAccountProfile(
+        user_id=current_user["user_id"], name=(payload.name if payload and payload.name else f"{source.name} Copy")[:255],
+        provider_name=source.provider_name, challenge_type=source.challenge_type, account_size=source.account_size,
+        account_currency=source.account_currency, is_template=False, is_active=True, description=source.description,
+        payout_config=deepcopy(source.payout_config), rules_json=deepcopy(source.rules_json),
+        metadata_json=deepcopy(source.metadata_json), version=1,
+        source_template_id=source.id if source.is_template else source.source_template_id,
+        source_template_version=int(source.version or 1) if source.is_template else source.source_template_version,
+    )
+    for phase in phases:
+        copy.phases.append(FundedAccountPhase(**_phase_payload(phase)))
+    for tier in tiers:
+        copy.risk_tiers.append(FundedRiskTier(**_risk_payload(tier)))
+    db.add(copy)
+    await db.flush()
+    copy = await _reload_profile(db, copy.id)
+    await _record_version(db, copy, current_user["user_id"])
+    await db.commit()
+    return success_response(_profile_payload(await _load_profile(db, copy.id, current_user)), "Funded account profile duplicated")
+
+
+@router.post("/profiles/{profile_id}/activate")
+async def activate_profile(profile_id: UUID, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    profile = await _load_profile(db, profile_id, current_user, write=True)
+    _require_complete(profile, "Every firm rule must be defined before this profile can be activated.")
+    profile.is_active = True
+    await _audit_template_change(db, current_user, "activated", profile)
+    await db.commit()
+    return success_response({"id": str(profile.id), "is_active": True}, "Funded account profile activated")
+
+
 @router.delete("/profiles/{profile_id}")
 async def deactivate_profile(profile_id: UUID, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """Hides the profile for new runs/assignments. Running deployments and accounts keep their frozen snapshots."""
     profile = await _load_profile(db, profile_id, current_user, write=True)
     profile.is_active = False
+    await _audit_template_change(db, current_user, "deactivated", profile)
     await db.commit()
     return success_response({"id": str(profile.id), "is_active": False}, "Funded account profile deactivated")
 
@@ -234,11 +439,34 @@ async def _validate_run_references(db: AsyncSession, payload: FundedRunRequest, 
     return profile, strategy, instrument
 
 
+def _rules_validation(profile_snapshot: dict, payload: FundedRunRequest) -> dict:
+    """Funded V1 rule completeness for a phase run (INSTANT keeps the legacy payout path)."""
+    profile = dict(profile_snapshot.get("profile") or {})
+    base_issues = profile_level_issues(profile)  # Phase 6: challenge model, currency, risk defaults
+    if str(profile.get("challenge_type") or "").upper() == "INSTANT":
+        return {"mode": "LEGACY_INSTANT", "complete": not base_issues, "issues": base_issues, "phase_number": None}
+    issues, phase = phase_rule_issues(profile, list(profile_snapshot.get("phases") or []), payload.phase_number)
+    issues = base_issues + issues
+    return {
+        "mode": "SINGLE_PHASE_V1", "complete": not issues, "issues": issues,
+        "phase_number": int(phase.get("phase_number")) if phase else payload.phase_number,
+        "phase_name": phase.get("phase_name") if phase else None,
+    }
+
+
+def _rules_incomplete_detail(validation: dict) -> dict:
+    return {
+        "code": RULES_INCOMPLETE,
+        "message": "Funded rules are incomplete or ambiguous; the simulation will not guess firm rules. Complete the profile and try again.",
+        "issues": validation["issues"],
+    }
+
+
 # ---------------------------------------------------------------- AC-3 funded plan limits
 # Plan.features keys (Pricing Master); 0 = no funded-specific limit (pre-AC-3 behaviour).
 # Daily runs count every accepted run of the UTC day except technical failures/cancellations
 # (challenge outcomes such as PASSED or FAILED_MAX_DD are completed runs and do count).
-FUNDED_NOT_COUNTED_STATUSES = ("SIMULATION_ERROR", "CANCELLED", "CANCELED", "FAILED", "ERROR")
+FUNDED_NOT_COUNTED_STATUSES = ("SIMULATION_ERROR", "CANCELLED", "CANCELED", "FAILED", "ERROR", "RULES_INCOMPLETE")
 FUNDED_ACTIVE_STATUSES = ("PENDING", "RUNNING")
 # Same staleness window as Standard Backtest concurrency: a run stuck for a day no longer blocks.
 FUNDED_ACTIVE_WINDOW = timedelta(hours=24)
@@ -328,7 +556,9 @@ async def preview_funded_backtest(payload: FundedRunRequest, current_user: dict 
     # credit expense used by Standard Backtest. Preview does not debit credits.
     billing, market_df = await build_funded_credit_quote(db, payload=payload, instrument=instrument, user_id=str(current_user["user_id"]))
     snapshots = build_run_snapshots(profile=profile, phases=profile.phases, risk_tiers=profile.risk_tiers, runtime_config=payload.runtime_config or {}, instrument_spec=instrument_spec)
-    warnings = ["Drawdown evaluation uses trade-level fidelity because the reusable strategy result does not include the full intrabar price path for each trade."]
+    rules_validation = _rules_validation(snapshots["funded_profile_snapshot"], payload)
+    warnings = [] if rules_validation["complete"] else [f"RULES_INCOMPLETE: {i['field']} - {i['message']}" for i in rules_validation["issues"]]
+    warnings += ["Drawdown evaluation uses trade-level fidelity because the reusable strategy result does not include the full intrabar price path for each trade."]
     warnings.extend([str(item) for item in (billing.get("advanced_filters") or {}).get("warnings") or [] if str(item).strip()])
     if not billing.get("has_enough_credits"):
         warnings.append("Insufficient credits for this funded backtest. Reduce the candle scope, upgrade your plan, or top up wallet credits.")
@@ -349,7 +579,8 @@ async def preview_funded_backtest(payload: FundedRunRequest, current_user: dict 
     return success_response({
         "plan_limits": {**limit_state, "can_run": limit_violation is None,
                         "blocked_code": limit_violation[1]["code"] if limit_violation else None},
-        "valid": bool(billing.get("billable_candles", 0) > 0) and not (trading_costs and not trading_costs["valid"]),
+        "valid": bool(billing.get("billable_candles", 0) > 0) and not (trading_costs and not trading_costs["valid"]) and rules_validation["complete"],
+        "rules_validation": rules_validation,
         "trading_costs": trading_costs,
         "rule_engine_version": FUNDED_RULE_ENGINE_VERSION,
         "profile_id": str(profile.id),
@@ -492,11 +723,14 @@ async def run_funded_backtest(
     # making this HTTP request load 1M+ candles.
     instrument_spec = BacktestService._instrument_to_spec(instrument)
     initial_snapshots = build_run_snapshots(profile=profile, phases=profile.phases, risk_tiers=profile.risk_tiers, runtime_config=payload.runtime_config or {}, instrument_spec=instrument_spec)
-    risk_plan = {"mode": payload.risk_mode, "fixed_risk_pct": _json_safe(payload.fixed_risk_pct), "safety_buffer_pct": _json_safe(payload.safety_buffer_pct), "configured_max_risk_pct": _json_safe(payload.configured_max_risk_pct), "tiers": initial_snapshots["risk_plan_snapshot"]}
+    rules_validation = _rules_validation(initial_snapshots["funded_profile_snapshot"], payload)
+    if not rules_validation["complete"]:
+        raise HTTPException(status_code=409, detail=_rules_incomplete_detail(rules_validation))
+    risk_plan = {"mode": payload.risk_mode, "phase_number": rules_validation.get("phase_number"), "fixed_risk_pct": _json_safe(payload.fixed_risk_pct), "safety_buffer_pct": _json_safe(payload.safety_buffer_pct), "configured_max_risk_pct": _json_safe(payload.configured_max_risk_pct), "tiers": initial_snapshots["risk_plan_snapshot"]}
     run = FundedBacktestRun(
         user_id=current_user["user_id"], profile_id=profile.id, strategy_id=payload.strategy_id, instrument_id=payload.instrument_id,
         timeframe=payload.timeframe, start_date=payload.start_date, end_date=payload.end_date, initial_capital=profile.account_size,
-        status="PENDING", current_phase=(profile.phases[0].phase_number if profile.phases else None),
+        status="PENDING", current_phase=rules_validation.get("phase_number") or (profile.phases[0].phase_number if profile.phases else None),
         runtime_config_snapshot=initial_snapshots["runtime_config_snapshot"], instrument_spec_snapshot=initial_snapshots["instrument_spec_snapshot"],
         funded_profile_snapshot=initial_snapshots["funded_profile_snapshot"], risk_plan_snapshot=risk_plan, rule_engine_version=FUNDED_RULE_ENGINE_VERSION,
         summary_json={
@@ -566,6 +800,58 @@ async def run_funded_backtest(
     }, "Funded backtest queued")
 
 
+FUNDED_STALE_RUN_SECONDS = int(os.getenv("FUNDED_STALE_RUN_SECONDS", "7200") or 7200)
+
+
+async def _claim_run_execution(db: AsyncSession, run_id: UUID) -> bool:
+    """Transaction-scoped claim so a duplicated task cannot execute the same run twice.
+
+    Credits, results and the final status commit in one transaction, so the claim is
+    held exactly as long as the work it protects; a crashed worker releases it.
+    """
+    get_bind = getattr(db, "get_bind", None)
+    bind = get_bind() if callable(get_bind) else None
+    if getattr(getattr(bind, "dialect", None), "name", "") != "postgresql":
+        return True
+    result = await db.execute(text("SELECT pg_try_advisory_xact_lock(hashtext(:key))"), {"key": f"funded_run:{run_id}"})
+    return bool(result.scalar())
+
+
+def _stale_running_run(run, now: datetime | None = None) -> bool:
+    """A RUNNING run whose worker has not reported progress for FUNDED_STALE_RUN_SECONDS."""
+    if str(run.status or "").upper() not in FUNDED_ACTIVE_STATUSES:
+        return False
+    summary = run.summary_json or {}
+    stamps = [summary.get("execution_heartbeat_at"), summary.get("execution_started_at")]
+    latest = None
+    for value in stamps:
+        if not value:
+            continue
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        parsed = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        latest = parsed if latest is None or parsed > latest else latest
+    if latest is None and getattr(run, "created_at", None) is not None:
+        latest = run.created_at if run.created_at.tzinfo else run.created_at.replace(tzinfo=timezone.utc)
+    if latest is None:
+        return False
+    return ((now or datetime.now(timezone.utc)) - latest).total_seconds() > FUNDED_STALE_RUN_SECONDS
+
+
+async def _expire_stale_run(db: AsyncSession, run) -> bool:
+    """Mark an interrupted run terminal. Nothing was charged: credits commit only with results."""
+    if not _stale_running_run(run):
+        return False
+    summary = dict(run.summary_json or {})
+    run.status = "SIMULATION_ERROR"
+    run.failure_reason = "Funded backtest worker stopped before completion (no progress heartbeat). No credits were charged; run it again."
+    run.summary_json = {**summary, "status": "SIMULATION_ERROR", "error_code": "WORKER_INTERRUPTED", "technical_error": run.failure_reason, "credits_consumed": 0}
+    await db.commit()
+    return True
+
+
 async def _execute_funded_backtest_run(
     db: AsyncSession,
     run_id: UUID,
@@ -585,6 +871,17 @@ async def _execute_funded_backtest_run(
         except Exception:
             logger.exception("Funded backtest progress callback failed for %s", run_id)
 
+    run = await db.get(FundedBacktestRun, run_id)
+    if run is None:
+        raise RuntimeError(f"Funded backtest run {run_id} no longer exists")
+    # Restart safety: a redelivered or duplicated task never re-runs (or re-bills) a
+    # finished run, and two workers never execute the same run concurrently.
+    if str(run.status or "").upper() not in (*FUNDED_ACTIVE_STATUSES, "QUEUED"):
+        return success_response({"funded_backtest_id": str(run.id), "status": run.status, "summary": run.summary_json or {},
+                                 "already_finished": True}, "Funded backtest already finished")
+    if not await _claim_run_execution(db, run.id):
+        return success_response({"funded_backtest_id": str(run.id), "status": run.status, "duplicate_execution": True},
+                                "Funded backtest is already executing in another worker")
     current_user = {"user_id": user_id, "role": user_role}
     profile, strategy, instrument = await _validate_run_references(db, payload, current_user)
     activity_logger.info(
@@ -599,9 +896,6 @@ async def _execute_funded_backtest_run(
         instrument=instrument,
         user_id=str(user_id),
     )
-    run = await db.get(FundedBacktestRun, run_id)
-    if run is None:
-        raise RuntimeError(f"Funded backtest run {run_id} no longer exists")
     instrument_spec = BacktestService._instrument_to_spec(instrument)
 
     # Credits are consumed before the source run, so re-check trading costs first:
@@ -619,6 +913,19 @@ async def _execute_funded_backtest_run(
         }
         await db.commit()
         raise HTTPException(status_code=gate[0], detail={**gate[1], "funded_backtest_id": str(run.id)})
+
+    # Funded V1: the phase and rules come from the run's immutable snapshot, never the live
+    # profile. Incomplete rules stop the run here, before any credits are consumed.
+    run_snapshot = run.funded_profile_snapshot or {}
+    rules_validation = _rules_validation(run_snapshot, payload)
+    if not rules_validation["complete"]:
+        detail = _rules_incomplete_detail(rules_validation)
+        run.status = RULES_INCOMPLETE
+        run.failure_reason = detail["message"]
+        run.summary_json = {"status": RULES_INCOMPLETE, "rules_issues": detail["issues"], "error_code": RULES_INCOMPLETE,
+                            "engine_version": FUNDED_RULE_ENGINE_VERSION, "credits_consumed": 0}
+        await db.commit()
+        return success_response({"funded_backtest_id": str(run.id), "status": RULES_INCOMPLETE, "summary": run.summary_json}, detail["message"])
 
     consumption: dict[str, Any] | None = None
     try:
@@ -696,6 +1003,7 @@ async def _execute_funded_backtest_run(
         async def funded_simulator_heartbeat() -> None:
             while True:
                 await asyncio.sleep(heartbeat_seconds)
+                await emit_progress(78, "Running funded rules.")  # refreshes the stale-run heartbeat
                 activity_logger.info(
                     "FUNDED BACKTEST still running | run=%s | stage=rule-simulation | opportunities=%s | elapsed=%.0fs",
                     run_id,
@@ -707,20 +1015,32 @@ async def _execute_funded_backtest_run(
         try:
             # The funded rule simulator is CPU-bound. Run it off the async event
             # loop so status polling and the rest of the API remain responsive.
-            output = await asyncio.to_thread(
-                FundedBacktestSimulator().simulate,
-                initial_balance=run.initial_capital,
-                challenge_type=profile_snapshot.get("challenge_type") or profile.challenge_type,
-                phases=snapshot.get("phases") or [], payout_config=payout_rules,
-                risk_tiers=snapshot.get("risk_tiers") or [], instrument_spec=run.instrument_spec_snapshot,
-                opportunities=opportunities, risk_mode=payload.risk_mode, fixed_risk_pct=payload.fixed_risk_pct,
-                safety_buffer_pct=payload.safety_buffer_pct, configured_max_risk_pct=payload.configured_max_risk_pct,
-                rule_timezone=((profile_snapshot.get("rules_json") or {}).get("rule_timezone") or "UTC"),
-                historical_end_date=payload.end_date,
-                # The exact settings the source run resolved and validated: same spread-aware
-                # trade generation, costs charged once at funded size.
-                cost_settings=(source.runtime_config or {}).get("costs"),
-            )
+            if rules_validation["mode"] == "SINGLE_PHASE_V1":
+                phase_rules = resolve_phase_rules(profile_snapshot, list(snapshot.get("phases") or []), rules_validation["phase_number"])
+                output = await asyncio.to_thread(
+                    FundedPhaseSimulator().simulate,
+                    rules=phase_rules, instrument_spec=run.instrument_spec_snapshot, opportunities=opportunities,
+                    risk_mode=payload.risk_mode, fixed_risk_pct=payload.fixed_risk_pct, risk_tiers=snapshot.get("risk_tiers") or [],
+                    safety_buffer_pct=payload.safety_buffer_pct, configured_max_risk_pct=payload.configured_max_risk_pct,
+                    cost_settings=(source.runtime_config or {}).get("costs"),
+                    range_start=datetime.combine(payload.start_date, dt_time.min, tzinfo=timezone.utc),
+                    historical_end_date=payload.end_date,
+                )
+            else:
+                output = await asyncio.to_thread(
+                    FundedBacktestSimulator().simulate,
+                    initial_balance=run.initial_capital,
+                    challenge_type=profile_snapshot.get("challenge_type") or profile.challenge_type,
+                    phases=snapshot.get("phases") or [], payout_config=payout_rules,
+                    risk_tiers=snapshot.get("risk_tiers") or [], instrument_spec=run.instrument_spec_snapshot,
+                    opportunities=opportunities, risk_mode=payload.risk_mode, fixed_risk_pct=payload.fixed_risk_pct,
+                    safety_buffer_pct=payload.safety_buffer_pct, configured_max_risk_pct=payload.configured_max_risk_pct,
+                    rule_timezone=((profile_snapshot.get("rules_json") or {}).get("rule_timezone") or "UTC"),
+                    historical_end_date=payload.end_date,
+                    # The exact settings the source run resolved and validated: same spread-aware
+                    # trade generation, costs charged once at funded size.
+                    cost_settings=(source.runtime_config or {}).get("costs"),
+    )
         finally:
             simulator_heartbeat_task.cancel()
             try:
@@ -889,7 +1209,7 @@ async def _funded_list_summary(db: AsyncSession, filters: list) -> dict:
         base = base.where(f)
     sub = base.subquery()
     totals = (await db.execute(select(func.count(), func.avg(sub.c.return_pct), func.avg(sub.c.max_drawdown_pct),
-                                      func.coalesce(func.sum(case((sub.c.status == "PASSED", 1), else_=0)), 0)))).one()
+                                      func.coalesce(func.sum(case((sub.c.status.in_(("PASSED", "PASS_READY")), 1), else_=0)), 0)))).one()
     statuses = (await db.execute(select(sub.c.status, func.count()).group_by(sub.c.status))).all()
     currencies = (await db.execute(select(sub.c.currency, func.count(), func.coalesce(func.sum(sub.c.pnl), 0))
                                    .where(sub.c.currency.isnot(None), sub.c.pnl.isnot(None)).group_by(sub.c.currency))).all()
@@ -915,6 +1235,7 @@ async def _run_report(run, db):
 @router.get("/{run_id}")
 async def get_run(run_id: UUID, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     run = await _load_owned_run(db, run_id, current_user)
+    await _expire_stale_run(db, run)
     return success_response(await _run_report(run, db))
 
 
@@ -922,6 +1243,7 @@ async def get_run(run_id: UUID, current_user: dict = Depends(get_current_user), 
 @router.get("/{run_id}/status")
 async def get_run_status(run_id: UUID, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     run = await _load_owned_run(db, run_id, current_user)
+    await _expire_stale_run(db, run)
     summary = run.summary_json or {}
     terminal = str(run.status or "").upper() not in {"PENDING", "RUNNING"}
     return success_response({
@@ -941,6 +1263,9 @@ async def get_run_status(run_id: UUID, current_user: dict = Depends(get_current_
         "failure_reason": run.failure_reason,
         "payout": summary.get("payout"),
         "technical_error": summary.get("technical_error"),
+        "error_code": summary.get("error_code"),
+        "rules_issues": summary.get("rules_issues"),
+        "outcome_flags": summary.get("outcome_flags"),
     })
 
 

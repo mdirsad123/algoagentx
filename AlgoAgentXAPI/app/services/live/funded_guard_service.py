@@ -150,6 +150,27 @@ def _broker_sources(broker: BrokerAccount) -> list[dict[str, Any]]:
     return out
 
 
+async def _with_verified_account_equity(db: AsyncSession, broker_account_id, broker: dict[str, Any],
+                                       max_age_seconds: int) -> dict[str, Any]:
+    """Brokers without an equity column (TradeLocker): use the funded account state's VERIFIED equity,
+    written by the same broker sync (projectedBalance), only when that snapshot is itself fresh.
+    Never estimates; leaves equity None (=> blocked) otherwise."""
+    from ...db.models import FundedBrokerAccountState
+    try:
+        row = (await db.execute(select(FundedBrokerAccountState.last_verified_equity, FundedBrokerAccountState.broker_snapshot_at)
+                                .where(FundedBrokerAccountState.broker_account_id == broker_account_id))).one_or_none()
+    except Exception:
+        return broker
+    if row is None or row.last_verified_equity is None or row.broker_snapshot_at is None:
+        return broker
+    at = row.broker_snapshot_at if row.broker_snapshot_at.tzinfo else row.broker_snapshot_at.replace(tzinfo=timezone.utc)
+    age = max(ZERO, _d((datetime.now(timezone.utc) - at).total_seconds()))
+    if age > Decimal(max_age_seconds):
+        return broker
+    return {**broker, "equity": _d(row.last_verified_equity), "equity_source": "FUNDED_VERIFIED_SNAPSHOT",
+            "equity_age_seconds": age}
+
+
 def broker_funded_state(broker: BrokerAccount, *, max_age_seconds: int = DEFAULT_BROKER_STATE_MAX_AGE_SECONDS) -> dict[str, Any]:
     balance = equity = free_margin = None
     currency = None
@@ -233,12 +254,15 @@ def validate_risk_tiers(tiers: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 async def validate_funded_profile_for_user(db: AsyncSession, profile_id: UUID, user_id: UUID):
+    from ..funded_backtest.profile_versioning import profile_version_schema_ready
+    if not await profile_version_schema_ready(db):
+        raise ValueError("Funded Profile Manager migration 20270105_funded_profile_versions is not applied")
     profile = (await db.execute(
         select(FundedAccountProfile).where(
             FundedAccountProfile.id == profile_id,
             FundedAccountProfile.is_active.is_(True),
             or_(FundedAccountProfile.user_id == user_id, FundedAccountProfile.is_template.is_(True)),
-        )
+        ).with_for_update(of=FundedAccountProfile)
     )).scalar_one_or_none()
     if profile is None:
         raise ValueError("Funded account profile not found, inactive, or not available to this user")
@@ -338,6 +362,10 @@ async def _ensure_state(db: AsyncSession, deployment: StrategyDeployment, broker
 
     if state is None:
         if attach_mode == "EXISTING_IN_PROGRESS":
+            derived_day = (init_cfg.get("auto_derivation") or {}).get("rule_date")
+            if derived_day and derived_day != rule_date.isoformat():
+                raise ValueError(f"In-progress funded state was derived for funded day {derived_day}, not the current "
+                                 f"funded day {rule_date.isoformat()}; sync the broker so it is derived again")
             cfg = _funded_rule_config(deployment)
             max_mode = str(cfg.get("max_drawdown_mode") or "").upper()
             if max_mode in {"TRAILING_BALANCE", "HIGH_WATER_MARK"} and init_cfg.get("existing_high_water_balance") in (None, ""):
@@ -554,6 +582,8 @@ async def evaluate_funded_guard(
     if broker_row is None:
         return FundedLiveGuardDecision(False, "Funded broker account not found", "BLOCKED")
     broker = broker_funded_state(broker_row, max_age_seconds=max_age_seconds)
+    if broker.get("equity") is None:
+        broker = await _with_verified_account_equity(db, deployment.broker_account_id, broker, max_age_seconds)
     profile = _snapshot_profile(deployment)
     profile_currency = str(profile.get("account_currency") or "USD").upper()
 
@@ -615,7 +645,18 @@ async def evaluate_funded_guard(
         high_water_balance=state.high_water_balance, high_water_equity=state.high_water_equity,
         drawdown_pct=cfg.get("max_drawdown_pct"),
     )
-    state.remaining_daily_capacity = remaining_loss_capacity(equity, state.daily_floor)
+    # New-entry capacity uses the stricter of the observed rule-day floor and the floor implied by the
+    # broker's verified day P&L (balance - todayNet); breach detection below keeps state.daily_floor.
+    from .funded_daily_capacity import broker_day_baseline, entry_daily_floor
+    try:
+        day_baseline = broker_day_baseline(broker_row.metadata_json, tz_name=state.rule_timezone,
+                                           reset_text=state.daily_reset_time, now=now)
+    except ValueError:
+        day_baseline = None
+    entry_floor, _floor_source = entry_daily_floor(
+        mode=cfg.get("daily_drawdown_mode"), initial_balance=state.initial_account_size,
+        drawdown_pct=cfg.get("daily_drawdown_pct"), observed_floor=state.daily_floor, broker_baseline=day_baseline)
+    state.remaining_daily_capacity = remaining_loss_capacity(equity, entry_floor)
     state.remaining_max_capacity = remaining_loss_capacity(equity, state.max_loss_floor)
     await _update_daily_snapshot(db, deployment, state, balance, equity)
 

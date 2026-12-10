@@ -47,6 +47,7 @@ from .financial_audit_logs import FinancialAuditLog
 from .funded_backtests import (
     FundedAccountProfile,
     FundedAccountPhase,
+    FundedAccountProfileVersion,
     FundedRiskTier,
     FundedBacktestRun,
     FundedBacktestPhase,
@@ -59,7 +60,11 @@ from .funded_live import (
     FundedLiveDailySnapshot,
     FundedLiveEvent,
     FundedLiveRiskDecision,
+    FundedBrokerAccountState,
+    FundedAccountStateEvent,
 )
+from .funded_risk import FundedRiskReservation, FundedAccountExposure, FundedReservationEvent
+from .funded_protection import FundedAccountProtection, FundedProtectionAction
 from .live_trading import (
     BrokerProvider,
     BrokerAccount,
@@ -79,6 +84,8 @@ from .live_trading import (
     LiveMarketCandle,
     LiveExecutionTrace,
     LiveBrokerOrderIntent,
+    FundedCopyFollower,
+    FundedCopyDispatch,
     AdminLiveAction,
     PlatformTradingSettings,
 )
@@ -154,6 +161,7 @@ __all__ = [
     "FinancialAuditLog",
     "FundedAccountProfile",
     "FundedAccountPhase",
+    "FundedAccountProfileVersion",
     "FundedRiskTier",
     "FundedBacktestRun",
     "FundedBacktestPhase",
@@ -164,6 +172,13 @@ __all__ = [
     "FundedLiveDailySnapshot",
     "FundedLiveEvent",
     "FundedLiveRiskDecision",
+    "FundedBrokerAccountState",
+    "FundedAccountStateEvent",
+    "FundedRiskReservation",
+    "FundedAccountExposure",
+    "FundedReservationEvent",
+    "FundedAccountProtection",
+    "FundedProtectionAction",
     "BrokerProvider",
     "BrokerAccount",
     "BrokerOAuthState",
@@ -182,6 +197,8 @@ __all__ = [
     "LiveMarketCandle",
     "LiveExecutionTrace",
     "LiveBrokerOrderIntent",
+    "FundedCopyFollower",
+    "FundedCopyDispatch",
     "AdminLiveAction",
     "PlatformTradingSettings",
     "LiveTradeNotificationSetting",

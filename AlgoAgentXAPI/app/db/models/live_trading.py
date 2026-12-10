@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func, text
@@ -65,6 +65,8 @@ class BrokerAccount(Base):
     __table_args__ = (
         Index("idx_broker_accounts_user_status", "user_id", "status"),
         Index("idx_broker_accounts_user_mode", "user_id", "mode"),
+        # Target of funded_broker_account_states' composite (account, owner) foreign key.
+        UniqueConstraint("id", "user_id", name="uq_broker_accounts_id_user"),
     )
 
     id = Column(PG_UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
@@ -684,3 +686,80 @@ class PlatformTradingSettings(Base):
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
     updated_by_user = relationship("User", lazy="joined")
+
+
+# --------------------------------------------------------------------------- Funded copy trading (Phase 5)
+
+FUNDED_COPY_DISPATCH_STATUSES = (
+    "PENDING",    # durable intent created with the source signal; not started
+    "RUNNING",    # claimed by one worker (lease); follower execution in progress
+    "RETRY",      # failed before any possible broker submission; retried until the signal deadline
+    "SUBMITTED",  # follower order sent/acknowledged/filled (its own LiveOrder/reservation is the truth)
+    "UNKNOWN",    # submission outcome ambiguous: reservation stays held, never resent blindly
+    "REJECTED",   # follower's own risk/guard/broker rejected it (final for this signal)
+    "SKIPPED",    # follower not eligible at dispatch time (lock, readiness, mapping) - final
+    "EXPIRED",    # signal deadline passed before it could run - never executed late
+    "FAILED",     # unexpected error before submission and no time left
+)
+FUNDED_COPY_OPEN_DISPATCH = ("PENDING", "RUNNING", "RETRY")
+
+
+class FundedCopyFollower(Base):
+    """Explicit source FUNDED deployment -> follower FUNDED deployment mapping.
+
+    Separate from StrategyDeployment.copy_broker_account_ids (Standard copy trading, unchanged).
+    A follower executes with its OWN deployment, broker account, profile/phase, risk and budget.
+    One leader per follower (no ambiguous double copying) and no chains (a follower is never a source).
+    """
+    __tablename__ = "funded_copy_followers"
+    __table_args__ = (
+        UniqueConstraint("source_deployment_id", "target_deployment_id", name="uq_funded_copy_followers_pair"),
+        UniqueConstraint("target_deployment_id", name="uq_funded_copy_followers_target"),
+        Index("idx_funded_copy_followers_source", "source_deployment_id", "enabled"),
+        CheckConstraint("source_deployment_id <> target_deployment_id", name="ck_funded_copy_followers_not_self"),
+    )
+
+    id = Column(PG_UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
+    user_id = Column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    source_deployment_id = Column(PG_UUID(as_uuid=True), ForeignKey("strategy_deployments.id", ondelete="CASCADE"), nullable=False)
+    target_deployment_id = Column(PG_UUID(as_uuid=True), ForeignKey("strategy_deployments.id", ondelete="CASCADE"), nullable=False)
+    enabled = Column(Boolean, nullable=False, server_default="true")
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class FundedCopyDispatch(Base):
+    """Durable per-signal / per-follower dispatch record (survives worker restarts)."""
+    __tablename__ = "funded_copy_dispatches"
+    __table_args__ = (
+        UniqueConstraint("signal_id", "target_deployment_id", name="uq_funded_copy_dispatches_signal_target"),
+        Index("idx_funded_copy_dispatches_due", "status", "next_attempt_at"),
+        Index("idx_funded_copy_dispatches_target", "target_deployment_id", "created_at"),
+        Index("idx_funded_copy_dispatches_source", "source_deployment_id", "created_at"),
+        CheckConstraint("status IN ('PENDING', 'RUNNING', 'RETRY', 'SUBMITTED', 'UNKNOWN', 'REJECTED', 'SKIPPED', "
+                        "'EXPIRED', 'FAILED')", name="ck_funded_copy_dispatches_status"),
+        CheckConstraint("signal_type IN ('BUY', 'SELL', 'EXIT')", name="ck_funded_copy_dispatches_signal_type"),
+        CheckConstraint("attempts >= 0", name="ck_funded_copy_dispatches_attempts"),
+    )
+
+    id = Column(PG_UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
+    user_id = Column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    signal_id = Column(PG_UUID(as_uuid=True), ForeignKey("live_signals.id", ondelete="CASCADE"), nullable=False)
+    source_deployment_id = Column(PG_UUID(as_uuid=True), ForeignKey("strategy_deployments.id", ondelete="CASCADE"), nullable=False)
+    target_deployment_id = Column(PG_UUID(as_uuid=True), ForeignKey("strategy_deployments.id", ondelete="CASCADE"), nullable=False)
+    target_broker_account_id = Column(PG_UUID(as_uuid=True), nullable=True)
+    signal_type = Column(String(10), nullable=False)
+    status = Column(String(20), nullable=False, server_default="PENDING")
+    attempts = Column(Integer, nullable=False, server_default="0")
+    deadline_at = Column(DateTime(timezone=True), nullable=True)   # NULL only for EXIT (risk-reducing, no expiry)
+    next_attempt_at = Column(DateTime(timezone=True), nullable=True)
+    lease_owner = Column(String(120), nullable=True)
+    lease_until = Column(DateTime(timezone=True), nullable=True)
+    client_order_id = Column(String(128), nullable=True)
+    live_order_id = Column(PG_UUID(as_uuid=True), ForeignKey("live_orders.id", ondelete="SET NULL"), nullable=True)
+    broker_order_id = Column(String(255), nullable=True)
+    reason = Column(Text, nullable=True)
+    result_json = Column(JSONB, nullable=False, server_default="{}")
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+    completed_at = Column(DateTime(timezone=True), nullable=True)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from fastapi.encoders import jsonable_encoder
+
 from datetime import datetime, time, timedelta, timezone
 import secrets
 from uuid import UUID
@@ -8,6 +10,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -815,7 +818,12 @@ async def list_broker_accounts(db: AsyncSession = Depends(get_db), current_user:
     if not is_admin(current_user):
         stmt = stmt.where(BrokerAccount.user_id == user_id_from(current_user))
     rows = (await db.execute(stmt)).scalars().all()
-    return success_response(dump_list(BrokerAccountOut, rows))
+    data = dump_list(BrokerAccountOut, rows)
+    from ...services.live.funded_daily_capacity import funded_daily_views
+    funded = await funded_daily_views(db, rows)
+    for item in data:
+        item["funded_daily"] = jsonable_encoder(funded.get(str(item.get("id")))) if funded.get(str(item.get("id"))) else None
+    return success_response(data)
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -970,6 +978,56 @@ async def delete_broker_account(
     return success_response({"id": str(broker_account_id), "forced": force}, "Broker account deleted")
 
 
+class FundedAssignmentReleaseIn(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)
+
+
+@router.post("/{broker_account_id}/funded-assignment/release")
+async def release_funded_account_assignment(
+    broker_account_id: UUID,
+    payload: FundedAssignmentReleaseIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Release a flat, unused account's funded profile assignment so a new profile can be assigned.
+
+    Refused while any deployment, reservation, exposure, protection, position or working order
+    remains. Nothing is deleted; the release is recorded as an ACCOUNT_RELEASED audit event.
+    """
+    from ...services.live.funded_account_state_service import FundedAccountStateError, release_funded_assignment
+    row = await get_broker_account_or_404(db, broker_account_id, current_user)
+    try:
+        state = await release_funded_assignment(db, broker_account_id=row.id, user_id=row.user_id,
+                                                reason=payload.reason, released_by=user_id_from(current_user))
+    except FundedAccountStateError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await db.commit()
+    return success_response({"broker_account_id": str(row.id), "status": state.status,
+                             "state_version": int(state.state_version)}, "Funded assignment released")
+
+
+async def _persist_tradelocker_test_snapshot(db: AsyncSession, row: BrokerAccount, result) -> None:
+    """Display-only: store the verified TradeLocker /state snapshot (balance, projectedBalance equity,
+    day P&L) so the Brokers page shows real equity right after Test/Sync. Written under
+    metadata_json['account_snapshot'], which Standard capital sizing never reads. Never raises."""
+    try:
+        if not getattr(result, "connected", False) or str(row.broker_code or row.broker_name).upper() != "TRADELOCKER":
+            return
+        details = (getattr(result, "raw", None) or {}).get("state")
+        if not isinstance(details, dict):
+            return
+        from ...services.brokers.tradelocker import TradeLockerAdapter
+        from ...services.live.account_snapshot_service import build_account_snapshot, persist_account_snapshot
+        snapshot = build_account_snapshot({"connected": True, "balance": result.balance, "currency": result.currency,
+                                           **TradeLockerAdapter.financial_snapshot(details)}, provider="TRADELOCKER")
+        if snapshot is not None:
+            await persist_account_snapshot(db, row.id, snapshot)
+            await db.commit()
+    except Exception:
+        await db.rollback()
+
+
 @router.post("/{broker_account_id}/test")
 async def test_broker_connection(broker_account_id: UUID, db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
     row = await get_broker_account_or_404(db, broker_account_id, current_user)
@@ -990,6 +1048,7 @@ async def test_broker_connection(broker_account_id: UUID, db: AsyncSession = Dep
     if hasattr(row, "last_connection_result"):
         row.last_connection_result = payload
     await db.commit()
+    await _persist_tradelocker_test_snapshot(db, row, result)
     await db.refresh(row)
     return success_response({"broker_account": dump_one(BrokerAccountOut, row), "connection": payload}, "Broker connection tested")
 
@@ -1107,6 +1166,7 @@ async def sync_tradelocker_account(broker_account_id: UUID, db: AsyncSession = D
     row.last_connected_at = datetime.now(timezone.utc)
     row.metadata_json = {**(row.metadata_json or {}), "tradelocker_symbols_preview": symbols[:25], "tradelocker_symbols_synced": len(symbols)}
     await db.commit()
+    await _persist_tradelocker_test_snapshot(db, row, result)
     await db.refresh(row)
     return success_response({"broker_account": dump_one(BrokerAccountOut, row), "symbols_count": len(symbols)}, "TradeLocker account synced")
 

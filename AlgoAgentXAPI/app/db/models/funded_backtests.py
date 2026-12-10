@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import Boolean, Column, Date, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -26,6 +26,14 @@ class FundedAccountProfile(Base):
     description = Column(Text, nullable=True)
     payout_config = Column(JSONB, nullable=True)
     rules_json = Column(JSONB, nullable=True)
+    # Funded V1 Phase 6: versioning + lineage. `version` is the current editable version; every
+    # saved version is kept immutable in funded_account_profile_versions. A duplicate records the
+    # template (and its version) it was copied from; template edits never touch copies.
+    version = Column(Integer, nullable=False, server_default="1")
+    source_template_id = Column(PG_UUID(as_uuid=True), ForeignKey("funded_account_profiles.id", ondelete="SET NULL"), nullable=True, index=True)
+    source_template_version = Column(Integer, nullable=True)
+    # Informational metadata (purchase date, add-ons) and user risk defaults. Never firm rules.
+    metadata_json = Column(JSONB, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
@@ -35,6 +43,25 @@ class FundedAccountProfile(Base):
     __table_args__ = (
         Index("ix_funded_profiles_user_active", "user_id", "is_active"),
         Index("ix_funded_profiles_template_active", "is_template", "is_active"),
+    )
+
+
+class FundedAccountProfileVersion(Base):
+    """Immutable saved version of a funded profile (full rule snapshot). Never updated after insert."""
+    __tablename__ = "funded_account_profile_versions"
+
+    id = Column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    profile_id = Column(PG_UUID(as_uuid=True), ForeignKey("funded_account_profiles.id", ondelete="CASCADE"), nullable=False)
+    version = Column(Integer, nullable=False)
+    snapshot = Column(JSONB, nullable=False)
+    rule_status = Column(String(30), nullable=False)
+    created_by = Column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("profile_id", "version", name="uq_funded_profile_versions_profile_version"),
+        CheckConstraint("version >= 1", name="ck_funded_profile_versions_version"),
+        CheckConstraint("rule_status IN ('COMPLETE', 'RULES_INCOMPLETE')", name="ck_funded_profile_versions_rule_status"),
     )
 
 

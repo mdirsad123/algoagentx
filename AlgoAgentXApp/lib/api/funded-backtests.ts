@@ -71,11 +71,68 @@ export interface FundedAccountProfile {
   rules_json?: Record<string, unknown> | null;
   phases: FundedAccountPhase[];
   risk_tiers: FundedRiskTier[];
+  /** Phase 6: informational metadata + user risk defaults (never firm rules). */
+  metadata_json?: FundedProfileMetadata | null;
+  /** Phase 6 (server-managed, read-only). */
+  version?: number;
+  source_template_id?: string | null;
+  source_template_version?: number | null;
+  ownership?: "TEMPLATE" | "PRIVATE";
+  rule_validation?: FundedRuleValidation;
   created_at?: string;
   updated_at?: string;
 }
 
-export type FundedProfilePayload = Omit<FundedAccountProfile, "id" | "user_id" | "created_at" | "updated_at">;
+export interface FundedRuleIssue { field: string; message: string }
+
+export interface FundedRuleValidation {
+  status: "COMPLETE" | "RULES_INCOMPLETE";
+  issues: FundedRuleIssue[];
+  phases: Record<string, { status: "COMPLETE" | "RULES_INCOMPLETE"; issues: FundedRuleIssue[] }>;
+  phase_number?: number | null;
+}
+
+export interface FundedRiskDefaults {
+  risk_mode: "FIXED" | "DYNAMIC";
+  fixed_risk_pct?: number | null;
+  safety_buffer_pct?: number;
+}
+
+export interface FundedProfileMetadata {
+  purchase_date?: string | null;
+  add_ons?: string[];
+  notes?: string | null;
+  risk_defaults?: FundedRiskDefaults | null;
+}
+
+export interface FundedProfileVersion {
+  version: number;
+  rule_status: "COMPLETE" | "RULES_INCOMPLETE";
+  created_at?: string | null;
+  recorded: boolean;
+  current: boolean;
+  snapshot: Record<string, any>;
+}
+
+export type FundedProfilePayload = Omit<FundedAccountProfile, "id" | "user_id" | "created_at" | "updated_at" | "version" | "source_template_id" | "source_template_version" | "ownership" | "rule_validation">;
+
+/** Strip server-managed fields before create/update. */
+export function toProfilePayload(profile: FundedProfilePayload & Partial<FundedAccountProfile>): FundedProfilePayload {
+  const { id: _id, user_id: _user, created_at: _c, updated_at: _u, version: _v, source_template_id: _s, source_template_version: _sv, ownership: _o, rule_validation: _r, ...rest } = profile;
+  return rest;
+}
+
+const PROFILE_LEVEL_FIELDS = ["challenge_type", "account_currency", "metadata_json"];
+
+/** RULES_INCOMPLETE issues for a profile; with a phase, that phase's issues plus profile-level ones. */
+export function profileRuleIssues(profile: FundedAccountProfile | null | undefined, phaseNumber?: number | null): FundedRuleIssue[] {
+  const validation = profile?.rule_validation;
+  if (!validation) return [];
+  const phase = phaseNumber != null ? validation.phases?.[String(phaseNumber)] : undefined;
+  if (!phase) return validation.issues || [];
+  const profileLevel = (validation.issues || []).filter((i) => PROFILE_LEVEL_FIELDS.some((f) => i.field === f || i.field.startsWith(`${f}.`)));
+  return [...profileLevel, ...(phase.issues || [])];
+}
 
 export interface FundedRunRequest {
   profile_id: string;
@@ -91,6 +148,8 @@ export interface FundedRunRequest {
   fixed_risk_pct?: number | null;
   safety_buffer_pct?: number;
   configured_max_risk_pct?: number | null;
+  /** Funded V1: one run simulates one phase; omitted = the profile's first phase. */
+  phase_number?: number | null;
 }
 
 export interface FundedBacktestBillingPreview {
@@ -218,8 +277,23 @@ export const fundedBacktestsApi = {
     const response = await axiosInstance.post<ApiEnvelope<FundedAccountProfile> | FundedAccountProfile>("/api/v1/funded-backtests/profiles", payload);
     return unwrap(response.data);
   },
-  async updateProfile(id: string, payload: FundedProfilePayload): Promise<FundedAccountProfile> {
-    const response = await axiosInstance.put<ApiEnvelope<FundedAccountProfile> | FundedAccountProfile>(`/api/v1/funded-backtests/profiles/${id}`, payload);
+  async updateProfile(id: string, payload: FundedProfilePayload, expectedVersion: number): Promise<FundedAccountProfile> {
+    const response = await axiosInstance.put<ApiEnvelope<FundedAccountProfile> | FundedAccountProfile>(
+      `/api/v1/funded-backtests/profiles/${id}`, { ...payload, expected_version: expectedVersion },
+    );
+    return unwrap(response.data);
+  },
+  async duplicateProfile(id: string, name?: string): Promise<FundedAccountProfile> {
+    const response = await axiosInstance.post<ApiEnvelope<FundedAccountProfile> | FundedAccountProfile>(`/api/v1/funded-backtests/profiles/${id}/duplicate`, name ? { name } : {});
+    return unwrap(response.data);
+  },
+  async listProfileVersions(id: string): Promise<FundedProfileVersion[]> {
+    const response = await axiosInstance.get<ApiEnvelope<FundedProfileVersion[]> | FundedProfileVersion[]>(`/api/v1/funded-backtests/profiles/${id}/versions`);
+    const data = unwrap(response.data);
+    return Array.isArray(data) ? data : [];
+  },
+  async activateProfile(id: string): Promise<{ id: string; is_active: boolean }> {
+    const response = await axiosInstance.post<ApiEnvelope<{ id: string; is_active: boolean }> | { id: string; is_active: boolean }>(`/api/v1/funded-backtests/profiles/${id}/activate`);
     return unwrap(response.data);
   },
   async deactivateProfile(id: string): Promise<{ id: string; is_active: boolean }> {
@@ -447,5 +521,137 @@ export const fundedReportingApi = {
     const path = kind === "csv" ? `/${id}/export/trades.csv` : `/${id}/export/${kind}`;
     const response = await axiosInstance.get(`/api/v1/funded-backtests${path}`, { responseType: "blob", timeout: HEAVY_API_TIMEOUT_MS });
     return response.data;
+  },
+};
+
+// ---------------------------------------------------------------- Admin -> Funded Profiles
+// Global template management + read-only oversight of every user's funded profiles.
+// Server-enforced (admin session + MFA); account numbers arrive masked, credentials never.
+
+export type AdminProfileType = "ALL" | "TEMPLATE" | "PRIVATE";
+
+export interface AdminFundedAssignment {
+  account_state_id: string;
+  broker_account_id: string;
+  owner_email?: string | null;
+  owner_name?: string | null;
+  broker_name?: string | null;
+  account_label?: string | null;
+  account_mode?: string | null;
+  account_number_masked?: string | null;
+  phase_number: number;
+  status: string;
+  protection_status?: string | null;
+  frozen_profile_version: number;
+  snapshot_taken_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface AdminFundedProfileSummary {
+  id: string;
+  name: string;
+  profile_type: "TEMPLATE" | "PRIVATE";
+  owner: { id: string; email: string; name?: string | null } | null;
+  provider_name?: string | null;
+  challenge_type: string;
+  phase_count: number;
+  account_size: number | string;
+  account_currency: string;
+  version: number;
+  is_active: boolean;
+  rule_status: "COMPLETE" | "RULES_INCOMPLETE";
+  source_template_id?: string | null;
+  source_template_version?: number | null;
+  assignment_status: "ASSIGNED" | "UNASSIGNED";
+  assigned_account_count: number;
+  primary_assignment: AdminFundedAssignment | null;
+  deployment_count: number;
+  copy_count: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface AdminFundedTemplate extends FundedAccountProfile {
+  usage: AdminFundedProfileSummary;
+}
+
+export interface AdminFundedAccountDetail extends AdminFundedAssignment {
+  broker_status?: string | null;
+  phase_name?: string | null;
+  behind_current_version: boolean;
+  rule_engine_version?: string | null;
+  rule_timezone?: string | null;
+  daily_reset_time?: string | null;
+  initial_account_size?: number | string | null;
+  account_currency?: string | null;
+  lock_reason?: string | null;
+  breach_rule?: string | null;
+  last_verified_balance?: number | string | null;
+  last_verified_equity?: number | string | null;
+  broker_snapshot_at?: string | null;
+  max_loss_floor?: number | string | null;
+  trading_days?: number;
+  qualifying_days?: number;
+  target_progress_pct?: number | string | null;
+  phase_rules?: Record<string, any>;
+}
+
+export interface AdminFundedProfileDetail {
+  summary: AdminFundedProfileSummary;
+  profile: FundedAccountProfile;
+  owner: { id: string; email: string; name?: string | null } | null;
+  versions: FundedProfileVersion[];
+  accounts: AdminFundedAccountDetail[];
+  deployments: Array<{ id: string; name: string; status: string; mode?: string | null; phase_number?: number | null; frozen_profile_version: number }>;
+  read_only: boolean;
+}
+
+export interface AdminFundedProfileFilters {
+  q?: string;
+  profile_type?: AdminProfileType;
+  challenge_type?: string;
+  status?: "ALL" | "ACTIVE" | "INACTIVE";
+  assignment?: "ALL" | "ASSIGNED" | "UNASSIGNED";
+  page?: number;
+  page_size?: number;
+}
+
+export interface AdminFundedProfilePage {
+  items: AdminFundedProfileSummary[];
+  total: number;
+  page: number;
+  page_size: number;
+  totals: { templates: number; private: number };
+}
+
+const ADMIN_FUNDED = "/api/v1/admin/funded-profiles";
+
+export const adminFundedProfilesApi = {
+  async listTemplates(): Promise<AdminFundedTemplate[]> {
+    const data = unwrap((await axiosInstance.get<ApiEnvelope<AdminFundedTemplate[]>>(`${ADMIN_FUNDED}/templates`)).data);
+    return Array.isArray(data) ? data : [];
+  },
+  async createTemplate(payload: FundedProfilePayload): Promise<FundedAccountProfile> {
+    return unwrap((await axiosInstance.post<ApiEnvelope<FundedAccountProfile>>(`${ADMIN_FUNDED}/templates`, { ...payload, is_template: true })).data);
+  },
+  async updateTemplate(id: string, payload: FundedProfilePayload, expectedVersion: number): Promise<FundedAccountProfile> {
+    return unwrap((await axiosInstance.put<ApiEnvelope<FundedAccountProfile>>(`${ADMIN_FUNDED}/templates/${id}`, { ...payload, is_template: true, expected_version: expectedVersion })).data);
+  },
+  async activateTemplate(id: string): Promise<{ id: string; is_active: boolean }> {
+    return unwrap((await axiosInstance.post<ApiEnvelope<{ id: string; is_active: boolean }>>(`${ADMIN_FUNDED}/templates/${id}/activate`)).data);
+  },
+  async deactivateTemplate(id: string): Promise<{ id: string; is_active: boolean }> {
+    return unwrap((await axiosInstance.post<ApiEnvelope<{ id: string; is_active: boolean }>>(`${ADMIN_FUNDED}/templates/${id}/deactivate`)).data);
+  },
+  async templateVersions(id: string): Promise<FundedProfileVersion[]> {
+    const data = unwrap((await axiosInstance.get<ApiEnvelope<FundedProfileVersion[]>>(`${ADMIN_FUNDED}/templates/${id}/versions`)).data);
+    return Array.isArray(data) ? data : [];
+  },
+  async listProfiles(filters: AdminFundedProfileFilters = {}): Promise<AdminFundedProfilePage> {
+    const params = Object.fromEntries(Object.entries(filters).filter(([, v]) => v !== undefined && v !== "" && v !== null));
+    return unwrap((await axiosInstance.get<ApiEnvelope<AdminFundedProfilePage>>(`${ADMIN_FUNDED}/profiles`, { params })).data);
+  },
+  async getProfile(id: string): Promise<AdminFundedProfileDetail> {
+    return unwrap((await axiosInstance.get<ApiEnvelope<AdminFundedProfileDetail>>(`${ADMIN_FUNDED}/profiles/${id}`)).data);
   },
 };

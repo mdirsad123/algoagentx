@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Activity, Link2, RefreshCw, Settings, ShieldCheck } from "lucide-react";
+import { ArrowLeft, Link2, RefreshCw, Settings, ShieldCheck } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { GlassCard } from "@/components/ui/GlassCard";
@@ -11,11 +11,15 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { PageShell } from "@/components/ui/PageShell";
 import { OrderCalculationAuditPanel } from "@/components/live/OrderCalculationAuditPanel";
 import { ManualSignalVerificationPanel } from "@/components/live/ManualSignalVerificationPanel";
+import { FundedAccountProtectionPanel } from "@/components/live/FundedAccountProtectionPanel";
+import { FundedAssignmentPanel } from "@/components/live/FundedAssignmentPanel";
 import { useToast } from "@/components/shared/toast";
 import { liveTradingApi } from "@/lib/api/live-trading";
 import axiosInstance from "@/lib/axios";
-import type { BrokerAccount, LiveCandleSnapshot, FullDryTestResponse, LiveDeploymentSummary, LiveLatencyResponse, LivePipelineHealth, LiveReadiness, LiveReadinessCheck, StrategyDeployment } from "@/types/live-trading";
+import type { BrokerAccount, LiveCandleSnapshot, FullDryTestResponse, LiveDeploymentSummary, LivePipelineHealth, LiveReadiness, LiveReadinessCheck, StrategyDeployment } from "@/types/live-trading";
 import { formatDateTimeIST } from "@/lib/timezone";
+import { dayBoundaryText, pnlSourceText, todayPnlAvailable } from "@/lib/live/today-pnl";
+import { accountTargetMetrics, fmtPct, fmtSignedPct, targetMetrics } from "@/lib/live/target-metrics";
 
 const date = (value?: string | null) => formatDateTimeIST(value);
 const dateWithSeconds = (value?: string | null) => formatDateTimeIST(value, { seconds: true });
@@ -139,164 +143,6 @@ function readinessTheme(status?: string) {
   return { title: "Not ready yet", badge: "border-red-400/30 bg-red-400/20 text-red-100", panel: "border-red-400/20 bg-red-400/10" };
 }
 
-function LiveFlowPanel() {
-  const steps = [
-    "Persistent broker stream receives a closed candle",
-    "Candle is stored and published through Redis",
-    "Strategy, safety and risk checks run",
-    "Order is sent on the persistent broker session",
-    "Broker ACK/fill and positions are synchronized",
-  ];
-  return (
-    <GlassCard className="mb-6 p-6" hoverEffect={false}>
-      <div className="mb-4 flex items-center gap-2">
-        <Activity className="h-5 w-5 text-emerald-300" />
-        <div>
-          <h2 className="text-xl font-bold text-white">How Live Trading Works</h2>
-          <p className="text-sm text-purple-200">Simple beginner view of what AlgoAgentX does when live automation is enabled.</p>
-        </div>
-      </div>
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-5">
-        {steps.map((step, index) => (
-          <div key={step} className="rounded-xl border border-white/10 bg-white/5 p-4 text-sm text-purple-100">
-            <div className="mb-2 flex h-7 w-7 items-center justify-center rounded-full bg-emerald-400/20 text-sm font-bold text-emerald-100">{index + 1}</div>
-            {step}
-          </div>
-        ))}
-      </div>
-      <div className="mt-4 grid grid-cols-1 gap-3 text-sm text-purple-100 md:grid-cols-2">
-        <div className="rounded-xl border border-white/10 bg-white/5 p-4"><span className="font-semibold text-white">Auto Runner</span> checks every new closed candle.</div>
-        <div className="rounded-xl border border-white/10 bg-white/5 p-4"><span className="font-semibold text-white">Auto Trade</span> places an order only when strategy gives BUY/SELL and risk preview passes.</div>
-        <div className="rounded-xl border border-white/10 bg-white/5 p-4"><span className="font-semibold text-white">Broker Sync</span> reads positions/orders from broker. It does not place new orders.</div>
-        <div className="rounded-xl border border-white/10 bg-white/5 p-4"><span className="font-semibold text-white">Dry Run</span> tests strategy signal without placing order.</div>
-        <div className="rounded-xl border border-white/10 bg-white/5 p-4"><span className="font-semibold text-white">DEMO mode</span> sends orders to your connected demo broker.</div>
-        <div className="rounded-xl border border-white/10 bg-white/5 p-4"><span className="font-semibold text-white">LIVE mode</span> sends orders only after broker connection, readiness, and safety checks pass.</div>
-      </div>
-    </GlassCard>
-  );
-}
-
-function LivePipelineCard({ latency, health, healthError, provider }: { latency: LiveLatencyResponse | null; health: LivePipelineHealth | null; healthError?: string; provider: string }) {
-  const latest = latency?.latest;
-  const timeline = latest?.timeline || {};
-  const t0 = timeline.t0_expected_close_at ? new Date(timeline.t0_expected_close_at).getTime() : null;
-  const offset = (field: string) => {
-    const value = timeline[field];
-    if (!value || t0 === null) return "Pending";
-    return `+${Math.max(0, new Date(value).getTime() - t0).toLocaleString()} ms`;
-  };
-  const metric = (key: string, percentile: "p50" | "p95") => {
-    const value = latency?.rollup?.[key]?.[percentile];
-    return value === null || value === undefined ? "—" : `${Number(value).toFixed(1)} ms`;
-  };
-  const market = health?.workers?.live_market_worker;
-  const strategy = health?.workers?.live_strategy_worker;
-  const reconcile = health?.workers?.live_reconcile_worker;
-  const positionManager = health?.workers?.live_position_manager_worker;
-  const legacyRunner = health?.workers?.live_legacy_runner_worker;
-  const tradeLockerCandle = health?.workers?.live_tradelocker_candle_worker;
-  const isTradeLocker = provider === "TRADELOCKER";
-  const isCTrader = provider === "CTRADER" || provider === "CTRADER_API";
-  const connections = market?.connections || {};
-  const connection = health?.connection || Object.values(connections)[0];
-  const flagsEnabled = Boolean(
-    health?.event_pipeline_enabled
-      && health?.market_worker_enabled
-      && health?.strategy_stream_enabled
-      && health?.reconcile_worker_enabled
-      && (health?.position_manager_worker_enabled !== false)
-      && (isCTrader ? health?.persistent_ctrader_enabled : true)
-  );
-  const marketStatus = !health ? "CHECKING" : !health.event_pipeline_enabled || !health.market_worker_enabled ? "DISABLED" : market?.status || "OFFLINE";
-  const strategyStatus = !health ? "CHECKING" : !health.event_pipeline_enabled || !health.strategy_stream_enabled ? "DISABLED" : strategy?.status || "OFFLINE";
-  const reconcileStatus = !health ? "CHECKING" : !health.event_pipeline_enabled || !health.reconcile_worker_enabled ? "DISABLED" : reconcile?.status || "OFFLINE";
-  const positionManagerStatus = !health ? "CHECKING" : !health.position_manager_worker_enabled ? "DISABLED" : positionManager?.status || "OFFLINE";
-  const connectionStatus = !health ? "CHECKING" : !isCTrader ? "BROKER API" : !health.event_pipeline_enabled || !health.persistent_ctrader_enabled ? "DISABLED" : connection?.state || "OFFLINE";
-  const legacyProcessing = legacyRunner?.status === "HEALTHY" && legacyRunner?.phase === "PROCESSING";
-  const legacyRunnerDisplay = !health ? "CHECKING" : legacyProcessing ? "PROCESSING" : (legacyRunner?.status || "OFFLINE");
-  const legacyMode = Boolean(!isCTrader && legacyRunner?.status === "HEALTHY"
-    && (!isTradeLocker || tradeLockerCandle?.status === "HEALTHY"));
-  const eventMode = Boolean(
-    flagsEnabled
-      && [marketStatus, strategyStatus, reconcileStatus, positionManagerStatus].every((value) => value === "HEALTHY" || value === "DEGRADED")
-      && isCTrader && connectionStatus === "CONNECTED"
-  );
-  const disabledFlags = health ? [
-    !health.event_pipeline_enabled && "LIVE_EVENT_PIPELINE_ENABLED",
-    !health.market_worker_enabled && "LIVE_MARKET_WORKER_ENABLED",
-    !health.strategy_stream_enabled && "LIVE_STRATEGY_STREAM_ENABLED",
-    !health.reconcile_worker_enabled && "LIVE_RECONCILE_WORKER_ENABLED",
-    isCTrader && !health.persistent_ctrader_enabled && "CTRADER_PERSISTENT_CONNECTION_ENABLED",
-  ].filter(Boolean) as string[] : [];
-  const statusClass = (value?: string) => value === "HEALTHY" || value === "CONNECTED" ? "text-emerald-200" : value === "DISABLED" ? "text-yellow-200" : value === "CHECKING" ? "text-purple-200" : value ? "text-amber-200" : "text-red-200";
-
-  return (
-    <GlassCard className="mb-6 p-6" hoverEffect={false}>
-      <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-start">
-        <div>
-          <div className="flex items-center gap-2"><Activity className="h-5 w-5 text-cyan-300" /><h2 className="text-xl font-bold text-white">Connection & End-to-End Latency</h2></div>
-          <p className="mt-1 text-sm text-purple-200">Observer-only diagnostics. The browser is not part of the candle → strategy → order path.</p>
-        </div>
-        <Badge className={(eventMode || legacyMode) ? "border-emerald-400/30 bg-emerald-400/20 text-emerald-100" : !health ? "border-purple-400/30 bg-purple-400/20 text-purple-100" : "border-yellow-400/30 bg-yellow-400/20 text-yellow-100"}>
-          {legacyMode ? "LEGACY POLLING RUNNER ACTIVE" : eventMode ? "EVENT PIPELINE ACTIVE" : !health ? "HEALTH CHECK PENDING" : disabledFlags.length && isCTrader ? "EVENT PIPELINE DISABLED" : "RUNNER STARTING / DEGRADED"}
-        </Badge>
-      </div>
-      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
-        <MetricCard label={isCTrader ? `cTrader ${connection?.environment || health?.deployment_environment || ""}`.trim() : `${provider} REST (not event stream)`} value={connectionStatus} />
-        <MetricCard label={isCTrader ? "Market Worker" : isTradeLocker ? "TradeLocker Candle Worker" : "Legacy Market/Strategy"} value={isCTrader ? marketStatus : isTradeLocker ? (tradeLockerCandle?.status || "OFFLINE") : legacyRunnerDisplay} />
-        <MetricCard label={isCTrader ? "Strategy Worker" : "Legacy Strategy Runner"} value={isCTrader ? strategyStatus : legacyRunnerDisplay} />
-        <MetricCard label="Reconcile Worker" value={reconcileStatus} />
-        <MetricCard label="Position Manager" value={positionManagerStatus} />
-        <MetricCard label="Close → Send p50" value={metric("close_to_order_send_ms", "p50")} />
-        <MetricCard label="Close → Send p95" value={metric("close_to_order_send_ms", "p95")} />
-      </div>
-      {!isCTrader && legacyProcessing && (
-        <p className="mt-2 text-xs text-amber-100">
-          Legacy scheduler is PROCESSING (cycle started {legacyRunner?.cycle_started_at ? dateWithSeconds(String(legacyRunner.cycle_started_at)) : "unknown"}).
-          This means the worker is alive, not that the latest M5 candle has been evaluated. Check Last Processed Candle for execution lag.
-        </p>
-      )}
-      {!isCTrader && <p className="mt-2 text-xs text-purple-200">REST polling: close-to-send p50/p95 needs recorded real order sends; HOLD-only candles cannot produce these metrics. Broker ACK/fill appears only when confirmed by the broker.</p>}
-      {healthError && (
-        <div className="mt-4 rounded-xl border border-red-400/30 bg-red-500/10 p-3 text-sm text-red-100">
-          Pipeline health API error: <span className="font-semibold">{healthError}</span>. The worker containers may still be running; check the API build/route and Redis heartbeat keys.
-        </div>
-      )}
-      {isCTrader && disabledFlags.length > 0 && (
-        <div className="mt-4 rounded-xl border border-yellow-400/30 bg-yellow-500/10 p-3 text-sm text-yellow-100">
-          Docker containers may be running but these workers are intentionally idle because API environment flags are OFF: <span className="font-semibold">{disabledFlags.join(", ")}</span>. Set them to true in <code>.env.prod</code> and recreate API + live workers.
-        </div>
-      )}
-      {health && (isCTrader ? disabledFlags.length === 0 && !eventMode : !legacyMode) && (
-        <div className="mt-4 rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-sm text-amber-100">
-          {isCTrader ? <>Event pipeline not fully healthy. Market feeds: <span className="font-semibold">{String(market?.feeds ?? 0)}</span>.</> : "Legacy broker polling/strategy worker is not reporting all required heartbeats; broker candle delivery may be delayed."}
-          {health.redis_error ? <span> Redis health read: <span className="font-semibold">{String(health.redis_error)}</span>.</span> : null}
-          {market?.last_error ? <span> Market worker: <span className="font-semibold">{String(market.last_error)}</span>.</span> : null}
-          {strategy?.last_error ? <span> Strategy worker: <span className="font-semibold">{String(strategy.last_error)}</span>.</span> : null}
-          {reconcile?.last_error ? <span> Reconcile worker: <span className="font-semibold">{String(reconcile.last_error)}</span>.</span> : null}
-        </div>
-      )}
-      <div className="mt-4 grid grid-cols-2 gap-2 text-sm md:grid-cols-4 xl:grid-cols-7">
-        {[
-          ["Broker event", "t1_broker_event_received_at"],
-          ["DB stored", "t3_candle_db_commit_at"],
-          ["Strategy start", "t6_strategy_started_at"],
-          ["Signal ready", "t8_signal_persisted_at"],
-          ["Order sent", "t12_order_request_sent_at"],
-          ["Broker accepted", "t13_broker_order_accepted_at"],
-          ["Filled", "t14_broker_fill_received_at"],
-        ].map(([label, field]) => <div key={field} className="rounded-xl border border-white/10 bg-white/5 p-3"><p className="text-xs text-purple-300">{label}</p><p className="mt-1 font-semibold text-white">{offset(field)}</p></div>)}
-      </div>
-      <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs text-purple-200">
-        <span>Trace: <span className="text-white">{latest?.trace_id || "No completed candle trace yet"}</span></span>
-        <span>Status: <span className={statusClass(latest?.status)}>{latest?.status || "WAITING"}</span></span>
-        <span>Reconnects: <span className="text-white">{connection?.reconnect_count ?? 0}</span></span>
-        <span>Close → fill p50/p95: <span className="text-white">{metric("close_to_fill_ms", "p50")} / {metric("close_to_fill_ms", "p95")}</span></span>
-      </div>
-    </GlassCard>
-  );
-}
-
 function ReadinessChecklist({ readiness, onRunFullDryTest, dryTestDisabled }: { readiness: LiveReadiness | null; onRunFullDryTest: () => void; dryTestDisabled?: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const theme = readinessTheme(readiness?.overall_status);
@@ -352,7 +198,6 @@ export default function LiveDeploymentDetailPage() {
   const [summary, setSummary] = useState<LiveDeploymentSummary | null>(null);
   const [readiness, setReadiness] = useState<LiveReadiness | null>(null);
   const [candleSnapshot, setCandleSnapshot] = useState<LiveCandleSnapshot | null>(null);
-  const [latency, setLatency] = useState<LiveLatencyResponse | null>(null);
   const [pipelineHealth, setPipelineHealth] = useState<LivePipelineHealth | null>(null);
   const [pipelineHealthError, setPipelineHealthError] = useState("");
   const [brokerAccounts, setBrokerAccounts] = useState<BrokerAccount[]>([]);
@@ -380,10 +225,21 @@ export default function LiveDeploymentDetailPage() {
   const runtimeInFlight = useRef<Record<string, number>>({});
 
   const metrics = summary?.metrics;
+  // Display-only target metrics: the account-level saved target metric (BALANCE/EQUITY) and the
+  // profile's initial size; backend target-reached/qualification logic is unchanged.
+  const fundedTarget = useMemo(() => {
+    const funded = summary?.funded;
+    if (!funded) return targetMetrics(null, null, null);
+    if (funded.account?.target) {
+      return accountTargetMetrics({ ...funded.account, initial_account_size: funded.account.initial_account_size ?? (funded.profile?.account_size == null ? null : String(funded.profile.account_size)) });
+    }
+    return targetMetrics(funded.profile?.account_size, funded.guard?.target_balance, funded.guard?.balance ?? funded.broker?.balance);
+  }, [summary?.funded]);
   const broker = summary?.broker;
   const recentSignals = summary?.recent_signals || [];
   const recentOrders = summary?.recent_orders || [];
   const copyOrders = summary?.copy_orders || [];
+  const fundedCopyDispatches = summary?.funded_copy_dispatches || [];
   const copyOpenPositions = summary?.copy_open_positions || [];
   const openPositions = summary?.open_positions || [];
   const recentLogs = summary?.recent_logs || [];
@@ -405,19 +261,9 @@ export default function LiveDeploymentDetailPage() {
   const isPaperDeprecated = mode === "PAPER";
   const brokerProviderLabel = ((broker?.broker_name || broker?.broker_code || candleSnapshot?.source || "MT5") as string).toUpperCase();
   const candleSource = (candleSnapshot?.source || brokerProviderLabel || "MT5").toUpperCase();
-  const pnlSourceLabel = metrics?.broker_pnl_source === "TRADELOCKER_ACCOUNT_STATE"
-    ? "PnL source: TradeLocker account state (broker trading day, net of fees)"
-    : metrics?.broker_pnl_source === "MT5_AGENT_POSITIONS_AND_DEALS"
-    ? "PnL source: MT5 broker positions + today deal history"
-    : metrics?.broker_pnl_source && metrics.broker_pnl_source !== "LOCAL_DEPLOYMENT_RECORDS"
-      ? `PnL source: ${metrics.broker_pnl_source}`
-      : "PnL source: local deployment records (not broker account PnL)";
-  const dayBoundary = String(metrics?.pnl_day_boundary || "");
-  const dayBoundaryLabel = dayBoundary.includes("UTC_FALLBACK") || dayBoundary.includes("FALLBACK_UTC")
-    ? " • Today = UTC day (broker timezone unknown)"
-    : dayBoundary.includes(":ACCOUNT_SETTING") || dayBoundary.includes(":PLATFORM_DEFAULT")
-    ? ` • Today = ${dayBoundary.split(":")[0]} day`
-    : "";
+  const pnlSourceLabel = pnlSourceText(metrics?.broker_pnl_source);
+  const dayBoundaryLabel = dayBoundaryText(metrics);
+  const todayAvailable = todayPnlAvailable(metrics);
   const isUpstoxBroker = brokerProviderLabel === "UPSTOX";
   const connectedMt5Broker = useMemo(
     () => brokerAccounts.find((item) => item.status === "CONNECTED" && (item.mode === "DEMO" || item.mode === "LIVE")),
@@ -473,12 +319,6 @@ export default function LiveDeploymentDetailPage() {
         "Failed to load market candles",
       ),
       ...(diagnosticsOpen.current ? [
-        runResource(
-          "latency",
-          () => liveTradingApi.getDeploymentLatency(deploymentId, 50),
-          setLatency,
-          "Failed to load live latency",
-        ),
         runResource(
           "pipelineHealth",
           () => getDeploymentPipelineHealthDirect(deploymentId),
@@ -826,13 +666,25 @@ export default function LiveDeploymentDetailPage() {
             <MetricCard label="Risk Tier" value={summary.funded.guard?.risk_tier || (summary.funded.risk_mode === "FIXED" ? "Fixed" : "—")} />
             <MetricCard label="Effective Risk" value={pct(summary.funded.guard?.effective_risk_pct)} />
             <MetricCard label="Requested Risk" value={pct(summary.funded.guard?.requested_risk_pct)} />
-            <MetricCard label="Target Progress" value={pct(summary.funded.guard?.target_progress_pct)} />
+            <MetricCard label="Target Progress" value={fmtPct(fundedTarget.progressPct)} />
+            <MetricCard label="Account Return" value={fmtSignedPct(fundedTarget.accountReturnPct)} />
+            <MetricCard label="Profit Required to Target" value={fundedTarget.profitRequired === null ? "—" : formatOptionalMoney(fundedTarget.profitRequired, summary.funded.broker?.currency || summary.funded.profile?.account_currency)} />
             <MetricCard label="Trading Days" value={String(summary.funded.guard?.trading_days ?? 0)} />
             <MetricCard label="Qualifying Days" value={String(summary.funded.guard?.qualifying_days ?? 0)} />
             <MetricCard label="Daily Floor" value={formatOptionalMoney(summary.funded.guard?.daily_floor, summary.funded.broker?.currency || summary.funded.profile?.account_currency)} />
             <MetricCard label="Max DD Floor" value={formatOptionalMoney(summary.funded.guard?.max_floor, summary.funded.broker?.currency || summary.funded.profile?.account_currency)} />
           </div>
           {summary.funded.guard?.limiting_rule && <p className="mt-4 rounded-xl border border-cyan-400/20 bg-cyan-500/10 p-3 text-sm text-cyan-100">Risk reduced by funded guard: <span className="font-semibold">{summary.funded.guard.limiting_rule}</span>. Requested {pct(summary.funded.guard.requested_risk_pct)}, effective {pct(summary.funded.guard.effective_risk_pct)}.</p>}
+          {summary.funded.account && (
+            <FundedAssignmentPanel deploymentId={deploymentId} account={summary.funded.account}
+              currency={summary.funded.broker?.currency || summary.funded.profile?.account_currency}
+              deploymentRunning={isRunning} onUpdated={() => { void refreshBroker(true); }} />
+          )}
+          {summary.funded.account && (
+            <FundedAccountProtectionPanel deploymentId={deploymentId} account={summary.funded.account}
+              currency={summary.funded.broker?.currency || summary.funded.profile?.account_currency}
+              onUpdated={() => { void refreshBroker(true); }} />
+          )}
         </GlassCard>
       )}
 
@@ -885,13 +737,13 @@ export default function LiveDeploymentDetailPage() {
             formatOptionalMoney(metrics?.equity, currency)} />
         <MetricCard label="Realized PnL" value={formatMoney(metrics?.realized_pnl, currency)} />
         <MetricCard label="Unrealized PnL" value={formatMoney(metrics?.unrealized_pnl, currency)} />
-        <MetricCard label="Today PnL" value={formatMoney(metrics?.today_pnl, currency)} />
+        <MetricCard label={todayAvailable ? "Today PnL" : "Today PnL (unavailable)"} value={todayAvailable ? formatMoney(metrics?.today_pnl, currency) : "Unavailable"} />
         <MetricCard label="Open Positions" value={String(metrics?.open_positions ?? 0)} />
         <MetricCard label="Orders Today" value={String(metrics?.orders_today ?? 0)} />
         <MetricCard label="Signals Today" value={String(metrics?.signals_today ?? 0)} />
       </div>
       <div className="mb-6 rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-sm text-purple-100">
-        {pnlSourceLabel}{dayBoundaryLabel}{metrics?.broker_deal_count !== undefined && metrics?.broker_deal_count !== null ? ` • Deals today: ${metrics.broker_deal_count}` : ""}
+        {pnlSourceLabel}{dayBoundaryLabel}{todayAvailable && metrics?.broker_pnl_source === "TRADELOCKER_CLOSED_TRADES" ? ` • Today realized ${formatMoney(metrics?.today_realized_pnl, currency)} (${metrics?.today_closed_trades ?? 0} closes, fees ${formatMoney(metrics?.today_fees, currency)} counted once) + floating ${formatMoney(metrics?.today_unrealized_pnl, currency)}` : ""}{!todayAvailable && metrics?.today_pnl_unavailable_reason ? ` • ${metrics.today_pnl_unavailable_reason}` : ""}{metrics?.broker_deal_count !== undefined && metrics?.broker_deal_count !== null ? ` • Deals today: ${metrics.broker_deal_count}` : ""}
       </div>
 
       <GlassCard className="mb-6 p-6" hoverEffect={false}>
@@ -940,8 +792,6 @@ export default function LiveDeploymentDetailPage() {
         {openPositions.length === 0 ? <NoRows label="No open positions" /> : <div className="responsive-table-wrapper overflow-x-auto"><table className="w-full min-w-[860px] text-left text-sm"><thead className="text-purple-200"><tr><th>Symbol</th><th>Side</th><th>Qty</th><th>Avg Entry</th><th>Current</th><th>SL</th><th>Target</th><th>Partial At</th><th>Partial %</th><th>Partial Status</th><th>Runner</th><th>Unrealized PnL</th><th>Status</th><th>Managed By</th><th>Opened At</th></tr></thead><tbody className="divide-y divide-white/10">{openPositions.map((p) => <tr key={p.id} className="text-purple-50"><td className="py-3">{p.symbol}</td><td>{p.side}</td><td>{num(p.qty)}</td><td>{num(p.avg_entry_price)}</td><td>{num(p.current_price)}</td><td>{num(p.stop_loss)}</td><td>{num(p.target)}</td><td>{p.partial_exit_enabled ? `${num(p.partial_exit_at_r)}R` : "—"}</td><td>{p.partial_exit_enabled ? `${(Number(p.partial_exit_percent || 0) * 100).toFixed(0)}%` : "—"}</td><td>{p.partial_status || "DISABLED"}</td><td>{num(p.planned_runner_size)}</td><td>{formatMoney(p.unrealized_pnl, currency)}</td><td>{p.status}</td><td>{p.managed_by || "Broker SL/TP Sync"}</td><td>{openedAtDisplay(p)}</td></tr>)}</tbody></table></div>}
       </GlassCard>
 
-      <LiveFlowPanel />
-
       <GlassCard className="mb-6 p-6" hoverEffect={false}>
         <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-center">
           <div>
@@ -961,7 +811,6 @@ export default function LiveDeploymentDetailPage() {
 
       {showAdvancedDiagnostics && (
         <>
-          <LivePipelineCard latency={latency} health={pipelineHealth} healthError={pipelineHealthError} provider={broker?.broker_code || candleSnapshot?.source || "UNKNOWN"} />
           <OrderCalculationAuditPanel
             preview={((recentOrders || [])[0]?.raw_response as any)?.audit_preview || ((recentOrders || [])[0]?.raw_response as any)?.sizing}
             latestOrder={(recentOrders || [])[0]}
@@ -1045,7 +894,7 @@ export default function LiveDeploymentDetailPage() {
             </GlassCard>
           </div>
 
-          {(summary?.deployment?.copy_trading_enabled || copyOrders.length > 0 || copyOpenPositions.length > 0) && (
+          {(summary?.deployment?.copy_trading_enabled || copyOrders.length > 0 || copyOpenPositions.length > 0 || fundedCopyDispatches.length > 0) && (
             <>
               <GlassCard className="mb-6 p-6" hoverEffect={false}>
                 <div className="mb-4">
@@ -1104,6 +953,31 @@ export default function LiveDeploymentDetailPage() {
                         ))}
                       </tbody>
                     </table>
+                  </div>
+                )}
+                {showCopyOrderHistory && fundedCopyDispatches.length > 0 && (
+                  <div className="mt-4">
+                    <h3 className="mb-2 text-sm font-bold uppercase tracking-wide text-purple-200">Funded follower outcomes</h3>
+                    <p className="mb-2 text-xs text-purple-200">Each funded follower executes the signal independently on its own account; one follower&apos;s result never affects another. UNKNOWN means the broker request may have been sent and is held for reconciliation (never resent).</p>
+                    <div className="responsive-table-wrapper max-h-[360px] overflow-auto">
+                      <table className="w-full min-w-[1080px] text-left text-sm">
+                        <thead className="sticky top-0 bg-purple-950 text-purple-200">
+                          <tr><th className="p-3">Time</th><th>Source</th><th>Follower</th><th>Account</th><th>Signal</th><th>Status</th><th>Attempts</th><th>Broker Order ID</th><th>Reason</th></tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/10">
+                          {fundedCopyDispatches.map((d) => (
+                            <tr key={d.id} className="text-purple-50">
+                              <td className="p-3">{date(d.created_at)}</td>
+                              <td>{d.source_deployment_name || "Source"}</td>
+                              <td>{d.target_deployment_name || "Follower"}</td>
+                              <td>{[d.target_provider, d.target_broker_label, d.target_mode].filter(Boolean).join(" · ") || "-"}</td>
+                              <td>{d.signal_type}</td><td>{d.status}</td><td>{d.attempts}</td><td>{d.broker_order_id || "-"}</td>
+                              <td className="max-w-[320px] truncate" title={d.reason || "-"}>{d.reason || "-"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 )}
               </GlassCard>

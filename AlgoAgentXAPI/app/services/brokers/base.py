@@ -68,6 +68,14 @@ class BrokerAdapter:
     async def close_position(self, position_id_or_symbol: str, side: str, qty: Decimal) -> BrokerOrderResult:
         raise NotImplementedError
 
+    async def cancel_order(self, order_id: str) -> BrokerOrderResult:
+        """Cancel one pending order by broker order id. Providers without verified semantics do not override."""
+        raise NotImplementedError
+
+    def protection_execution_enabled(self) -> bool:
+        """True only if this adapter may send close/cancel requests (deployment safety gates)."""
+        return False
+
     async def get_positions(self, symbol: str | None = None) -> list[dict[str, Any]]:
         raise NotImplementedError
 

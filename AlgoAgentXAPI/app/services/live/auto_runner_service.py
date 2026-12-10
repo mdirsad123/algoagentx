@@ -664,6 +664,29 @@ async def run_deployment_if_due(db: AsyncSession, deployment_id: UUID, *, force:
                 last_processed=last_processed, first_pending=first_pending,
                 newest=latest_closed_candle_time, timeframe_seconds=interval_s,
             )
+            if (recovery.action == 'WAIT_FOR_BACKFILL' and not force and first_pending is not None
+                    and deployment.broker_account_id
+                    and str(getattr(deployment, 'account_policy_type', 'STANDARD') or 'STANDARD').upper() == 'FUNDED'):
+                # Funded V1 Phase 3: FUNDED deployments own their gap lifecycle
+                # (verified-closed crossing or durable bounded backfill). STANDARD
+                # deployments never take this branch; unsupported providers fall
+                # through to the unchanged conservative wait below.
+                from . import funded_market_recovery as funded_md
+                funded_result = (await funded_md.handle_backfill_wait(
+                    db, deployment, cursor=last_processed, first_pending=_normalize_dt(first_pending),
+                    newest=latest_closed_candle_time) if funded_md.enabled() else None)
+                if funded_result is not None:
+                    if funded_result.get('detail') != 'evaluation_throttled':
+                        await db.refresh(deployment)
+                        moment = utc_now()
+                        deployment.last_runner_at = moment
+                        deployment.last_heartbeat_at = moment
+                        deployment.next_run_at = (calculate_next_runner_at(moment, str(deployment.timeframe or 'M5'),
+                                                                           _strategy_run_delay(deployment))
+                                                  if funded_result.get('ran') else moment + timedelta(seconds=30))
+                        await db.commit()
+                    result.update(funded_result)
+                    return result
             if recovery.action == 'WAIT_FOR_BACKFILL':
                 # Default remains fail-closed. The operator may separately opt
                 # into TradeLocker DEMO/LIVE, source-pinned cold re-seeding after three

@@ -2,6 +2,10 @@ import { getApiBaseUrl } from "@/lib/api-base";
 import axiosInstance from "@/lib/axios";
 import { HEAVY_API_TIMEOUT_MS } from "@/lib/api-timeouts";
 import type {
+  FundedFollowerOptions,
+  FundedFollowerSpec,
+  FundedFollowerCheck,
+  FundedFollowersApplyResponse,
   LiveApprovalRequestPayload,
   LiveTradingApproval,
   BrokerAccount,
@@ -12,6 +16,8 @@ import type {
   BrokerSymbol,
   BrokerTestResponse,
   DeploymentPayload,
+  DeploymentReadiness,
+  FundedInProgressState,
   LiveDeploymentSummary,
   ManualSignalResponse,
   BrokerStatusResponse,
@@ -218,6 +224,12 @@ export const liveTradingApi = {
     return unwrap(response.data);
   },
 
+  /** Release a flat, unused account's funded profile assignment (server refuses otherwise; audited, nothing deleted). */
+  async releaseFundedAssignment(id: string, reason: string): Promise<{ broker_account_id: string; status: string; state_version: number }> {
+    const response = await axiosInstance.post<Envelope<{ broker_account_id: string; status: string; state_version: number }>>(`/api/v1/broker-accounts/${id}/funded-assignment/release`, { reason });
+    return unwrap(response.data);
+  },
+
   async syncBrokerAccount(id: string): Promise<BrokerSyncResponse> {
     const response = await axiosInstance.post<Envelope<BrokerSyncResponse>>(`/api/v1/broker-accounts/${id}/sync`, undefined, { timeout: HEAVY_API_TIMEOUT_MS });
     return unwrap(response.data);
@@ -268,6 +280,18 @@ export const liveTradingApi = {
   async listDeployments(): Promise<StrategyDeployment[]> {
     const response = await axiosInstance.get<Envelope<StrategyDeployment[]>>("/api/v1/live/deployments");
     return toArray<StrategyDeployment>(unwrap(response.data));
+  },
+
+  /** Server-authoritative dry run of create-deployment validation (+ funded guard). Never persists or trades. */
+  async validateDeployment(payload: DeploymentPayload): Promise<DeploymentReadiness> {
+    const response = await axiosInstance.post<Envelope<DeploymentReadiness>>("/api/v1/live/deployments/validate", payload, {timeout: HEAVY_API_TIMEOUT_MS});
+    return unwrap(response.data);
+  },
+
+  /** Read-only: derive an existing in-progress funded account's state from verified broker history. */
+  async deriveFundedInProgressState(payload: { broker_account_id: string; funded_profile_id: string; funded_phase_number: number | null }): Promise<FundedInProgressState> {
+    const response = await axiosInstance.post<Envelope<FundedInProgressState>>("/api/v1/live/deployments/funded-in-progress-state", payload, {timeout: HEAVY_API_TIMEOUT_MS});
+    return unwrap(response.data);
   },
 
   async createDeployment(payload: DeploymentPayload): Promise<StrategyDeployment> {
@@ -340,6 +364,60 @@ export const liveTradingApi = {
     const response = await axiosInstance.patch<Envelope<FundedLiveStatus>>(
       `/api/v1/live/deployments/${id}/funded-risk-plan`,
       payload
+    );
+    return unwrap(response.data);
+  },
+
+  async getFundedFollowers(id: string): Promise<FundedFollowerOptions> {
+    const response = await axiosInstance.get<Envelope<FundedFollowerOptions>>(`/api/v1/live/deployments/${id}/funded-copy/followers`);
+    return unwrap(response.data);
+  },
+
+  async setFundedFollowers(id: string, targetDeploymentIds: string[]): Promise<FundedFollowerOptions> {
+    const response = await axiosInstance.put<Envelope<FundedFollowerOptions>>(
+      `/api/v1/live/deployments/${id}/funded-copy/followers`,
+      { target_deployment_ids: targetDeploymentIds }
+    );
+    return unwrap(response.data);
+  },
+
+  async checkFundedFollower(id: string, spec: FundedFollowerSpec): Promise<FundedFollowerCheck> {
+    const response = await axiosInstance.post<Envelope<FundedFollowerCheck>>(
+      `/api/v1/live/deployments/${id}/funded-copy/followers/check`, spec, { timeout: 30000 }
+    );
+    return unwrap(response.data);
+  },
+
+  /** Keep existing followers and create new ones through the normal create workflow (each independently). */
+  async applyFundedFollowers(id: string, keepDeploymentIds: string[], newFollowers: FundedFollowerSpec[]): Promise<FundedFollowersApplyResponse> {
+    const response = await axiosInstance.post<Envelope<FundedFollowersApplyResponse>>(
+      `/api/v1/live/deployments/${id}/funded-copy/followers/apply`,
+      { keep_deployment_ids: keepDeploymentIds, new_followers: newFollowers },
+      { timeout: 120000 }
+    );
+    return unwrap(response.data);
+  },
+
+  async applyFundedProfileVersion(id: string): Promise<FundedLiveStatus> {
+    const response = await axiosInstance.post<Envelope<FundedLiveStatus>>(
+      `/api/v1/live/deployments/${id}/funded/apply-profile-version`,
+      { confirm: true }
+    );
+    return unwrap(response.data);
+  },
+
+  async confirmFundedOfficialPass(id: string, note?: string): Promise<FundedLiveStatus> {
+    const response = await axiosInstance.post<Envelope<FundedLiveStatus>>(
+      `/api/v1/live/deployments/${id}/funded/confirm-official-pass`,
+      { confirm: true, note: note || null }
+    );
+    return unwrap(response.data);
+  },
+
+  async startFundedPhaseTransition(id: string): Promise<FundedLiveStatus> {
+    const response = await axiosInstance.post<Envelope<FundedLiveStatus>>(
+      `/api/v1/live/deployments/${id}/funded/start-phase-transition`,
+      { confirm: true }
     );
     return unwrap(response.data);
   },

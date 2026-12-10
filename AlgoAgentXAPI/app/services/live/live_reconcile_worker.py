@@ -154,6 +154,13 @@ class LiveReconcileWorker:
         # Independent of the slower reconciliation cycle: balance/equity are
         # refreshed on their own cadence and never wait for position repair.
         snapshot_task = asyncio.create_task(self._account_snapshot_loop())
+        # Funded account-state outbox relay + derived Redis snapshot (no broker I/O).
+        funded_state_task = asyncio.create_task(self._funded_account_state_loop())
+        # Funded account protection (close all / cancel entries / verify flat). Each account is
+        # processed independently with its own timeout; never part of the reconcile cycle.
+        funded_protection_task = asyncio.create_task(self._funded_protection_loop())
+        # Funded copy follower dispatch retry/recovery (each follower independent; never blind resend).
+        funded_copy_task = asyncio.create_task(self._funded_copy_loop())
         try:
             while not self._stop.is_set():
                 try:
@@ -179,8 +186,31 @@ class LiveReconcileWorker:
                 self._manual_task.cancel()
                 await asyncio.gather(self._manual_task, return_exceptions=True)
             snapshot_task.cancel()
+            funded_state_task.cancel()
+            funded_protection_task.cancel()
+            funded_copy_task.cancel()
             health_task.cancel()
-            await asyncio.gather(health_task, snapshot_task, return_exceptions=True)
+            await asyncio.gather(health_task, snapshot_task, funded_state_task, funded_protection_task,
+                                 funded_copy_task, return_exceptions=True)
+
+    async def _funded_account_state_loop(self) -> None:
+        if not bool(getattr(settings, 'funded_account_state_events_enabled', True)):
+            return
+        from .funded_account_state_events import FundedAccountStateWorker
+        worker = FundedAccountStateWorker(async_session, lambda: redis_manager.client, consumer=self.worker_id)
+        await worker.run_forever(self._stop)
+
+    async def _funded_protection_loop(self) -> None:
+        if not bool(getattr(settings, 'funded_protection_enabled', True)):
+            return
+        from .funded_protection_service import protection_loop
+        await protection_loop(async_session, self._stop, owner=str(self.worker_id))
+
+    async def _funded_copy_loop(self) -> None:
+        if not bool(getattr(settings, 'funded_copy_trading_enabled', True)):
+            return
+        from .funded_copy_service import dispatch_loop
+        await dispatch_loop(async_session, self._stop, owner=str(self.worker_id))
 
     async def _account_snapshot_loop(self) -> None:
         """Timestamped TradeLocker balance/equity/PnL snapshot (MT5 uses its agent heartbeat)."""

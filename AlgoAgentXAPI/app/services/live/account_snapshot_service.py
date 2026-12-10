@@ -89,6 +89,64 @@ def snapshot_from_metadata(meta: Any) -> dict[str, Any] | None:
     return snap if isinstance(snap, dict) else None
 
 
+def _money_or_none(value: Any) -> Decimal | None:
+    if value is None or value == "":
+        return None
+    try:
+        return Decimal(str(value))
+    except Exception:
+        return None
+
+
+def account_financial_view(broker_code: str | None, meta: dict, last_test: dict) -> dict:
+    """Balance/equity with their real broker timestamp and source.
+
+    Prefers a consistent (balance, equity) pair from the freshest timestamped
+    source: the background account snapshot (TradeLocker /state), the MT5
+    agent heartbeat, or the last broker sync. Equity is only ever a broker
+    equity value; it is never filled from balance here.
+    """
+    view = {
+        "balance": _money_or_none(last_test.get("balance")),
+        "equity": _money_or_none(last_test.get("equity")),
+        "equity_source": "BROKER_EQUITY" if last_test.get("equity") is not None else None,
+        "snapshot_at": last_test.get("synced_at"),
+        "snapshot_source": "LAST_BROKER_SYNC" if last_test else None,
+        "currency": last_test.get("currency"),
+    }
+    candidates = []
+    agent = meta.get("mt5_agent") if isinstance(meta.get("mt5_agent"), dict) else None
+    if agent and str(broker_code or "").upper() == "MT5" and agent.get("last_heartbeat_at"):
+        candidates.append((_parse(agent.get("last_heartbeat_at")), {
+            "balance": _money_or_none(agent.get("balance")), "equity": _money_or_none(agent.get("equity")),
+            "equity_source": "BROKER_EQUITY" if agent.get("equity") is not None else None,
+            "snapshot_at": agent.get("last_heartbeat_at"), "snapshot_source": "MT5_AGENT_HEARTBEAT",
+            "currency": agent.get("currency") or view["currency"],
+        }))
+    snap = snapshot_from_metadata(meta)
+    if snap and snap.get("snapshot_at"):
+        candidates.append((_parse(snap.get("snapshot_at")), {
+            "balance": _money_or_none(snap.get("balance")), "equity": _money_or_none(snap.get("account_equity")),
+            "equity_source": "BROKER_EQUITY" if snap.get("account_equity") is not None else None,
+            "equity_detail_source": snap.get("account_equity_source"),
+            "snapshot_at": snap.get("snapshot_at"), "snapshot_source": snap.get("source"),
+            "currency": snap.get("currency") or view["currency"],
+            "account_today_pnl": _money_or_none(snap.get("today_pnl")),
+            "account_today_realized_pnl": _money_or_none(snap.get("today_net_pnl")),
+            "account_open_pnl": _money_or_none(snap.get("open_gross_pnl")),
+            "account_today_fees": _money_or_none(snap.get("today_fees")),
+            "account_today_gross_pnl": _money_or_none(snap.get("today_gross_pnl")),
+            "account_positions_count": snap.get("positions_count"),
+            "pnl_day_boundary": snap.get("pnl_day_boundary"),
+        }))
+    current = _parse(view["snapshot_at"])
+    for taken, candidate in candidates:
+        if taken is not None and (current is None or taken >= current):
+            view, current = candidate, taken
+    view.update(snapshot_freshness({"snapshot_at": view.get("snapshot_at")}))
+    return view
+
+
 async def persist_account_snapshot(db, broker_account_id: Any, snapshot: dict[str, Any]) -> None:
     """Atomic JSONB merge: never rewrites other metadata keys (lost-update safe).
 
@@ -119,6 +177,15 @@ async def tradelocker_snapshot_targets(db) -> list[BrokerAccount]:
             ids.add(str(primary))
         if copy_enabled:
             ids.update(str(x) for x in (copies or []) if x)
+    # Funded accounts are refreshed even with no RUNNING deployment, so the funded rule-day baseline is
+    # captured right after the daily reset and the Brokers page shows a fresh balance/equity/day P&L.
+    try:
+        from ...db.models import FundedBrokerAccountState
+        funded = (await db.execute(select(FundedBrokerAccountState.broker_account_id).where(
+            FundedBrokerAccountState.status != "CLOSED"))).scalars().all()
+        ids.update(str(x) for x in funded if x)
+    except Exception:  # funded schema not migrated: Standard targets only
+        await db.rollback()
     if not ids:
         return []
     from ..brokers.factory import get_broker_code
@@ -160,6 +227,15 @@ async def refresh_tradelocker_snapshots(session_factory, redis_client, *, interv
                     return
                 async with session_factory() as db:
                     await persist_account_snapshot(db, account_id, snapshot)
+                    # Same transaction: a funded account's state + outbox event commit with the
+                    # snapshot; accounts without funded state cost one indexed lookup, no write.
+                    from .funded_account_state_service import record_broker_snapshot_safely
+                    await record_broker_snapshot_safely(
+                        db, broker_account_id=account_id, observed_at=datetime.now(timezone.utc),
+                        source="ACCOUNT_SNAPSHOT",
+                        info={"connected": True, "balance": snapshot.get("balance"),
+                              "equity": snapshot.get("account_equity"), "currency": snapshot.get("currency"),
+                              "snapshot_at": snapshot.get("snapshot_at")})
                     await db.commit()
                 stats["refreshed"] += 1
             except asyncio.CancelledError:

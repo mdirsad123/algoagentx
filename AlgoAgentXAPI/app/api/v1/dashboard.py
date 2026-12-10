@@ -27,8 +27,8 @@ CONNECTED_STATUSES = ("CONNECTED", "ACTIVE", "READY")
 COMPLETED_STATUSES = ("COMPLETED", "SUCCESS", "DONE")
 FAILED_STATUSES = ("FAILED", "ERROR", "CANCELLED")
 # Funded runs: anything terminal that is not an engine error counts as a completed simulation.
-FUNDED_NOT_COMPLETED_STATUSES = ("PENDING", "RUNNING", "SIMULATION_ERROR", "FUNDED_SIMULATION_ERROR")
-FUNDED_PASSED_STATUSES = ("PASSED", "PAYOUT_ELIGIBLE", "PAYOUT_READY", "PAYOUT_REQUIREMENTS_MET")
+FUNDED_NOT_COMPLETED_STATUSES = ("PENDING", "RUNNING", "SIMULATION_ERROR", "FUNDED_SIMULATION_ERROR", "RULES_INCOMPLETE")
+FUNDED_PASSED_STATUSES = ("PASSED", "PASS_READY", "PAYOUT_ELIGIBLE", "PAYOUT_READY", "PAYOUT_REQUIREMENTS_MET")
 HIDDEN_STRATEGY_LIFECYCLES = ("ARCHIVED", "CANCELLED")
 OWN_REQUEST_VISIBLE_LIFECYCLES = ("PRIVATE_DEPLOYED", "PUBLISHED", "LIVE_APPROVED", "PRIVATE")
 REQUEST_APPROVED_STATUSES = ("DEPLOYED", "PUBLISHED")
@@ -302,7 +302,7 @@ def normalize_funded_run(row: dict[str, Any]) -> dict[str, Any]:
         "timeframe": row.get("timeframe"),
         "status": status,
         "passed": status in FUNDED_PASSED_STATUSES,
-        "rule_failed": status.startswith("FAILED") or status == "PHASE_FAILED",
+        "rule_failed": status.startswith("FAILED") or status in ("PHASE_FAILED", "BREACHED"),
         "return_pct": ret * 100.0 if ret is not None else None,
         "win_rate_pct": _ratio_to_pct(_num(summary.get("win_rate"))),
         "profit_factor": _num(summary.get("profit_factor")),

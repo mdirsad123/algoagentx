@@ -236,6 +236,36 @@ class Settings(BaseSettings):
     live_account_snapshot_enabled: bool = Field(default=True, description="Background timestamped broker balance/equity snapshot in the reconcile worker")
     live_account_snapshot_interval_seconds: int = Field(default=60, ge=15, le=900, description="Per-account broker account snapshot cadence")
     live_account_snapshot_stale_seconds: int = Field(default=300, ge=30, le=3600, description="Account snapshot age after which the UI labels values stale")
+    funded_account_state_events_enabled: bool = Field(default=True, description="Funded account-state outbox relay + Redis snapshot consumer in the reconcile worker (idles until the Phase 1A/1B migrations exist)")
+    funded_account_state_events_interval_seconds: float = Field(default=2.0, ge=1, le=60, description="Funded account-state outbox relay/consumer cadence")
+    # Funded V1 Phase 3 — FUNDED deployments only; STANDARD scheduling/polling never reads these.
+    funded_market_recovery_enabled: bool = Field(default=True, description="FUNDED TradeLocker M5: broker-calendar-verified session recovery and durable bounded gap backfill")
+    funded_market_recovery_max_backfill_attempts: int = Field(default=3, ge=1, le=10, description="Durable (PostgreSQL) backfill attempts per missing FUNDED candle before DATA_UNAVAILABLE")
+    funded_market_recovery_backoff_seconds: int = Field(default=60, ge=5, le=900, description="Base backoff between FUNDED backfill attempts (doubles per attempt)")
+    funded_market_recovery_backoff_max_seconds: int = Field(default=900, ge=5, le=3600, description="Cap of the FUNDED backfill backoff")
+    funded_market_recovery_eval_seconds: float = Field(default=10.0, ge=1, le=300, description="Minimum seconds between FUNDED gap evaluations per deployment (process-local throttle)")
+    funded_market_recovery_fetch_timeout_seconds: float = Field(default=90.0, ge=5, le=600, description="Hard timeout of one FUNDED backfill broker request")
+    funded_market_recovery_calendar_retry_seconds: int = Field(default=300, ge=60, le=3600, description="Re-read an unavailable broker session calendar no sooner than this")
+    funded_session_max_sleep_seconds: int = Field(default=3600, ge=300, le=21600, description="FUNDED collector: longest sleep inside a broker-verified closed session before one revalidation poll")
+    funded_max_signal_age_after_close_seconds: int = Field(default=60, ge=0, le=600, description="FUNDED entries: max seconds from candle close to order decision (never looser than the shared guard)")
+    # Funded V1 Phase 4: account protection workflow (hosted by the live reconcile worker).
+    funded_protection_enabled: bool = True
+    funded_protection_interval_seconds: int = 5
+    funded_protection_settle_seconds: int = 5
+    funded_protection_max_action_attempts: int = 4
+    funded_protection_backoff_base_seconds: int = 5
+    funded_protection_backoff_max_seconds: int = 300
+    funded_protection_manual_recheck_seconds: int = 60
+    funded_protection_account_timeout_seconds: int = 120
+    funded_protection_lock_wait_seconds: float = 10.0
+    funded_protection_lease_seconds: int = 180
+    funded_protection_concurrency: int = 4
+    # Funded V1 Phase 5: independent funded copy trading (TradeLocker DEMO followers only).
+    funded_copy_trading_enabled: bool = True
+    funded_copy_interval_seconds: int = 5
+    funded_copy_lease_seconds: int = 180
+    funded_copy_max_attempts: int = 3
+    funded_copy_dispatch_timeout_seconds: int = 120
     live_trading_day_timezone: str = Field(default="UTC", description="Default IANA timezone for local Today PnL day boundary when the broker does not report its own trading day")
     live_runner_dedicated_candle_idle_enabled: bool = Field(default=True, description="Avoid strategy-runner DB/log retry storms when dedicated TradeLocker ingestion has no new closed candle")
     live_runner_dedicated_candle_probe_seconds: int = Field(default=5, description="DB-only runner recheck interval immediately after a new candle boundary")

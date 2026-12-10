@@ -535,6 +535,7 @@ async def run_strategy_for_deployment(
     allow_demo_gap_reseed: bool = False,
     recovery_calendar: dict[str, Any] | None = None,
     recovery_expected_cursor: datetime | None = None,
+    funded_session_crossing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     deployment = (await db.execute(select(StrategyDeployment).where(
         StrategyDeployment.id == deployment_id).execution_options(populate_existing=True))).scalar_one_or_none()
@@ -596,6 +597,33 @@ async def run_strategy_for_deployment(
             recovery_opens = validate_recovery_candles(
                 candles=rows, cursor=cursor, target=ensure_utc(candle_time),
                 calendar=recovery_calendar, now=datetime.now(timezone.utc))
+        funded_crossing_opens = None
+        if funded_session_crossing is not None:
+            # FUNDED-only (Phase 3): cross broker-verified CLOSED slots. Every
+            # precondition is re-derived here, under the deployment locks, from
+            # PostgreSQL rows; the caller's request alone never moves the cursor.
+            from . import funded_market_recovery as funded_md
+            from ...db.models import LiveMarketCandle
+            cursor = ensure_utc(deployment.last_processed_candle_time)
+            columns = ('candle_time', 'open', 'high', 'low', 'close', 'volume', 'source', 'is_closed')
+            rows = [] if cursor is None or candle_time is None else (await db.execute(
+                select(*(getattr(LiveMarketCandle, k) for k in columns)).where(
+                    LiveMarketCandle.deployment_id == deployment_id,
+                    LiveMarketCandle.timeframe == deployment.timeframe,
+                    LiveMarketCandle.candle_time > cursor,
+                    LiveMarketCandle.candle_time <= candle_time,
+                ).order_by(LiveMarketCandle.candle_time))).mappings().all()
+            try:
+                funded_crossing_opens = funded_md.validate_crossing(
+                    deployment=deployment, rows=[dict(r) for r in rows], cursor=cursor,
+                    expected_cursor=funded_session_crossing.get('expected_cursor'),
+                    target=ensure_utc(candle_time) if candle_time is not None else None,
+                    calendar=funded_session_crossing.get('calendar'),
+                    suppressed=suppress_broker_order_for_catchup, now=datetime.now(timezone.utc))
+            except ValueError as exc:
+                logger.warning('FUNDED_SESSION_CROSSING_REJECTED deployment=%s reason=%s', deployment_id, exc)
+                return {'success': False, 'executed': False, 'final_action': 'HOLD_FUNDED_CROSSING_REJECTED',
+                        'message': f'Funded session crossing rejected: {exc}'}
         if candle_time is not None and execute:
             cursor = ensure_utc(getattr(deployment, 'last_processed_candle_time', None))
             requested = ensure_utc(candle_time)
@@ -613,7 +641,12 @@ async def run_strategy_for_deployment(
                                     and str(deployment.mode or '').upper() in {'DEMO', 'LIVE'}
                                     and suppress_broker_order_for_catchup
                                     and bool(getattr(settings, 'live_runner_demo_observed_gap_resume_enabled', False)))
-                if not permitted_reseed:
+                # FUNDED Phase 3: only an exact, validated, order-suppressed crossing
+                # whose single real target is the requested candle.
+                permitted_funded_crossing = bool(
+                    funded_crossing_opens and suppress_broker_order_for_catchup
+                    and funded_crossing_opens[-1] == requested)
+                if not (permitted_reseed or permitted_funded_crossing):
                     return {'success': False, 'executed': False, 'final_action': 'HOLD_CANDLE_GAP',
                             'message': 'Recover preceding closed candles before this candle'}
 
@@ -1175,7 +1208,15 @@ async def run_strategy_for_deployment(
             if v932_forced_stale_guard:
                 max_stale_age = min(max_stale_age, 60)
             age = (datetime.now(timezone.utc) - candle_closes_at).total_seconds()
-            if age < 0 or age > max_stale_age:
+            funded_stale_reason = None
+            if str(getattr(deployment, 'account_policy_type', 'STANDARD') or 'STANDARD').upper() == 'FUNDED':
+                # FUNDED Phase 3: only the latest expected closed candle may trade,
+                # within the funded age cap (never looser than the shared guard).
+                from .funded_market_recovery import funded_signal_block_reason
+                funded_stale_reason = funded_signal_block_reason(
+                    candle_open=latest_candle_time, timeframe=str(deployment.timeframe or 'M5'),
+                    now=datetime.now(timezone.utc), global_max_age=max_stale_age)
+            if age < 0 or age > max_stale_age or funded_stale_reason:
                 deployment.last_heartbeat_at = datetime.now(timezone.utc)
                 _mark_candle_processed(deployment, latest_candle_time)
                 if getattr(strategy_class, 'LIVE_INCREMENTAL_NATIVE', False):
@@ -1185,7 +1226,8 @@ async def run_strategy_for_deployment(
                            "Stale candle evaluated; skipped live order to avoid executing a delayed signal",
                            "WARNING", {"signal_type": signal_type, "candle_time": latest_candle_time.isoformat(),
                                        "age_after_close_seconds": round(age, 3), "max_age_seconds": max_stale_age,
-                                       "generate_seconds": stage_clock.stages.get("strategy_generate")})
+                                       "generate_seconds": stage_clock.stages.get("strategy_generate"),
+                                       **({"funded_reason": funded_stale_reason} if funded_stale_reason else {})})
                 await db.commit()
                 return StrategyRunnerResult(
                     success=True, deployment_id=str(deployment.id), strategy_name=canonical_name,

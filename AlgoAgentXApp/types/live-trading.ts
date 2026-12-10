@@ -57,6 +57,50 @@ export interface BrokerAccount {
   last_connected_at?: string | null;
   created_at?: string;
   updated_at?: string;
+  /** Verified broker balance/equity/day P&L with snapshot time (display only). */
+  financial?: BrokerFinancialView | null;
+  /** Funded rule-day daily-loss view (only for accounts with a funded account state). */
+  funded_daily?: FundedDailyView | null;
+}
+
+export interface BrokerFinancialView {
+  balance?: string | number | null;
+  equity?: string | number | null;
+  equity_source?: string | null;
+  equity_detail_source?: string | null;
+  currency?: string | null;
+  snapshot_at?: string | null;
+  snapshot_source?: string | null;
+  snapshot_age_seconds?: number | null;
+  snapshot_stale?: boolean;
+  account_today_pnl?: string | number | null;
+  account_today_realized_pnl?: string | number | null;
+  account_today_gross_pnl?: string | number | null;
+  account_today_fees?: string | number | null;
+  account_open_pnl?: string | number | null;
+  pnl_day_boundary?: string | null;
+}
+
+export interface FundedDailyView {
+  status?: string;
+  rule_date?: string;
+  rule_timezone?: string;
+  daily_reset_time?: string;
+  rule_day_start_at?: string;
+  rule_day_end_at?: string;
+  daily_drawdown_mode?: string | null;
+  daily_allowance?: number | null;
+  rule_day_start_equity?: number | null;
+  rule_day_loss?: number | null;
+  entry_floor?: number | null;
+  floor_source?: string;
+  observed_floor?: number | null;
+  observed_baseline_equity?: number | null;
+  observed_baseline_at?: string | null;
+  remaining_daily_capacity?: number | null;
+  max_loss_floor?: number | null;
+  remaining_max_capacity?: number | null;
+  last_verified_at?: string | null;
 }
 
 export interface SafeBrokerStatus {
@@ -306,6 +350,83 @@ export interface FundedLiveStatus {
   attach_mode?: FundedAttachMode | string | null;
   broker?: { balance?: number | string | null; equity?: number | string | null; free_margin?: number | string | null; currency?: string | null; fresh?: boolean; age_seconds?: number | string | null; synced_at?: string | null } | null;
   guard?: FundedLiveGuardState | null;
+  account?: FundedAccountLifecycle | null;
+}
+
+export interface FundedProtectionAction {
+  type: "CLOSE_POSITION" | "CANCEL_ORDER" | string;
+  broker_ref: string;
+  order_class?: string | null;
+  status: string;
+  attempts: number;
+  last_error?: string | null;
+  last_sent_at?: string | null;
+  confirmed_at?: string | null;
+}
+
+export interface FundedAccountProtection {
+  id: string;
+  status: "PENDING" | "IN_PROGRESS" | "VERIFIED_FLAT" | "MANUAL_ACTION_REQUIRED" | "UNSUPPORTED" | string;
+  trigger: string;
+  trigger_reason?: string | null;
+  origin: string;
+  provider_code?: string | null;
+  cycles: number;
+  failures: number;
+  positions_open?: number | null;
+  entry_orders_open?: number | null;
+  protective_orders_open?: number | null;
+  last_error?: string | null;
+  manual_reason?: string | null;
+  next_attempt_at?: string | null;
+  last_cycle_at?: string | null;
+  flat_verified_at?: string | null;
+  created_at?: string | null;
+  completed_at?: string | null;
+  actions: FundedProtectionAction[];
+}
+
+export interface FundedAccountAssignment {
+  profile_id: string;
+  profile_name?: string | null;
+  profile_version: number;
+  phase_number: number;
+  source_template_id?: string | null;
+  source_template_version?: number | null;
+  frozen_at?: string | null;
+}
+
+export interface FundedProfileVersionStatus {
+  deployment_version: number;
+  latest_version: number;
+  update_available: boolean;
+  profile_active: boolean;
+  profile_name?: string | null;
+  source_template_id?: string | null;
+  source_template_version?: number | null;
+}
+
+export interface FundedAccountLifecycle {
+  /** Phase 6: frozen profile/version/phase of this broker account. */
+  assignment?: FundedAccountAssignment | null;
+  /** Phase 6: this deployment's frozen version vs the profile's current version. */
+  profile_versions?: FundedProfileVersionStatus | null;
+  status: string;
+  entries_allowed: boolean;
+  lock_reason?: string | null;
+  locked_at?: string | null;
+  daily?: { rule_date?: string | null; drawdown_mode?: string | null; floor?: string | null; baseline_balance?: string | null; baseline_equity?: string | null } | null;
+  max_drawdown?: { mode?: string | null; floor?: string | null; reference?: string | null } | null;
+  verified?: { balance?: string | null; equity?: string | null; broker_snapshot_at?: string | null } | null;
+  /** Frozen profile initial account size (target progress / account return base). */
+  initial_account_size?: string | null;
+  breach?: { rule?: string | null; reason?: string | null; threshold?: string | null; measured_value?: string | null; metric?: string | null; at?: string | null } | null;
+  target?: { required: boolean; evaluable: boolean; metric?: string | null; value?: string | null; issue?: string | null; progress_pct?: string | null; reached_at?: string | null } | null;
+  qualification?: { evaluable: boolean; minimum_trading_days?: number | null; mode?: string | null; days_completed: number; met: boolean; issue?: string | null } | null;
+  official_pass?: { confirmed_at?: string | null; note?: string | null; phase_transition_pending_at?: string | null } | null;
+  can_confirm_official_pass: boolean;
+  can_start_phase_transition: boolean;
+  protection?: FundedAccountProtection | null;
 }
 
 export interface FundedRiskPlanPayload {
@@ -606,6 +727,9 @@ export interface LiveDeploymentSummaryMetrics {
   broker_sync_warning?: string | null;
   today_fees?: number | string | null;
   today_pnl_scope?: "DEPLOYMENT" | "BROKER_ACCOUNT" | string;
+  today_pnl_unavailable_reason?: string | null;
+  pnl_day_start?: string | null;
+  today_closed_trades?: number | null;
   pnl_day_boundary?: string | null;
   account_today_pnl?: number | string | null;
   equity_snapshot_at?: string | null;
@@ -701,6 +825,7 @@ export interface LiveDeploymentSummary {
   recent_orders?: LiveOrder[];
   copy_orders?: CopyTradingOrder[];
   copy_open_positions?: CopyTradingPosition[];
+  funded_copy_dispatches?: FundedCopyDispatch[];
   recent_signals?: LiveSignal[];
   recent_logs?: LiveTradeLog[];
   position_events?: LiveTradeLog[];
@@ -1353,4 +1478,131 @@ export interface LiveApprovalRequestPayload {
   max_order_value: number;
   max_trades_per_day: number;
   risk_disclaimer_accepted: boolean;
+}
+
+// Funded V1 Phase 5: independent funded copy trading (follower deployments).
+export interface FundedFollowerOption {
+  deployment_id: string;
+  name?: string | null;
+  instrument?: string | null;
+  timeframe?: string | null;
+  broker_account_id?: string | null;
+  broker_label?: string | null;
+  provider?: string | null;
+  mode?: string | null;
+  profile_name?: string | null;
+  phase_number?: number | null;
+  account_status?: string | null;
+  eligible: boolean;
+  reasons: string[];
+  selected: boolean;
+  profile_version?: number | null;
+  deployment_status?: string | null;
+  auto_trade_enabled?: boolean;
+  risk_mode?: string | null;
+  fixed_risk_pct?: string | null;
+  safety_buffer_pct?: string | null;
+  configured_max_risk_pct?: string | null;
+  balance?: string | number | null;
+  equity?: string | number | null;
+  currency?: string | null;
+  snapshot_at?: string | null;
+}
+
+/** One new FUNDED follower configured in Settings (fractions: 0.005 = 0.5%). */
+export interface FundedFollowerSpec {
+  broker_account_id: string;
+  funded_profile_id: string;
+  funded_phase_number: number | null;
+  funded_attach_mode: FundedAttachMode;
+  funded_fixed_risk_pct: number;
+  funded_safety_buffer_pct: number;
+  funded_configured_max_risk_pct: number | null;
+}
+
+export interface FundedFollowerCheck {
+  ready: boolean;
+  reasons: string[];
+  broker?: { balance?: string | null; equity?: string | null; currency?: string | null; synced_at?: string | null } | null;
+  checked_at?: string;
+}
+
+export interface FundedFollowerApplyResult {
+  index: number;
+  broker_account_id: string;
+  created: boolean;
+  mapped?: boolean;
+  deployment_id?: string;
+  reasons: string[];
+}
+
+export interface FundedFollowersApplyResponse {
+  available: boolean;
+  results: FundedFollowerApplyResult[];
+  options: FundedFollowerOption[];
+}
+
+export interface FundedFollowerOptions {
+  available: boolean;
+  options: FundedFollowerOption[];
+  reason?: string;
+}
+
+export interface FundedCopyDispatch {
+  id: string;
+  signal_id: string;
+  source_deployment_id: string;
+  source_deployment_name?: string | null;
+  target_deployment_id: string;
+  target_deployment_name?: string | null;
+  target_broker_label?: string | null;
+  target_provider?: string | null;
+  target_mode?: string | null;
+  signal_type: string;
+  status: string;
+  attempts: number;
+  reason?: string | null;
+  live_order_id?: string | null;
+  broker_order_id?: string | null;
+  created_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface DeploymentReadiness {
+  ready: boolean;
+  reason?: string | null;
+  detail?: unknown;
+  status_code?: number;
+  checked_at: string;
+  broker_account_id?: string;
+  account_policy_type?: string;
+  mode?: string;
+  broker?: { balance?: string; equity?: string; currency?: string; synced_at?: string } | null;
+  guard?: Record<string, unknown> | null;
+}
+
+/** Server-derived EXISTING_IN_PROGRESS funded state (verified broker history; never client input). */
+export type InProgressFieldStatus = "VERIFIED" | "UNAVAILABLE" | "NOT_REQUIRED";
+export interface InProgressField {
+  value: string | number | null;
+  status: InProgressFieldStatus;
+  source: string;
+  required: boolean;
+  detail?: string | null;
+}
+export interface FundedInProgressState {
+  supported: boolean;
+  status: "VERIFIED" | "INCOMPLETE" | "UNSUPPORTED";
+  broker_account_id?: string;
+  broker_code?: string;
+  message?: string;
+  values: Record<string, string | number | boolean>;
+  fields: Record<string, InProgressField>;
+  missing: { field: string; reason: string }[];
+  synced_at?: string;
+  rule?: { timezone?: string; daily_reset_time?: string; rule_date?: string; window_start?: string; daily_drawdown_mode?: string;
+    daily_floor_basis?: string; max_drawdown_mode?: string; qualifying_day_mode?: string; phase_number?: number | null };
+  broker?: { balance?: string | null; equity?: string | null; currency?: string | null; open_positions?: number;
+    reconciliation?: { initial_account_size?: string; closed_trades?: number; net_realized_total?: string; expected_balance?: string;
+      broker_balance?: string; difference?: string; reconciled?: boolean; history_complete?: boolean } };
 }

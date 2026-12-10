@@ -635,6 +635,23 @@ class TradeLockerAdapter(BrokerAdapter):
                 raise ValueError(f'TradeLocker symbol {symbol!r} has multiple suffixed matches; select exact broker symbol.')
         raise ValueError(f'TradeLocker symbol {symbol!r} not found or ambiguous. Choose the exact broker symbol.')
 
+    async def get_instrument_details(self, symbol):
+        """Read-only GET /trade/instruments/{id}?routeId=<TRADE> for ONE account (specs differ per
+        account/broker). Stable metadata: cached 30 minutes like the instrument list. Used only by
+        the funded contract-specification check; no existing path calls it."""
+        self._require_selected()
+        inst = await self._instrument(symbol)
+        iid, route = inst['tradableInstrumentId'], self._route(inst, 'TRADE')
+        key = getattr(self, '_session_key', None)
+
+        async def load():
+            data = (await self._request('GET', f'/trade/instruments/{iid}', params={'routeId': route})).get('d')
+            if not isinstance(data, dict):
+                raise RuntimeError('TradeLocker instrument details response invalid')
+            return data
+        details = await shared_cached(f'tradelocker:instrument-details:v1:{key}:{iid}:{route}', 1800, load) if key else await load()
+        return {**details, 'name': inst.get('name') or inst.get('symbol'), 'tradableInstrumentId': iid}
+
     @staticmethod
     def _route(inst, route_type):
         routes = inst.get('routes') or []
@@ -711,8 +728,34 @@ class TradeLockerAdapter(BrokerAdapter):
         except Exception as exc:
             return BrokerOrderResult(False, 'ERROR', str(exc))
 
+    def protection_execution_enabled(self):
+        """Same safety gates as close_position/place_market_order."""
+        return not (os.environ.get('TRADELOCKER_ORDER_EXECUTION_ENABLED', 'false').lower() != 'true' or (self.environment == 'live' and os.environ.get('TRADELOCKER_LIVE_EXECUTION_ENABLED', 'false').lower() != 'true'))
+
+    async def cancel_order(self, order_id):
+        """Cancel ONE pending order: DELETE /trade/orders/{orderId} (TradeLocker public API v2.11).
+
+        Documented only for orders not yet executed; the response for an already-final order is not
+        documented, so the caller must always reconcile with a fresh /orders read and never assume
+        the outcome. Never retried here (writes are never retried by _request).
+        """
+        if not self.protection_execution_enabled():
+            return BrokerOrderResult(False, 'REJECTED', 'TradeLocker order cancellation disabled by safety gate.')
+        if not str(order_id).isdigit():
+            return BrokerOrderResult(False, 'REJECTED', 'TradeLocker cancel requires a numeric order ID.')
+        try:
+            await self._request('DELETE', f'/trade/orders/{order_id}')
+            return BrokerOrderResult(True, 'PLACED', 'Cancel requested; reconcile actual order state.', broker_order_id=str(order_id), raw_response={'requires_reconciliation': True})
+        except httpx.TransportError as exc:
+            return BrokerOrderResult(False, 'UNCERTAIN', f'TradeLocker cancel outcome unknown: {exc}')
+        except RuntimeError as exc:
+            # HTTP rejection or a pre-send rate-limit refusal: not cancelled by this request.
+            return BrokerOrderResult(False, 'REJECTED', f'TradeLocker cancel rejected: {exc}')
+        except Exception as exc:
+            return BrokerOrderResult(False, 'UNCERTAIN', f'TradeLocker cancel outcome unknown: {exc}')
+
     async def close_position(self, position_id_or_symbol, side, qty):
-        if os.environ.get('TRADELOCKER_ORDER_EXECUTION_ENABLED', 'false').lower() != 'true' or (self.environment == 'live' and os.environ.get('TRADELOCKER_LIVE_EXECUTION_ENABLED', 'false').lower() != 'true'):
+        if not self.protection_execution_enabled():
             return BrokerOrderResult(False, 'REJECTED', 'TradeLocker position closing disabled by safety gate.')
         if not str(position_id_or_symbol).isdigit():
             return BrokerOrderResult(False, 'REJECTED', 'TradeLocker close requires numeric position ID, never a symbol.')
@@ -804,6 +847,47 @@ class TradeLockerAdapter(BrokerAdapter):
                                   params={'from': now_ms - 2 * 86400000, 'to': now_ms})
         return [order for order in final if str(order.get('id') or '') in ids
                 or str(order.get('strategyId') or '') in strategies]
+
+    async def get_open_positions_raw(self):
+        """Read-only open positions exactly as configured by positionsConfig (includes openDate)."""
+        return await self._table('positions', 'positionsConfig')
+
+    _CLOSED_TRADES_PAGE_CAP = 250  # 20 rows/page => 5,000 closes; more is reported as incomplete
+
+    async def get_closed_trades_history(self, *, max_pages=None, since_ms=None):
+        """Complete closed-trade report (read-only GET), newest first, cursor-paginated by lastTradeId.
+
+        Verified on a DEMO account (2026-12-10): every row carries profit, commission, swap and
+        netProfit (= profit + commission + swap, so fees are counted exactly once), open/close epoch
+        milliseconds and positionId. A day's netProfit sum equals /state todayNet and its commission
+        sum equals todayFees. Returns {'rows', 'complete', 'pages'}; complete=False when the page cap
+        stopped the walk, so callers can fail closed instead of using partial history. With since_ms the
+        walk stops once a page reaches closes older than since_ms (rows are newest first), which is
+        complete for every close at/after since_ms.
+        """
+        self._require_selected()
+        await self._config()
+        cap = int(max_pages or self._CLOSED_TRADES_PAGE_CAP)
+        rows, seen, params = [], set(), {}
+        for page_no in range(1, cap + 1):
+            data = await self._request('GET', '/trade/reports/close-trades-history', params=params or None)
+            page = data.get('data') if isinstance(data, dict) else None
+            if not isinstance(page, list):
+                raise RuntimeError('TradeLocker close-trades-history response missing data list; history cannot be trusted')
+            for row in page:
+                if not isinstance(row, dict) or not row.get('closeTradeId'):
+                    raise RuntimeError('TradeLocker close-trades-history row has no closeTradeId; history cannot be trusted')
+                key = str(row['closeTradeId'])
+                if key not in seen:
+                    seen.add(key)
+                    rows.append(row)
+            if since_ms is not None and page and any(int(r.get('closeMilliseconds') or 0) < int(since_ms) for r in page):
+                return {'rows': rows, 'complete': True, 'pages': page_no}
+            cursor = (((data.get('links') or {}).get('next') or {}).get('params') or {}).get('lastTradeId')
+            if not page or not cursor or str(cursor) == str(params.get('lastTradeId')):
+                return {'rows': rows, 'complete': True, 'pages': page_no}
+            params = {'lastTradeId': str(cursor)}
+        return {'rows': rows, 'complete': False, 'pages': cap}
 
     # Broker candles are independent from the MT5/cTrader data and order paths.
     # TradeLocker /trade/history is a date-range API, not a count-based one.

@@ -22,9 +22,9 @@ export const dateText = (value: unknown, withTime = false) => {
 export const statusLabel = (status?: string | null) => fundedStatusLabel(String(status || ""));
 export const statusClass = (status?: string | null) => {
   const s=String(status||"").toUpperCase();
-  if (s==="PASSED" || s==="PAYOUT_READY") return "border-emerald-400/30 bg-emerald-400/10 text-emerald-100";
-  if (s.startsWith("FAILED")) return "border-red-400/30 bg-red-400/10 text-red-100";
-  if (s==="INCOMPLETE" || s==="PAYOUT_ELIGIBLE") return "border-amber-400/30 bg-amber-400/10 text-amber-100";
+  if (s==="PASSED" || s==="PAYOUT_READY" || s==="PASS_READY") return "border-emerald-400/30 bg-emerald-400/10 text-emerald-100";
+  if (s.startsWith("FAILED") || s==="BREACHED") return "border-red-400/30 bg-red-400/10 text-red-100";
+  if (s==="INCOMPLETE" || s==="PAYOUT_ELIGIBLE" || s==="TARGET_PENDING_QUALIFICATION" || s==="RULES_INCOMPLETE") return "border-amber-400/30 bg-amber-400/10 text-amber-100";
   if (s.includes("ERROR")) return "border-orange-400/30 bg-orange-400/10 text-orange-100";
   return "border-blue-400/30 bg-blue-400/10 text-blue-100";
 };

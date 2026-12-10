@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends
 from . import auth, users, strategies, user_strategies, backtests, backtest_history_analytics, funded_history_analytics, funded_backtests, reports, signals, metrics, instruments, jobs, market_data, credits, billing, payments, subscriptions, ai_screener, notifications, strategy_requests, admin_strategy_requests, ai_screener_jobs, admin, admin_market_data, support_tickets, public, dashboard
 from . import admin_pricing
+from . import admin_funded_profiles
 from . import admin_coupons
 from . import admin_credit_rules
 from . import admin_credit_packs
@@ -47,6 +48,7 @@ api_router.include_router(backtests.router, prefix="/backtests", tags=["backtest
 # Before funded_backtests.router so /history/calendar is never captured by /{run_id} routes.
 api_router.include_router(funded_history_analytics.router, prefix="/funded-backtests", tags=["funded-backtests"])
 api_router.include_router(funded_backtests.router, prefix="/funded-backtests", tags=["funded-backtests"])
+api_router.include_router(admin_funded_profiles.router, prefix="/admin/funded-profiles", tags=["admin-funded-profiles"])
 api_router.include_router(reports.router, prefix="/reports", tags=["reports"])
 api_router.include_router(signals.router, prefix="/signals", tags=["signals"])
 api_router.include_router(metrics.router, prefix="/metrics", tags=["metrics"])

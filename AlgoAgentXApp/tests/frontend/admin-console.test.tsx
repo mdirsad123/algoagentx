@@ -76,7 +76,7 @@ test("admin sidebar is grouped by business workflow in the agreed order", () => 
   assert.deepEqual(sections, [
     { title: "Overview", labels: ["Dashboard"] },
     { title: "Users & Business", labels: ["Users", "Subscriptions", "Pricing", "Coupons", "Orders", "Payments", "Credits"] },
-    { title: "Trading & Market", labels: ["Market Data", "Market Master", "Strategies", "Community Strategies", "Backtests", "Brokers", "Live Trading"] },
+    { title: "Trading & Market", labels: ["Market Data", "Market Master", "Strategies", "Community Strategies", "Backtests", "Brokers", "Funded Profiles", "Live Trading"] },
     { title: "AI & Knowledge", labels: ["AI Settings", "AI Control Center", "Knowledge Base", "AI Quality"] },
     { title: "Support & Operations", labels: ["Support Tickets", "Support Analytics", "Platform Operations"] },
   ]);

@@ -5,6 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ..services.funded_backtest.v1_rules import validate_rules_json_keys
 from .backtests import BacktestAdvancedFilters
 
 DAILY_DD_MODES = {"STATIC_INITIAL_BALANCE", "START_OF_DAY_BALANCE", "START_OF_DAY_EQUITY"}
@@ -99,6 +100,47 @@ class FundedRiskTierInput(BaseModel):
         return self
 
 
+class FundedRiskDefaults(BaseModel):
+    """User risk defaults saved with a profile (pre-fill runs/deployments). Not firm rules."""
+    risk_mode: str = "FIXED"
+    fixed_risk_pct: Optional[Decimal] = Field(default=None, gt=0, le=SYSTEM_MAX_RISK)
+    safety_buffer_pct: Decimal = Field(default=Decimal("0"), ge=0, lt=1)
+
+    @field_validator("risk_mode")
+    @classmethod
+    def normalize_mode(cls, value):
+        value = str(value or "").strip().upper()
+        if value not in {"FIXED", "DYNAMIC"}:
+            raise ValueError("risk_mode must be FIXED or DYNAMIC")
+        return value
+
+    @model_validator(mode="after")
+    def validate_fixed(self):
+        if self.risk_mode == "FIXED" and self.fixed_risk_pct is None:
+            raise ValueError("fixed_risk_pct is required when risk_mode is FIXED")
+        return self
+
+
+class FundedProfileMetadata(BaseModel):
+    """Informational profile metadata. purchase_date/add_ons/notes are never enforced as rules."""
+    purchase_date: Optional[date] = None
+    add_ons: list[str] = Field(default_factory=list, max_length=20)
+    notes: Optional[str] = Field(default=None, max_length=2000)
+    risk_defaults: Optional[FundedRiskDefaults] = None
+
+    @field_validator("add_ons")
+    @classmethod
+    def clean_add_ons(cls, value):
+        cleaned = [str(v).strip() for v in value or [] if str(v).strip()]
+        if any(len(v) > 120 for v in cleaned):
+            raise ValueError("each add-on must be at most 120 characters")
+        return cleaned
+
+
+class FundedProfileDuplicateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+
+
 class FundedProfileBase(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
     provider_name: Optional[str] = Field(default=None, max_length=255)
@@ -110,6 +152,7 @@ class FundedProfileBase(BaseModel):
     description: Optional[str] = None
     payout_config: Optional[FundedPayoutConfig] = None
     rules_json: Optional[dict[str, Any]] = None
+    metadata_json: Optional[FundedProfileMetadata] = None
     phases: list[FundedPhaseInput] = Field(default_factory=list)
     risk_tiers: list[FundedRiskTierInput] = Field(default_factory=list)
 
@@ -166,12 +209,26 @@ class FundedProfileBase(BaseModel):
         return self
 
 
-class FundedProfileCreate(FundedProfileBase):
+class _V1RulesKeysMixin(BaseModel):
+    @model_validator(mode="after")
+    def validate_v1_rules_keys(self):
+        # Shape-check the Funded V1 rules_json keys when present. Missing keys are allowed
+        # here (older profiles) and are reported as RULES_INCOMPLETE when a run is requested.
+        errors = validate_rules_json_keys(getattr(self, "rules_json", None))
+        if errors:
+            raise ValueError("; ".join(errors))
+        if self.rules_json and self.rules_json.get("profit_target_metric"):
+            self.rules_json["profit_target_metric"] = str(self.rules_json["profit_target_metric"]).upper()
+        return self
+
+
+class FundedProfileCreate(FundedProfileBase, _V1RulesKeysMixin):
     pass
 
 
-class FundedProfileUpdate(FundedProfileBase):
-    pass
+class FundedProfileUpdate(FundedProfileBase, _V1RulesKeysMixin):
+    # Required compare-and-swap token: prevents a stale editor overwriting a newer version.
+    expected_version: int = Field(..., ge=1)
 
 
 class FundedProfileResponse(FundedProfileBase):
@@ -194,6 +251,8 @@ class FundedRunRequest(BaseModel):
     fixed_risk_pct: Optional[Decimal] = Field(default=None, gt=0, le=SYSTEM_MAX_RISK)
     safety_buffer_pct: Decimal = Field(default=Decimal("0"), ge=0, lt=1)
     configured_max_risk_pct: Optional[Decimal] = Field(default=None, gt=0, le=SYSTEM_MAX_RISK)
+    # Funded V1: one run simulates one phase. None = the profile's first phase.
+    phase_number: Optional[int] = Field(default=None, ge=1)
 
     @field_validator("risk_mode")
     @classmethod

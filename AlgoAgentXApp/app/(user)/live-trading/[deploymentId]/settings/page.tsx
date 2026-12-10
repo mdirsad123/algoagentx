@@ -3,9 +3,10 @@
 import { FormEvent, ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft, BellRing, Copy, Loader2, Lock, ShieldCheck } from "lucide-react";
+import { ArrowLeft, BellRing, Loader2, Lock, ShieldCheck } from "lucide-react";
 import { FieldHelpTooltip } from "@/components/common/FieldHelpTooltip";
 import { LiveCompatibilityCard } from "@/components/live/LiveCompatibilityCard";
+import { FundedFollowersPanel } from "@/components/live/FundedFollowersPanel";
 import { RuntimeSettingsForm } from "@/components/runtime/RuntimeSettingsForm";
 import { RUNTIME_TABS } from "@/components/runtime/runtimeSettingsDefaults";
 import type { RuntimeTab } from "@/components/runtime/runtimeSettingsTypes";
@@ -25,7 +26,6 @@ const FIELD_HELP: Record<string, string> = {
   "Broker Account": "Approved connected broker account used for DEMO or LIVE execution. Risk is calculated from broker balance/equity where available.",
   "Instrument": "Trading symbol for this deployment. It should match Instrument Master and broker symbol settings for correct sizing and execution.",
   "Timeframe": "Candle interval used by the strategy runner. Example: M5 means 5-minute candles. It affects signal frequency and execution timing.",
-  "Broker Account Capital": "Read-only broker balance/equity used by the live risk engine. It appears after broker sync.",
   "Risk per Trade": "Percentage of capital risked per trade when using risk-based sizing. Example: 1% of $10,000 means $100 risk per trade. Higher values can create large losses.",
   "RR Ratio": "Reward-to-risk ratio. Example: 1:2 means target is twice the stop loss distance. This affects live TP preview and order planning.",
   "SL Mode": "Defines how stop loss is calculated: Fixed Percent, ATR volatility, recent swing high/low, or strategy suggested stop. This directly affects lot/quantity sizing.",
@@ -102,8 +102,6 @@ const masterForBrokerSymbol = (symbol: string, instruments: MarketInstrument[]) 
   return matches.length === 1 ? matches[0] : null;
 };
 const hasSpecValue = (value: unknown) => value !== null && value !== undefined && value !== "";
-const yesNo = (value: unknown) => value === true ? "Yes" : value === false ? "No" : "—";
-const displayValue = (value: unknown) => hasSpecValue(value) ? String(value) : "Missing";
 
 type InstrumentOption = { key: string; value: string; label: string; source: "Instrument Master" | "Broker Symbol" | "Fallback"; instrument?: MarketInstrument; broker?: BrokerSymbol };
 
@@ -321,13 +319,7 @@ export default function LiveDeploymentSettingsPage() {
   const [loadingSymbols, setLoadingSymbols] = useState(false);
   const [symbolLoadError, setSymbolLoadError] = useState<string | null>(null);
   const [advancedMode, setAdvancedMode] = useState(false);
-  const [advancedPreview, setAdvancedPreview] = useState(false);
   const [liveRuntimeTab, setLiveRuntimeTab] = useState<RuntimeTab>("risk");
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [manualSide, setManualSide] = useState<"BUY" | "SELL">("BUY");
-  const [manualEntry, setManualEntry] = useState(4630);
-  const [manualSL, setManualSL] = useState(4625);
-  const [riskPreview, setRiskPreview] = useState<LiveOrderPreview | null>(null);
   const [summary, setSummary] = useState<LiveDeploymentSummary | null>(null);
   const [compatibility, setCompatibility] = useState<LiveCompatibilityResult | null>(null);
   const [compatBusy, setCompatBusy] = useState(false);
@@ -362,19 +354,15 @@ export default function LiveDeploymentSettingsPage() {
   const isPaperDeprecated = form.mode === "PAPER";
   const selectedMasterInstrument = useMemo(() => isTradeLocker ? masterForBrokerSymbol(form.broker_symbol || form.instrument, marketInstruments) : findSelectedMasterInstrument(form.instrument, marketInstruments), [form.instrument, form.broker_symbol, marketInstruments, isTradeLocker]);
   const accountMetrics = summary?.metrics || null;
-  const accountCurrency = accountMetrics?.account_currency || accountMetrics?.currency || riskPreview?.account_currency || selectedMasterInstrument?.account_currency || (isUpstox || form.instrument_key ? "INR" : "USD");
+  const accountCurrency = accountMetrics?.account_currency || accountMetrics?.currency || selectedMasterInstrument?.account_currency || (isUpstox || form.instrument_key ? "INR" : "USD");
   const currency = String(accountCurrency || "USD");
   const effectiveCapital = accountMetrics?.effective_capital ?? accountMetrics?.equity ?? accountMetrics?.balance ?? form.capital;
-  const effectiveCapitalSource = accountMetrics?.effective_capital_source || (accountMetrics ? "BROKER_SYNC" : "FALLBACK_DEPLOYMENT_CAPITAL");
   const dailyLossOptions = currency === "INR" ? INR_DAILY_LOSS : USD_DAILY_LOSS;
   const selectedBrokerSymbol = useMemo(() => symbolOptions.find((item) => normalizeSymbol(item.symbol) === normalizeSymbol(isTradeLocker ? form.broker_symbol || form.instrument : form.instrument)) || null, [symbolOptions, form.instrument, form.broker_symbol, isTradeLocker]);
   const instrumentOptions = useMemo(() => isTradeLocker
     ? [...symbolOptions.map((broker) => ({ key: `broker-${broker.symbol}`, value: normalizeSymbol(broker.symbol), label: `${normalizeSymbol(broker.symbol)} · Connected TradeLocker`, source: "Broker Symbol" as const, broker })),
        ...(symbolOptions.some((row) => normalizeSymbol(row.symbol) === normalizeSymbol(form.broker_symbol || form.instrument)) ? [] : [{ key: "unavailable-current", value: normalizeSymbol(form.broker_symbol || form.instrument), label: `${normalizeSymbol(form.broker_symbol || form.instrument)} · Not in connected broker (select another)`, source: "Fallback" as const }])]
     : buildInstrumentOptions(form.instrument, marketInstruments, symbolOptions), [form.instrument, form.broker_symbol, marketInstruments, symbolOptions, isTradeLocker]);
-  const instrumentReadiness = useMemo(() => buildInstrumentReadiness(form.instrument, selectedMasterInstrument, selectedBrokerSymbol, riskPreview), [form.instrument, selectedMasterInstrument, selectedBrokerSymbol, riskPreview]);
-  const instrumentSpec = instrumentReadiness.spec;
-  const instrumentStatus = instrumentReadiness.status;
   const normalizedInstrument = normalizeSymbol(form.instrument);
   const liveSlMode = form.sl_mode || "ATR";
   const liveQuantityMode = form.quantity_mode || "FIXED_QTY";
@@ -559,20 +547,6 @@ export default function LiveDeploymentSettingsPage() {
     }
   };
 
-  const runPreview = async (mode: "AUTO_LATEST_PRICE" | "MANUAL") => {
-    if (!runtimeLoaded) { showToast("Wait for strategy runtime settings or refresh before previewing.", "warning"); return; }
-    try {
-      setPreviewLoading(true);
-      const result = await liveTradingApi.previewLiveOrder({
-        deployment_id: deploymentId, symbol: form.instrument, side: mode === "MANUAL" ? manualSide : "BUY", mode,
-        entry_price: mode === "MANUAL" ? Number(manualEntry) : undefined, stop_loss: mode === "MANUAL" ? Number(manualSL) : undefined, runtime_config: runtimeConfig(),
-      });
-      setRiskPreview(result as LiveOrderPreview);
-      if ((result as LiveOrderPreview).validation_status === "OK") showToast("Order preview passed", "success");
-      else showToast((result as LiveOrderPreview).reason || ((result as LiveOrderPreview).missing_fields?.length ? "Instrument not ready" : ((result as LiveOrderPreview).rejected_reason || "Order preview rejected")), "error");
-    } catch (error: any) { showToast(error?.message || "Order preview failed", "error"); } finally { setPreviewLoading(false); }
-  };
-
   const validateBeforeSave = () => {
     if (isPaperDeprecated) return "PAPER deployment is deprecated. Please create a DEMO or LIVE broker deployment.";
     if (!isFunded && (form.risk_per_trade <= 0 || form.risk_per_trade > 0.10)) return "Risk per trade must be greater than 0% and not more than 10%.";
@@ -664,11 +638,11 @@ export default function LiveDeploymentSettingsPage() {
     } catch (error: any) { showToast(error?.message || "Failed to advance funded phase", "error"); } finally { setPhaseAdvanceBusy(false); }
   };
 
-  const LockedNote = () => <div className="rounded-xl border border-cyan-300/25 bg-cyan-400/10 p-4 text-sm text-cyan-100"><Lock className="mr-2 inline h-4 w-4" />Mode, broker account, instrument, and timeframe can be changed for a stopped STANDARD deployment. {isRunning && <span className="ml-1 text-amber-100">Stop this deployment first to edit routing/candle settings safely.</span>} {isFunded && <span className="ml-1 text-amber-100">Funded routing remains protected and uses the funded workflow.</span>} <Link className="ml-2 underline" href={`/live-trading/new?clone=${deploymentId}`}><Copy className="mr-1 inline h-4 w-4" />Clone Deployment</Link></div>;
+  const LockedNote = () => <div className="rounded-xl border border-cyan-300/25 bg-cyan-400/10 p-4 text-sm text-cyan-100"><Lock className="mr-2 inline h-4 w-4" />Mode, broker account, instrument, and timeframe can be changed for a stopped STANDARD deployment. {isRunning && <span className="ml-1 text-amber-100">Stop this deployment first to edit routing/candle settings safely.</span>} {isFunded && <span className="ml-1 text-amber-100">Funded routing remains protected and uses the funded workflow.</span>}</div>;
 
   return (
     <PageShell>
-      <PageHeader title="Safe Deployment Settings" subtitle="Beginner-safe presets, guarded risk settings, and automatic order preview before auto trading." actions={<Link href={`/live-trading/${deploymentId}`}><Button variant="outline" className="gap-2 border-white/10 bg-white/5 text-white hover:bg-white/10"><ArrowLeft className="h-4 w-4" />Back</Button></Link>} />
+      <PageHeader title="Deployment Settings" subtitle="Deployment, risk, copy trading and alerts." actions={<Link href={`/live-trading/${deploymentId}`}><Button variant="outline" className="gap-2 border-white/10 bg-white/5 text-white hover:bg-white/10"><ArrowLeft className="h-4 w-4" />Back</Button></Link>} />
       <GlassCard className="p-6" hoverEffect={false}>
         {loading ? <p role="status" className="text-muted-foreground">Loading settings...</p> : loadError ? (
           <div role="alert" className="space-y-4 text-foreground"><p>{loadError}</p><Button type="button" onClick={() => setLoadVersion((value) => value + 1)}>Retry loading settings</Button></div>
@@ -677,86 +651,9 @@ export default function LiveDeploymentSettingsPage() {
             <LiveCompatibilityCard result={compatibility} loading={compatBusy} onRun={runCompatibility} compact />
             <LockedNote />
             {isPaperDeprecated && <div className="rounded-xl border border-amber-300/25 bg-amber-400/10 p-4 text-sm text-amber-100"><ShieldCheck className="mr-2 inline h-4 w-4" />PAPER deployment is deprecated. Settings are read-only for broker-only workflow. <Link className="ml-2 underline" href="/live-trading/new">Create Broker Deployment</Link></div>}
-            <div className="rounded-xl border border-emerald-300/20 bg-emerald-300/10 p-4 text-sm text-emerald-100"><ShieldCheck className="mr-2 inline h-4 w-4" />Beginner Safe Mode is ON by default. DEMO and LIVE use approved connected broker accounts. Risk is calculated from broker balance/equity.</div>
-
-            <div className="rounded-2xl border border-cyan-300/20 bg-cyan-300/10 p-5 text-sm text-cyan-50">
-              <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between"><div><h3 className="text-base font-black text-white">Auto Order Preview</h3><p className="mt-1 text-xs text-cyan-100">Uses latest closed candle, selected SL mode, RR, Instrument Master, and risk engine. No real order is placed.</p></div><Button type="button" disabled={previewLoading} onClick={() => runPreview("AUTO_LATEST_PRICE")} className="border-0 bg-cyan-400 text-slate-950 hover:bg-cyan-300">{previewLoading ? "Previewing..." : "Auto Preview from Latest Price"}</Button></div>
-              {riskPreview && <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
-                <div className="rounded-xl border border-white/10 bg-white/5 p-3"><p className="text-[10px] uppercase text-cyan-200">Status</p><p className={riskPreview.validation_status === "OK" ? "font-bold text-emerald-200" : "font-bold text-rose-200"}>{riskPreview.validation_status || "—"}</p></div>
-                <div className="rounded-xl border border-white/10 bg-white/5 p-3"><p className="text-[10px] uppercase text-cyan-200">Latest Price</p><p className="font-bold text-white">{riskPreview.latest_price ?? riskPreview.entry_price ?? "—"}</p></div>
-                <div className="rounded-xl border border-white/10 bg-white/5 p-3"><p className="text-[10px] uppercase text-cyan-200">SL / TP</p><p className="font-bold text-white">{riskPreview.stop_loss ?? "—"} / {riskPreview.target ?? "—"}</p></div>
-                <div className="rounded-xl border border-white/10 bg-white/5 p-3"><p className="text-[10px] uppercase text-cyan-200">Risk</p><p className="font-bold text-white">{money(riskPreview.actual_risk_amount ?? riskPreview.risk_amount, riskPreview.account_currency || currency)}</p></div>
-                <div className="rounded-xl border border-white/10 bg-white/5 p-3"><p className="text-[10px] uppercase text-cyan-200">Reward</p><p className="font-bold text-white">{riskPreview.expected_reward_amount != null ? money(riskPreview.expected_reward_amount, riskPreview.account_currency || currency) : "—"}</p></div>
-                <div className="rounded-xl border border-white/10 bg-white/5 p-3"><p className="text-[10px] uppercase text-cyan-200">Lot / Qty</p><p className="font-bold text-white">{riskPreview.quantity_mode === "LOTS" ? `${riskPreview.final_lot_size ?? "—"} lots` : `${riskPreview.final_quantity ?? "—"} qty`}</p></div>
-                <div className="rounded-xl border border-white/10 bg-white/5 p-3"><p className="text-[10px] uppercase text-cyan-200">Broker Symbol</p><p className="truncate font-bold text-white">{riskPreview.broker_symbol || (riskPreview.broker_order_payload_preview as any)?.symbol || "—"}</p></div>
-                <div className="rounded-xl border border-white/10 bg-white/5 p-3"><p className="text-[10px] uppercase text-cyan-200">Payload</p><p className="truncate font-bold text-white">{riskPreview.quantity_mode === "LOTS" ? `volume=${(riskPreview.broker_order_payload_preview as any)?.volume ?? "—"}` : `qty=${(riskPreview.broker_order_payload_preview as any)?.quantity ?? "—"}`}</p></div>
-              </div>}
-              {riskPreview?.validation_status === "REJECTED" && <div className="mt-3 rounded-xl border border-rose-300/20 bg-rose-500/10 p-3 text-rose-100"><p className="font-bold">{riskPreview.reason || "Instrument not ready"}</p><p className="mt-1 text-xs">{riskPreview.instrument_not_ready_message || riskPreview.rejected_reason || "Review the Instrument Readiness card below before previewing again."}</p></div>}
-              <button type="button" onClick={() => setAdvancedPreview((v) => !v)} className="mt-4 text-xs font-bold text-cyan-100 underline">{advancedPreview ? "Hide" : "Show"} Advanced Manual Preview</button>
-              {advancedPreview && <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-4"><FieldShell label="Side"><SelectBox value={manualSide} onChange={(e) => setManualSide(e.target.value as "BUY" | "SELL")}><option value="BUY">BUY</option><option value="SELL">SELL</option></SelectBox></FieldShell><FieldShell label="Manual Entry"><InputBox type="number" step="0.01" value={manualEntry} onChange={(e) => setManualEntry(Number(e.target.value))} /></FieldShell><FieldShell label="Manual Stop Loss"><InputBox type="number" step="0.01" value={manualSL} onChange={(e) => setManualSL(Number(e.target.value))} /></FieldShell><Button type="button" disabled={previewLoading} onClick={() => runPreview("MANUAL")} className="mt-7 bg-white/10 text-white hover:bg-white/20">Preview Manual</Button></div>}
-            </div>
-
-            <div className="rounded-2xl border border-white/10 bg-white/5 p-5">
-              <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
-                <div><h3 className="font-black text-white">Instrument Readiness</h3><p className="mt-1 text-xs text-purple-200">Use this card to confirm the symbol is saved and complete in Market Master before DEMO/LIVE trading.</p></div>
-                <Link href="/admin/market-data" className="text-xs font-bold text-cyan-100 underline">Open Market Master</Link>
-              </div>
-              {instrumentReadiness.fallbackNotice && <p className="mt-3 rounded-xl border border-amber-300/20 bg-amber-400/10 p-3 text-xs text-amber-100">{instrumentReadiness.fallbackNotice}</p>}
-              <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8 text-sm">
-                <Info label="Instrument" value={form.instrument} />
-                <Info label="Source" value={instrumentReadiness.source} />
-                <Info label="Instrument ID" value={displayValue(instrumentSpec.id)} />
-                <Info label="Asset Class" value={displayValue(instrumentSpec.asset_class)} />
-                <Info label="Account Currency" value={displayValue(instrumentSpec.account_currency)} />
-                <Info label="Currency Symbol" value={displayValue(instrumentSpec.currency_symbol)} />
-                <Info label="Qty Mode" value={displayValue(instrumentSpec.quantity_mode)} />
-                <Info label="Broker Symbol" value={displayValue(instrumentSpec.broker_symbol)} />
-                <Info label="Tick Size" value={displayValue(instrumentSpec.tick_size)} />
-                <Info label="Tick Value / Lot" value={displayValue(instrumentSpec.tick_value_per_lot)} />
-                <Info label="Lot Step / Min Lot" value={`${displayValue(instrumentSpec.lot_step)} / ${displayValue(instrumentSpec.min_lot)}`} />
-                <Info label="Qty Step / Min Qty" value={normalizeSymbol(instrumentSpec.quantity_mode) === "LOTS" ? "N/A for LOTS" : `${displayValue(instrumentSpec.quantity_step)} / ${displayValue(instrumentSpec.min_quantity)}`} />
-                <Info label="Live Enabled" value={yesNo(instrumentSpec.is_tradeable_live)} />
-                <Info label="Status" value={instrumentStatus} />
-              </div>
-              {instrumentReadiness.missingFields.length > 0 && <div className="mt-4 rounded-xl border border-rose-300/20 bg-rose-500/10 p-4 text-sm text-rose-100"><p className="font-bold">Missing / invalid Market Master fields</p><div className="mt-2 flex flex-wrap gap-2">{instrumentReadiness.missingFields.map((field) => <span key={field} className="rounded-full bg-rose-400/15 px-2 py-1 text-xs">{field}</span>)}</div><p className="mt-3 text-xs">{instrumentReadiness.actionMessage}</p></div>}
-            </div>
-
-            <div className="rounded-2xl border border-emerald-300/20 bg-emerald-400/10 p-5">
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <h3 className="font-black text-white">Broker Account Capital</h3>
-                  <p className="mt-1 text-xs text-emerald-100/80">Read-only balance/equity from broker sync. Risk is calculated from broker balance/equity where available.</p>
-                </div>
-                <span className="rounded-full border border-emerald-300/20 bg-emerald-300/10 px-3 py-1 text-xs font-semibold text-emerald-100">{effectiveCapitalSource || "Waiting for sync"}</span>
-              </div>
-              {accountMetrics ? <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
-                <Info label="Currency" value={String(accountMetrics.account_currency || accountMetrics.currency || currency || "USD")} />
-                <Info label="Balance" value={money(accountMetrics.balance, currency)} />
-                <Info label="Equity" value={money(accountMetrics.equity, currency)} />
-                <Info label="Free Margin" value={money(accountMetrics.free_margin, currency)} />
-                <Info label="Effective Capital" value={money(effectiveCapital, currency)} />
-                <Info label="Capital Source" value={String(effectiveCapitalSource || "—").replace(/_/g, " ")} />
-              </div> : <p className="mt-4 rounded-xl border border-white/10 bg-white/5 p-3 text-sm text-emerald-50">Broker balance/equity will appear after broker sync.</p>}
-            </div>
 
             {isFunded && fundedStatus && <div className="rounded-2xl border border-emerald-300/20 bg-emerald-400/10 p-5">
-              <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-start">
-                <div>
-                  <div className="flex flex-wrap items-center gap-2"><h3 className="font-black text-white">Funded Account Guard</h3><span className="rounded-full border border-emerald-300/30 bg-emerald-300/10 px-3 py-1 text-xs font-bold text-emerald-100">{fundedStatus.guard?.status || "NOT_INITIALIZED"}</span></div>
-                  <p className="mt-1 text-xs text-emerald-100/80">Prop-firm hard rules are read-only here. You may edit only this deployment's risk-plan snapshot while stopped/paused with no open positions.</p>
-                  {fundedRiskLocked && <p className="mt-2 text-xs text-amber-100">Risk plan locked: stop/pause the deployment and close all positions before editing.</p>}
-                </div>
-                <Button type="button" disabled={fundedSaving} onClick={async () => { try { const result = await liveTradingApi.refreshFundedStatus(deploymentId); const next = (result as any)?.funded; if (next) setFundedStatus(next); showToast("Funded guard refreshed", "success"); } catch (error: any) { showToast(error?.message || "Funded refresh failed", "error"); } }} variant="outline" className="border-emerald-300/20 bg-emerald-300/10 text-emerald-50 hover:bg-emerald-300/20">Refresh Funded Guard</Button>
-              </div>
-              <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-6">
-                <Info label="Profile" value={fundedStatus.profile?.name || "—"} /><Info label="Provider" value={fundedStatus.profile?.provider_name || "—"} />
-                <Info label="Stage" value={fundedStatus.phase_number ? `Phase ${fundedStatus.phase_number}` : "Instant"} /><Info label="Rule Timezone" value={fundedStatus.guard?.rule_timezone || "—"} />
-                <Info label="Balance" value={money(fundedStatus.guard?.balance ?? fundedStatus.broker?.balance, fundedStatus.broker?.currency || fundedStatus.profile?.account_currency || "USD")} /><Info label="Equity" value={money(fundedStatus.guard?.equity ?? fundedStatus.broker?.equity, fundedStatus.broker?.currency || fundedStatus.profile?.account_currency || "USD")} />
-                <Info label="Daily Floor" value={money(fundedStatus.guard?.daily_floor, fundedStatus.broker?.currency || fundedStatus.profile?.account_currency || "USD")} /><Info label="Max DD Floor" value={money(fundedStatus.guard?.max_floor, fundedStatus.broker?.currency || fundedStatus.profile?.account_currency || "USD")} />
-                <Info label="Daily Remaining" value={money(fundedStatus.guard?.remaining_daily_capacity, fundedStatus.broker?.currency || fundedStatus.profile?.account_currency || "USD")} /><Info label="Max DD Remaining" value={money(fundedStatus.guard?.remaining_max_capacity, fundedStatus.broker?.currency || fundedStatus.profile?.account_currency || "USD")} />
-                <Info label="Risk Tier" value={fundedStatus.guard?.risk_tier || "—"} /><Info label="Effective Risk" value={fundedStatus.guard?.effective_risk_pct == null ? "—" : percent(Number(fundedStatus.guard.effective_risk_pct))} />
-              </div>
-              {(!fundedStatus.broker?.fresh || Number(fundedStatus.broker?.balance || 0) <= 0 || Number(fundedStatus.broker?.equity || 0) <= 0) && <div className="mt-4 rounded-xl border border-rose-300/20 bg-rose-500/10 p-3 text-sm text-rose-100">Broker funded state unavailable/incomplete. Auto entries are blocked until fresh positive broker balance and equity are synchronized. Fallback deployment capital is never used for FUNDED.</div>}
+              <div><h3 className="font-black text-white">Funded Risk Settings</h3>{fundedRiskLocked && <p className="mt-2 text-xs text-amber-100">Risk plan locked: stop/pause the deployment and close all positions before editing.</p>}</div>
               <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-3">
                 <FieldShell label="Funded Risk Mode"><SelectBox disabled={fundedRiskLocked} value={fundedRiskMode} onChange={(e) => setFundedRiskMode(e.target.value === "FIXED" ? "FIXED" : "DYNAMIC")}><option value="DYNAMIC">Dynamic Risk Ladder</option><option value="FIXED">Fixed Risk</option></SelectBox></FieldShell>
                 {fundedRiskMode === "FIXED" && <FieldShell label="Fixed Risk %"><InputBox disabled={fundedRiskLocked} type="number" min="0.01" max="10" step="0.01" value={fundedFixedRiskPct * 100} onChange={(e) => setFundedFixedRiskPct(Number(e.target.value || 0) / 100)} /></FieldShell>}
@@ -787,7 +684,7 @@ export default function LiveDeploymentSettingsPage() {
               </div>}
             </div>}
 
-            <div className="rounded-2xl border border-white/10 bg-white/5 p-5"><div className="flex items-center justify-between gap-3"><div><h3 className="font-black text-white">Beginner Safe Mode</h3><p className="text-xs text-purple-200">Safe dropdowns prevent invalid values. Advanced custom inputs stay collapsed.</p></div><Button type="button" variant="outline" onClick={() => setAdvancedMode((v) => !v)} className="border-white/10 bg-white/5 text-white hover:bg-white/10">{advancedMode ? "Hide Advanced" : "Advanced Mode"}</Button></div>
+            <div className="rounded-2xl border border-white/10 bg-white/5 p-5"><div className="flex items-center justify-between gap-3"><h3 className="font-black text-white">Deployment Settings</h3><Button type="button" variant="outline" onClick={() => setAdvancedMode((v) => !v)} className="border-white/10 bg-white/5 text-white hover:bg-white/10">{advancedMode ? "Hide Advanced" : "Advanced Mode"}</Button></div>
               <div className="mt-5 grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
                 <FieldShell label="Name"><InputBox value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></FieldShell>
                 <FieldShell label="Mode" hint={isPaperDeprecated ? "PAPER deployment is deprecated. Create a broker deployment instead." : isRunning ? "Stop the deployment before changing mode." : isFunded ? "Funded deployment mode remains protected." : "You can change the broker environment while the deployment is stopped."}><SelectBox disabled={isRunning || isFunded} value={form.mode} onChange={(e) => { const mode = e.target.value as FormState["mode"]; const currentBroker = brokers.find((broker) => broker.id === form.broker_account_id); setForm((prev) => ({ ...prev, mode, broker_account_id: currentBroker && currentBroker.mode === mode ? prev.broker_account_id : "", copy_broker_account_ids: prev.copy_broker_account_ids.filter((id) => brokers.find((broker) => broker.id === id)?.mode === mode) })); }}>{isPaperDeprecated && <option value="PAPER">PAPER Deprecated</option>}<option value="DEMO">DEMO / Broker</option><option value="LIVE">LIVE / Broker</option></SelectBox></FieldShell>
@@ -843,10 +740,10 @@ export default function LiveDeploymentSettingsPage() {
 
             <div className="rounded-2xl border border-cyan-300/20 bg-cyan-500/10 p-5">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <div><h3 className="font-black text-white">Copy Trading</h3><p className="mt-1 text-xs text-purple-100/80">The strategy still runs once on the primary deployment. A valid trade intent is routed independently to the selected connected accounts using the same risk settings.</p></div>
-                <label className="flex items-center gap-2 text-sm font-semibold text-cyan-100"><input type="checkbox" disabled={isFunded} checked={form.copy_trading_enabled} onChange={(e) => setForm({ ...form, copy_trading_enabled: e.target.checked })} />Enable Copy Trading</label>
+                <h3 className="font-black text-white">Copy Trading</h3>
+                {!isFunded && <label className="flex items-center gap-2 text-sm font-semibold text-cyan-100"><input type="checkbox" checked={form.copy_trading_enabled} onChange={(e) => setForm({ ...form, copy_trading_enabled: e.target.checked })} />Enable Copy Trading</label>}
               </div>
-              {isFunded && <p className="mt-3 rounded-lg border border-amber-300/20 bg-amber-500/10 p-3 text-xs text-amber-100">Funded copy trading is kept disabled in this safe release because each target needs its own funded profile/drawdown state.</p>}
+              {isFunded && <FundedFollowersPanel deploymentId={deploymentId} sourceBrokerAccountId={form.broker_account_id} />}
               {!isFunded && form.copy_trading_enabled && <div className="mt-4 space-y-2">
                 <p className="text-xs font-semibold uppercase tracking-wide text-purple-200">Copy signal to connected accounts</p>
                 {copyTargetBrokers.length === 0 ? <p className="rounded-lg border border-white/10 bg-white/5 p-3 text-sm text-purple-200">No additional connected account in the same DEMO/LIVE environment is available.</p> : copyTargetBrokers.map((broker) => { const checked = form.copy_broker_account_ids.includes(broker.id); return <label key={broker.id} className="flex items-center gap-3 rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-sm text-purple-50"><input type="checkbox" checked={checked} onChange={(e) => setForm({ ...form, copy_broker_account_ids: e.target.checked ? [...new Set([...form.copy_broker_account_ids, broker.id])] : form.copy_broker_account_ids.filter((id) => id !== broker.id) })} /><span><strong>{broker.broker_code || broker.broker_name}</strong> • {broker.account_label} • {broker.mode} • {broker.login_id || broker.server_name || "Connected"}</span></label>; })}
@@ -865,6 +762,3 @@ export default function LiveDeploymentSettingsPage() {
   );
 }
 
-function Info({ label, value }: { label: string; value: ReactNode }) {
-  return <div className="rounded-xl border border-white/10 bg-white/5 p-3"><p className="text-[10px] uppercase text-purple-200">{label}</p><p className="truncate font-bold text-white">{value || "—"}</p></div>;
-}

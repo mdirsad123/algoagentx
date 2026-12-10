@@ -47,6 +47,11 @@ def session_max_sleep_seconds() -> int:
     return max(60, int(getattr(settings, 'live_tradelocker_session_revalidate_seconds', 900)))
 
 
+def funded_session_max_sleep_seconds() -> int:
+    """FUNDED only: inside a broker-verified closure, revalidate at most hourly."""
+    return max(300, int(getattr(settings, 'funded_session_max_sleep_seconds', 3600)))
+
+
 def gap_backfill_bars(*, previous: datetime, first_pending: datetime, timeframe_seconds: int) -> int | None:
     """Bars to page back from ``first_pending`` to cover the whole hole, or
     None when the hole exceeds the configured bound (stays fail-closed)."""
@@ -162,6 +167,9 @@ class PollState:
         self.session_closed_until: dict[UUID, datetime] = {}
         self.gap_attempts: dict[tuple[UUID, str], int] = {}
         self.gap_signature: dict[UUID, tuple] = {}
+        # Funded V1 Phase 3: FUNDED members of the registry (refreshed per scan).
+        # Empty => every deployment keeps the original STANDARD behaviour.
+        self.funded: set[UUID] = set()
 
     def forget_except(self, active: list[UUID]) -> None:
         keep = set(active)
@@ -254,6 +262,10 @@ async def _repair_pending_gap(deployment_id: UUID, state: PollState | None = Non
     leave it visible for review rather than synthesizing a false bar.
     """
     state = state or PollState()
+    if deployment_id in state.funded:
+        # The funded scheduler handler owns FUNDED gaps (durable bounded budget,
+        # calendar-verified crossing). Never double-fetch the same interval.
+        return {'status': 'funded_recovery_owned'}
     async with async_session() as db:
         deployment = (await db.execute(select(StrategyDeployment).where(
             StrategyDeployment.id == deployment_id))).scalar_one_or_none()
@@ -399,6 +411,10 @@ async def _handle_deployment(deployment_id: UUID, state: PollState, stats: dict,
                 if state.session_closed_until.pop(deployment_id, None) is not None:
                     log.warning('TRADELOCKER_SESSION_RESUMED deployment=%s first_candle_open=%s',
                                 deployment_id, result.get('open'))
+                    if deployment_id in state.funded:
+                        from .funded_market_recovery import EVENT_SESSION_RESUMED, record_session_event
+                        await record_session_event(deployment_id, EVENT_SESSION_RESUMED, {
+                            'first_candle_open': result.get('open'), 'source': 'broker_candle'})
         if reason == 'grace':
             # Honor the attempted boundary even when handling the
             # skip after its grace deadline; never defer it one M5.
@@ -425,11 +441,18 @@ async def _handle_deployment(deployment_id: UUID, state: PollState, stats: dict,
                 resume = await _verified_session_resume(result, datetime.now(timezone.utc))
                 if resume is not None:
                     current = datetime.now(timezone.utc)
-                    wait_s = max(wait_s, min((resume - current).total_seconds(), session_max_sleep_seconds()))
+                    funded = deployment_id in state.funded
+                    cap = funded_session_max_sleep_seconds() if funded else session_max_sleep_seconds()
+                    wait_s = max(wait_s, min((resume - current).total_seconds(), cap))
                     if state.session_closed_until.get(deployment_id) != resume:
                         log.warning('TRADELOCKER_SESSION_CLOSED_VERIFIED deployment=%s expected_open=%s '
                                     'resume_poll_at=%s source=broker_session_calendar',
                                     deployment_id, result.get('open'), resume.isoformat())
+                        if funded and deployment_id not in state.session_closed_until:
+                            from .funded_market_recovery import EVENT_SESSION_CLOSED, record_session_event
+                            await record_session_event(deployment_id, EVENT_SESSION_CLOSED, {
+                                'expected_open': result.get('open'), 'resume_poll_at': resume.isoformat(),
+                                'revalidate_after_s': cap, 'source': 'broker_session_calendar'})
                     state.session_closed_until[deployment_id] = resume
             if no_data and streak == fast_retries + 1:
                 log.info('TRADELOCKER_NO_NEW_CANDLE_BACKOFF deployment=%s timeframe=%s '
@@ -484,6 +507,19 @@ async def _heartbeat(stop: asyncio.Event, stats: dict):
         except asyncio.TimeoutError: pass
 
 
+async def _refresh_funded(state: PollState, ids: list[UUID], stats: dict) -> None:
+    """Funded V1 Phase 3: classify FUNDED registry members off the scan path."""
+    try:
+        from .funded_market_recovery import funded_deployment_ids
+        state.funded = await asyncio.wait_for(funded_deployment_ids(ids), timeout=10.0)
+        stats['funded_deployments'] = len(state.funded)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # Keep the previous classification; never reclassify FUNDED as STANDARD on a blip.
+        log.warning('TRADELOCKER_FUNDED_REGISTRY_UNAVAILABLE keeping_previous=%s', len(state.funded))
+
+
 async def _run(stop: asyncio.Event, stats: dict):
     state = PollState()
     inflight: dict[UUID, asyncio.Task] = {}
@@ -496,6 +532,7 @@ async def _run(stop: asyncio.Event, stats: dict):
     registry_refresh = max(5, int(getattr(settings, 'live_tradelocker_registry_refresh_seconds', 15)))
     gap_enabled = bool(getattr(settings, 'live_tradelocker_gap_backfill_enabled', False))
     stats['poll_concurrency'] = concurrency
+    funded_refresh: asyncio.Task | None = None
 
     def _done(deployment_id: UUID, task: asyncio.Task) -> None:
         if inflight.get(deployment_id) is task:
@@ -519,6 +556,12 @@ async def _run(stop: asyncio.Event, stats: dict):
                     next_registry_scan = time.monotonic() + registry_refresh
                     stats['deployments'] = len(cached_deployments)
                     state.forget_except(cached_deployments)
+                    if funded_refresh is None or funded_refresh.done():
+                        # Never awaited by the scan: a slow DB cannot delay any
+                        # deployment's polling (STANDARD scheduling unchanged).
+                        funded_refresh = asyncio.create_task(
+                            _refresh_funded(state, list(cached_deployments), stats),
+                            name='tradelocker-funded-registry')
                 for deployment_id in cached_deployments:
                     if deployment_id in inflight:
                         continue  # never two concurrent polls for one deployment
@@ -558,6 +601,9 @@ async def _run(stop: asyncio.Event, stats: dict):
                 for waiter in waiters:
                     waiter.cancel()
     finally:
+        if funded_refresh is not None:
+            funded_refresh.cancel()
+            await asyncio.gather(funded_refresh, return_exceptions=True)
         for task in list(inflight.values()):
             task.cancel()
         await asyncio.gather(*inflight.values(), return_exceptions=True)

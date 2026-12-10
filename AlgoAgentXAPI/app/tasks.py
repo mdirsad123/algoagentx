@@ -796,6 +796,7 @@ async def _run_funded_backtest_v2_async(run_id: str, user_id: str, payload_dict:
                     summary["execution_progress"] = int(progress)
                     summary["execution_message"] = str(message)[:1000]
                     summary.setdefault("execution_started_at", datetime.utcnow().isoformat() + "Z")
+                    summary["execution_heartbeat_at"] = datetime.utcnow().isoformat() + "Z"
                     run.summary_json = summary
                     await progress_db.commit()
             except Exception:

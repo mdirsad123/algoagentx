@@ -35,6 +35,7 @@ import {
   Lock,
   Cpu,
   ServerCog,
+  WalletCards,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useFeatureAccess } from "@/components/feature-access/FeatureAccessProvider";
@@ -108,6 +109,7 @@ const adminMenuSections: NavSection[] = [
       { icon: ShieldCheck, label: "Community Strategies", href: "/admin/community-strategies" },
       { icon: TrendingUp, label: "Backtests", href: "/admin/backtests" },
       { icon: Layers, label: "Brokers", href: "/admin/brokers" },
+      { icon: WalletCards, label: "Funded Profiles", href: "/admin/funded-profiles" },
       { icon: Activity, label: "Live Trading", href: "/admin/live-trading" },
     ],
   },

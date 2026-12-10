@@ -10,7 +10,7 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { PageShell } from "@/components/ui/PageShell";
 import { useToast } from "@/components/shared/toast";
 import { liveTradingApi } from "@/lib/api/live-trading";
-import type { BrokerAccount, BrokerConnectionResult, BrokerProvider, LiveMode, MT5AgentStatus, CTraderTradingAccount } from "@/types/live-trading";
+import type { BrokerAccount, BrokerFinancialView, FundedDailyView, BrokerConnectionResult, BrokerProvider, LiveMode, MT5AgentStatus, CTraderTradingAccount } from "@/types/live-trading";
 import { getBackendCallbackUrl } from "@/lib/api-base";
 import { formatDateTimeIST } from "@/lib/timezone";
 
@@ -68,6 +68,43 @@ function displayBrokerName(code?: string | null) {
 
 const formatDate = (value?: string | null) => value ? formatDateTimeIST(value) : "Not connected yet";
 const money = (value: unknown) => Number(value || 0).toLocaleString(undefined, { maximumFractionDigits: 2 });
+const optMoney = (value: unknown) => value === null || value === undefined || value === "" ? "—" : money(value);
+const signedMoney = (value: unknown) => value === null || value === undefined || value === "" ? "—" : `${Number(value) > 0 ? "+" : ""}${money(value)}`;
+const ageText = (seconds?: number | null) => seconds == null ? "—" : seconds < 120 ? `${Math.round(seconds)}s ago` : seconds < 7200 ? `${Math.round(seconds / 60)}m ago` : `${Math.round(seconds / 3600)}h ago`;
+
+function BrokerMetricsPanel({ fin }: { fin: BrokerFinancialView }) {
+  const cur = fin.currency || "";
+  return <div className="mt-3 rounded-xl border border-white/10 bg-black/10 p-4 text-sm text-purple-100">
+    <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-semibold text-white">Broker account metrics</span><span className={fin.snapshot_stale ? "text-amber-200" : "text-emerald-200"}>{fin.snapshot_stale ? "Stale" : "Fresh"} • {formatDate(fin.snapshot_at)} ({ageText(fin.snapshot_age_seconds)})</span></div>
+    <div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-4">
+      <span>Balance: {optMoney(fin.balance)} {cur}</span>
+      <span>Equity: {optMoney(fin.equity)} {cur}</span>
+      <span>Floating P&amp;L: {signedMoney(fin.account_open_pnl)}</span>
+      <span>Daily net P&amp;L: {signedMoney(fin.account_today_pnl)}</span>
+      <span>Today realized (net of fees): {signedMoney(fin.account_today_realized_pnl)}</span>
+      <span>Today gross: {signedMoney(fin.account_today_gross_pnl)}</span>
+      <span>Today fees: {optMoney(fin.account_today_fees)}</span>
+      <span>Day boundary: {fin.pnl_day_boundary === "BROKER_TRADING_DAY" ? "Broker trading day" : (fin.pnl_day_boundary || "—")}</span>
+    </div>
+  </div>;
+}
+
+function FundedDailyPanel({ daily, currency }: { daily: FundedDailyView; currency: string }) {
+  return <div className="mt-3 rounded-xl border border-amber-300/20 bg-amber-400/5 p-4 text-sm text-amber-50">
+    <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-semibold text-white">Funded rule day {daily.rule_date} ({daily.status})</span><span className="text-amber-100/80">Started {formatDate(daily.rule_day_start_at)} • reset {daily.daily_reset_time} {daily.rule_timezone}</span></div>
+    <div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-4">
+      <span>Daily allowance: {optMoney(daily.daily_allowance)} {currency}</span>
+      <span>Rule-day start equity: {optMoney(daily.rule_day_start_equity)}</span>
+      <span>Rule-day loss: {optMoney(daily.rule_day_loss)}</span>
+      <span>Daily remaining (before buffer): {optMoney(daily.remaining_daily_capacity)}</span>
+      <span>Daily floor: {optMoney(daily.entry_floor)}</span>
+      <span>Floor source: {daily.floor_source === "BROKER_DAY_NET_PNL" ? "Broker day P&L" : daily.floor_source === "OBSERVED_RULE_DAY_BASELINE" ? "Rule-day baseline" : (daily.floor_source || "—")}</span>
+      <span>Max DD floor: {optMoney(daily.max_loss_floor)}</span>
+      <span>Max DD remaining: {optMoney(daily.remaining_max_capacity)}</span>
+    </div>
+    <p className="mt-2 text-xs text-amber-100/70">Last verified {formatDate(daily.last_verified_at)}. The safety buffer and per-trade caps are applied per deployment.</p>
+  </div>;
+}
 const brokerCodeOf = (broker: BrokerAccount) => (broker.broker_code || broker.broker_name || "").toUpperCase();
 const statusOf = (broker: BrokerAccount, agent?: MT5AgentStatus | null) => {
   const code = brokerCodeOf(broker);
@@ -743,7 +780,9 @@ export default function BrokersPage() {
                   </div>
                   <div className="flex flex-wrap gap-2"><Button onClick={() => testConnection(broker)} disabled={testingId === broker.id} className="gap-2 bg-white/10 text-white hover:bg-white/15"><RefreshCw className="h-4 w-4" /> Test</Button>{code === "TRADELOCKER" && <Button onClick={() => syncTradeLocker(broker)} disabled={syncingId === broker.id} className="gap-2 bg-white/10 text-white hover:bg-white/15">Sync Instruments</Button>}{isCtrader && <Button onClick={() => syncBroker(broker)} disabled={syncingId === broker.id} className="gap-2 bg-white/10 text-white hover:bg-white/15"><RefreshCw className="h-4 w-4" /> Sync</Button>}{isCtrader && <Button onClick={() => openCtraderAccountSelector(broker)} disabled={syncingId === broker.id} className="gap-2 bg-white/10 text-white hover:bg-white/15">Select Account</Button>}{isCtrader && isCtraderDemoSelected(ctraderSelected, broker) && <Button onClick={() => openCtraderDemoOrder(broker)} className="gap-2 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30">Test Demo Order</Button>}{isCtrader && !isCtraderDemoSelected(ctraderSelected, broker) && <Button disabled className="gap-2 bg-white/5 text-purple-200">Live Orders Disabled</Button>}<Button onClick={() => reconnect(broker)} className="gap-2 bg-white/10 text-white hover:bg-white/15"><RefreshCw className="h-4 w-4" /> Reconnect</Button><Button onClick={() => reconnect(broker)} className="gap-2 bg-white/10 text-white hover:bg-white/15"><Edit3 className="h-4 w-4" /> Edit</Button>{isMt5 && <Button onClick={() => generateAgentToken(broker)} disabled={generatingAgentToken} className="gap-2 bg-white/10 text-white hover:bg-white/15"><Copy className="h-4 w-4" /> Generate Token</Button>}<Button onClick={() => { setDeleteTarget(broker); setDeleteWarning(null); setDeleteForce(false); }} className="gap-2 bg-red-500/15 text-red-100 hover:bg-red-500/25"><Trash2 className="h-4 w-4" /> Delete</Button></div>
                 </div>
-                {last && <div className="mt-4 rounded-xl border border-white/10 bg-black/10 p-4 text-sm text-purple-100"><div className="font-semibold text-white">Last connection result</div><p className="mt-1">{last?.message || "No details"}</p><div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-3"><span>Balance: {isUpstox ? "—" : money(isCtrader && ctraderSelected ? ctraderSelected.balance : last?.balance)}</span><span>Equity: {isUpstox ? "—" : money(isCtrader && ctraderSelected ? ctraderSelected.equity : last?.equity)}</span><span>Currency: {(isCtrader && ctraderSelected?.currency) || last?.currency || (isUpstox ? "INR" : "—")}</span></div></div>}
+                {last && <div className="mt-4 rounded-xl border border-white/10 bg-black/10 p-4 text-sm text-purple-100"><div className="font-semibold text-white">Last connection result</div><p className="mt-1">{last?.message || "No details"}</p><div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-3"><span>Balance: {isUpstox ? "—" : (isCtrader && ctraderSelected ? money(ctraderSelected.balance) : optMoney(broker.financial?.balance ?? last?.balance))}</span><span>Equity: {isUpstox ? "—" : (isCtrader && ctraderSelected ? money(ctraderSelected.equity) : optMoney(broker.financial?.equity ?? last?.equity))}</span><span>Currency: {(isCtrader && ctraderSelected?.currency) || last?.currency || (isUpstox ? "INR" : "—")}</span></div></div>}
+                {!isCtrader && !isUpstox && broker.financial?.snapshot_source && broker.financial.snapshot_source !== "LAST_BROKER_SYNC" && <BrokerMetricsPanel fin={broker.financial} />}
+                {broker.funded_daily && <FundedDailyPanel daily={broker.funded_daily} currency={broker.financial?.currency || (last?.currency as string) || ""} />}
               </div>
             );
           })}

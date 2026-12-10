@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Eye, RefreshCcw, Search, Code2 } from "lucide-react";
+import { Eye, RefreshCcw, Search, Code2, WalletCards } from "lucide-react";
 import { toast } from "sonner";
 
 import { adminApi, type AdminBacktest, type AdminBacktestSummary } from "@/lib/api/admin";
@@ -152,12 +152,19 @@ export default function AdminBacktestsPage() {
         actions={<div className="flex gap-2"><Button variant="outline" className="rounded-xl" asChild><Link href="/admin/backtest-engine"><Code2 className="mr-2 h-4 w-4" />Engine Workspace</Link></Button><Button variant="outline" onClick={() => void load()} className="rounded-xl"><RefreshCcw className="mr-2 h-4 w-4" />Refresh</Button></div>}
       />
 
-      <div className="flex gap-2" role="tablist">
-        {(["standard", "funded"] as Tab[]).map((key) => (
-          <Button key={key} role="tab" aria-selected={tab === key} variant={tab === key ? "default" : "outline"} className="rounded-xl" onClick={() => switchTab(key)}>
-            {key === "standard" ? "Standard" : "Funded"}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex gap-2" role="tablist">
+          {(["standard", "funded"] as Tab[]).map((key) => (
+            <Button key={key} role="tab" aria-selected={tab === key} variant={tab === key ? "default" : "outline"} className="rounded-xl" onClick={() => switchTab(key)}>
+              {key === "standard" ? "Standard" : "Funded"}
+            </Button>
+          ))}
+        </div>
+        {tab === "funded" && (
+          <Button variant="ghost" size="sm" className="rounded-xl text-cyan-200 hover:text-cyan-100" asChild>
+            <Link href="/admin/funded-profiles" data-testid="manage-funded-profiles"><WalletCards className="mr-2 h-4 w-4" />Manage Funded Profiles</Link>
           </Button>
-        ))}
+        )}
       </div>
 
       <StatCards cards={tab === "standard" ? standardCards : fundedCards} />
