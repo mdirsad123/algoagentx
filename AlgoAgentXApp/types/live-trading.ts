@@ -6,6 +6,8 @@ export type PositionSide = "LONG" | "SHORT";
 export type AccountPolicyType = "STANDARD" | "FUNDED";
 export type FundedLiveRiskMode = "DYNAMIC" | "FIXED";
 export type FundedAttachMode = "NEW_OR_RESET_ACCOUNT" | "EXISTING_IN_PROGRESS";
+/** Follower risk: DYNAMIC = the follower's own profile risk tiers on its own balance; FIXED = its own fixed %. */
+export type FundedFollowerRiskMode = "DYNAMIC" | "FIXED";
 
 
 export interface MT5AgentStatus {
@@ -1499,6 +1501,8 @@ export interface FundedFollowerOption {
   profile_version?: number | null;
   deployment_status?: string | null;
   auto_trade_enabled?: boolean;
+  /** EXISTING_IN_PROGRESS follower whose broker history is verified when it is started. */
+  verification_pending?: boolean;
   risk_mode?: string | null;
   fixed_risk_pct?: string | null;
   safety_buffer_pct?: string | null;
@@ -1515,15 +1519,21 @@ export interface FundedFollowerSpec {
   funded_profile_id: string;
   funded_phase_number: number | null;
   funded_attach_mode: FundedAttachMode;
-  funded_fixed_risk_pct: number;
+  funded_risk_mode: FundedFollowerRiskMode;
+  /** Required only for FIXED; null for DYNAMIC. */
+  funded_fixed_risk_pct: number | null;
   funded_safety_buffer_pct: number;
   funded_configured_max_risk_pct: number | null;
 }
 
+/** Lightweight selection preflight (no broker history); full validation runs once at Save. */
 export interface FundedFollowerCheck {
   ready: boolean;
+  eligibility?: "ELIGIBLE" | "BLOCKED";
   reasons: string[];
-  broker?: { balance?: string | null; equity?: string | null; currency?: string | null; synced_at?: string | null } | null;
+  preflight?: boolean;
+  verification?: "HISTORY_AT_START" | "BROKER_AT_APPLY";
+  broker?: { balance?: string | null; equity?: string | null; currency?: string | null; snapshot_at?: string | null } | null;
   checked_at?: string;
 }
 

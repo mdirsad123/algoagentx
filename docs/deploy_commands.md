@@ -110,7 +110,7 @@ docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml logs -f 
     id=substr($0, RSTART+11, RLENGTH-11)
     if (match($0, /total_wall_s=[0-9.]+/)) {
       seconds=substr($0, RSTART+13, RLENGTH-13)
-      strategy=(id=="0ff8c0ae-be6e-469c-a32c-dbc789d58203" ? "NAS100" : id=="e1cd1e64-994f-439c-9265-e98bb31fbd40" ? "GOLD" : "OTHER")
+      strategy=(id=="ff17f770-be73-4273-bec7-5fb5835413ab" ? "NAS100" : id=="5589b40d-b090-4098-a69a-6dcb810d3a92" ? "GOLD" : "OTHER")
       print strftime("%H:%M:%S") " | " strategy " | " seconds " seconds"
       fflush()
     }

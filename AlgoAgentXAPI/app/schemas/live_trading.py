@@ -782,12 +782,17 @@ class FundedCopyFollowersUpdate(LiveBaseModel):
 
 
 class FundedFollowerSpec(LiveBaseModel):
-    """One new FUNDED follower configured from Settings (its own account, profile, phase and risk)."""
+    """One new FUNDED follower configured from Settings (its own account, profile, phase and risk).
+
+    DYNAMIC (default) uses the follower's own selected profile risk tiers on its own balance; FIXED
+    uses funded_fixed_risk_pct, which is required only for FIXED (ignored for DYNAMIC).
+    """
     broker_account_id: UUID
     funded_profile_id: UUID
     funded_phase_number: Optional[int] = None
     funded_attach_mode: str = "NEW_OR_RESET_ACCOUNT"
-    funded_fixed_risk_pct: Decimal
+    funded_risk_mode: str = "DYNAMIC"
+    funded_fixed_risk_pct: Optional[Decimal] = None
     funded_safety_buffer_pct: Decimal = Decimal("0.05")
     funded_configured_max_risk_pct: Optional[Decimal] = None
 
@@ -798,6 +803,21 @@ class FundedFollowerSpec(LiveBaseModel):
         if value not in FUNDED_ATTACH_MODES:
             raise ValueError(f"Invalid funded_attach_mode. Allowed: {sorted(FUNDED_ATTACH_MODES)}")
         return value
+
+    @field_validator("funded_risk_mode", mode="before")
+    @classmethod
+    def validate_follower_risk_mode(cls, value):
+        value = _upper(value or "DYNAMIC")
+        if value not in FUNDED_RISK_MODES:
+            raise ValueError(f"Invalid funded_risk_mode. Allowed: {sorted(FUNDED_RISK_MODES)}")
+        return value
+
+    @model_validator(mode="after")
+    def drop_fixed_for_dynamic(self):
+        # FIXED range is reported per follower by spec_reasons (one bad draft never fails the batch).
+        if self.funded_risk_mode != "FIXED":
+            self.funded_fixed_risk_pct = None  # DYNAMIC: risk comes from the follower's own profile tiers
+        return self
 
 
 class FundedFollowersApply(LiveBaseModel):

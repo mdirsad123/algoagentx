@@ -362,6 +362,9 @@ async def _ensure_state(db: AsyncSession, deployment: StrategyDeployment, broker
 
     if state is None:
         if attach_mode == "EXISTING_IN_PROGRESS":
+            if init_cfg.get("verification") == "PENDING_AT_START":
+                # Follower saved with deferred verification: never seed from the current balance.
+                raise ValueError("In-progress funded state has not been verified from broker history yet; start the deployment to verify it")
             derived_day = (init_cfg.get("auto_derivation") or {}).get("rule_date")
             if derived_day and derived_day != rule_date.isoformat():
                 raise ValueError(f"In-progress funded state was derived for funded day {derived_day}, not the current "

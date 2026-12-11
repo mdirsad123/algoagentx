@@ -8,12 +8,14 @@ import { useToast } from "@/components/shared/toast";
 import { fundedBacktestsApi, type FundedAccountProfile } from "@/lib/api/funded-backtests";
 import { liveTradingApi } from "@/lib/api/live-trading";
 import {
-  activeProfiles, draftIssues, draftToSpec, fmtPctFraction, followerAccountChoices, isInstant, newDraft, type FollowerDraft,
+  activeProfiles, draftIssues, draftToSpec, fmtPctFraction, followerAccountChoices, followerRiskLabel, isInstant, newDraft,
+  preflightSignature, preflightSpec, selectionIssues, type FollowerDraft,
 } from "@/lib/live/follower-drafts";
 import type { BrokerAccount, FundedFollowerCheck, FundedFollowerOption } from "@/types/live-trading";
 
 // Funded Copy Trading: each follower is its own FUNDED deployment (own account, profile/phase, frozen
-// version, fixed risk, reservations). The server validates and creates followers; this panel only edits.
+// version, own DYNAMIC tiers or FIXED %, reservations). Selection runs a lightweight server eligibility
+// preflight (no broker history); the full funded validation runs once, server-side, on Save.
 
 const inputClass = "h-9 w-full rounded-lg border border-white/10 bg-[#120d24] px-2 text-sm text-purple-50 focus:border-cyan-400/50 focus:outline-none";
 const labelClass = "text-[11px] font-medium uppercase tracking-wide text-purple-300/80";
@@ -30,9 +32,10 @@ function money(value: string | number | null | undefined, currency?: string | nu
   return Number.isFinite(n) ? `${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}${currency ? ` ${currency}` : ""}` : "—";
 }
 
-function ReadyBadge({ state }: { state: "ready" | "blocked" | "checking" | "pending" }) {
+function ReadyBadge({ state }: { state: "ready" | "eligible" | "blocked" | "checking" | "pending" }) {
   const map = {
     ready: ["Ready", "border-emerald-400/30 bg-emerald-400/15 text-emerald-100"],
+    eligible: ["Eligible", "border-emerald-400/30 bg-emerald-400/15 text-emerald-100"],
     blocked: ["Blocked", "border-red-400/30 bg-red-400/15 text-red-100"],
     checking: ["Checking…", "border-white/15 bg-white/10 text-purple-100"],
     pending: ["Incomplete", "border-amber-400/30 bg-amber-400/15 text-amber-100"],
@@ -51,6 +54,8 @@ export function FundedFollowersPanel({ deploymentId, sourceBrokerAccountId }: { 
   const [drafts, setDrafts] = useState<FollowerDraft[]>([]);
   const [checks, setChecks] = useState<Record<string, FundedFollowerCheck & { sig: string }>>({});
   const [checking, setChecking] = useState<Record<string, boolean>>({});
+  // Reasons from the last Save (full server validation), shown until that draft is edited.
+  const [applyErrors, setApplyErrors] = useState<Record<string, string[]>>({});
   const [accounts, setAccounts] = useState<BrokerAccount[]>([]);
   const [profiles, setProfiles] = useState<FundedAccountProfile[]>([]);
   const [enabled, setEnabled] = useState(false);
@@ -94,25 +99,30 @@ export function FundedFollowersPanel({ deploymentId, sourceBrokerAccountId }: { 
   const profileOf = (id: string) => profiles.find((p) => p.id === id) || null;
   const accountOf = (id: string) => accounts.find((a) => a.id === id) || null;
   const issuesOf = (d: FollowerDraft) => draftIssues(d, profileOf(d.funded_profile_id), drafts, mappedAccountIds);
+  const selectionIssuesOf = (d: FollowerDraft) => selectionIssues(d, profileOf(d.funded_profile_id), drafts, mappedAccountIds);
 
-  // Server dry run per draft (debounced), only once the draft is locally complete.
+  // Lightweight eligibility preflight per draft, only when the account/profile/phase/mode selection
+  // changes (never on risk keystrokes). No broker history or deployment dry run is involved.
   useEffect(() => {
     for (const draft of drafts) {
-      const sig = JSON.stringify(draftToSpec(draft));
-      if (issuesOf(draft).length || checks[draft.key]?.sig === sig) continue;
+      const sig = preflightSignature(draft);
+      if (selectionIssuesOf(draft).length || checks[draft.key]?.sig === sig) continue;
       clearTimeout(timers.current[draft.key]);
       timers.current[draft.key] = setTimeout(() => {
         setChecking((prev) => ({ ...prev, [draft.key]: true }));
-        liveTradingApi.checkFundedFollower(deploymentId, draftToSpec(draft))
+        liveTradingApi.checkFundedFollower(deploymentId, preflightSpec(draft))
           .then((res) => setChecks((prev) => ({ ...prev, [draft.key]: { ...res, sig } })))
           .catch((error) => setChecks((prev) => ({ ...prev, [draft.key]: { ready: false, reasons: [errorMessage(error, "Check failed")], sig } })))
           .finally(() => setChecking((prev) => ({ ...prev, [draft.key]: false })));
-      }, 600);
+      }, 300);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [drafts, deploymentId, profiles, keep]);
 
-  const updateDraft = (key: string, patch: Partial<FollowerDraft>) => setDrafts((prev) => prev.map((d) => d.key === key ? { ...d, ...patch } : d));
+  const updateDraft = (key: string, patch: Partial<FollowerDraft>) => {
+    setDrafts((prev) => prev.map((d) => d.key === key ? { ...d, ...patch } : d));
+    setApplyErrors((prev) => (prev[key] ? Object.fromEntries(Object.entries(prev).filter(([k]) => k !== key)) : prev));
+  };
   const selectProfile = (key: string, profileId: string) => {
     const profile = profileOf(profileId);
     updateDraft(key, { funded_profile_id: profileId, funded_phase_number: !profile || isInstant(profile) ? null : (profile.phases?.[0]?.phase_number ?? null) });
@@ -134,7 +144,8 @@ export function FundedFollowersPanel({ deploymentId, sourceBrokerAccountId }: { 
       const failed = new Map(results.filter((r) => !r.created && sendDrafts[r.index]).map((r) => [sendDrafts[r.index].key, r.reasons]));
       const remaining = sendDrafts.filter((d) => failed.has(d.key));
       setDrafts(remaining);
-      setChecks((prev) => Object.fromEntries(remaining.map((d) => [d.key, { ready: false, reasons: failed.get(d.key) || [], sig: prev[d.key]?.sig || "" }])));
+      setChecks((prev) => Object.fromEntries(remaining.filter((d) => prev[d.key]).map((d) => [d.key, prev[d.key]])));
+      setApplyErrors(Object.fromEntries(remaining.map((d) => [d.key, failed.get(d.key) || []])));
       const created = results.filter((r) => r.created).length;
       const unmapped = results.filter((r) => r.created && r.mapped === false).length;
       const problems = failed.size + unmapped;
@@ -164,6 +175,7 @@ export function FundedFollowersPanel({ deploymentId, sourceBrokerAccountId }: { 
         <>
           {kept.map((o) => {
             const state = o.eligible ? "ready" : "blocked";
+            const fixedMode = String(o.risk_mode || "").toUpperCase() === "FIXED";
             const running = String(o.deployment_status || "").toUpperCase() === "RUNNING" && o.auto_trade_enabled;
             return (
               <div key={o.deployment_id} className="rounded-xl border border-white/10 bg-white/[0.04] p-3">
@@ -177,9 +189,10 @@ export function FundedFollowersPanel({ deploymentId, sourceBrokerAccountId }: { 
                   <Stat label="Balance" value={money(o.balance, o.currency)} />
                   <Stat label="Equity" value={money(o.equity, o.currency)} />
                   <Stat label="Profile" value={`${o.profile_name || "—"}${o.phase_number ? ` · P${o.phase_number}` : ""}`} />
-                  <Stat label="Risk / Buffer / Max" value={`${fmtPctFraction(o.fixed_risk_pct)} / ${fmtPctFraction(o.safety_buffer_pct)} / ${fmtPctFraction(o.configured_max_risk_pct)}`} />
+                  <Stat label="Risk / Buffer / Max" value={`${followerRiskLabel(o.risk_mode, fixedMode ? o.fixed_risk_pct : null)} / ${fmtPctFraction(o.safety_buffer_pct)} / ${o.configured_max_risk_pct ? fmtPctFraction(o.configured_max_risk_pct) : "Profile"}`} />
                 </div>
                 {!o.eligible && o.reasons.length > 0 && <p className="mt-2 text-xs text-amber-100">{o.reasons.join(" · ")}</p>}
+                {o.eligible && o.verification_pending && <p className="mt-2 text-[11px] text-cyan-100/80">Existing in-progress account: broker history is verified when you start this follower.</p>}
               </div>
             );
           })}
@@ -189,11 +202,20 @@ export function FundedFollowersPanel({ deploymentId, sourceBrokerAccountId }: { 
             const check = checks[d.key];
             const profile = profileOf(d.funded_profile_id);
             const account = accountOf(d.broker_account_id);
-            const state = issues.length ? "pending" : checking[d.key] || !check ? "checking" : check.ready ? "ready" : "blocked";
+            const selectionPending = selectionIssuesOf(d).length > 0;
+            const fresh = check && check.sig === preflightSignature(d) ? check : undefined;
+            const applyError = applyErrors[d.key] || [];
+            const state = selectionPending ? "pending" : checking[d.key] || !fresh ? "checking"
+              : !fresh.ready || applyError.length ? "blocked" : issues.length ? "pending" : "eligible";
             const balance = check?.broker?.balance ?? account?.financial?.balance;
             const equity = check?.broker?.equity ?? account?.financial?.equity;
             const currency = check?.broker?.currency ?? account?.financial?.currency ?? profile?.account_currency;
-            const blockers = issues.length ? issues : (check && !check.ready ? check.reasons : []);
+            const blockers = [...issues, ...(fresh && !fresh.ready ? fresh.reasons : []), ...applyError];
+            const verifyNote = fresh?.ready && !issues.length && !applyError.length
+              ? d.funded_attach_mode === "EXISTING_IN_PROGRESS"
+                ? "Eligible. Saving is quick; broker history and drawdown state are verified once when you start this follower."
+                : "Eligible. Live balance and drawdown floors are verified once when you save."
+              : null;
             return (
               <div key={d.key} className="rounded-xl border border-cyan-300/20 bg-cyan-500/[0.04] p-3">
                 <div className="flex items-center gap-2">
@@ -228,8 +250,16 @@ export function FundedFollowersPanel({ deploymentId, sourceBrokerAccountId }: { 
                     </select>
                   </label>
                 </div>
-                <div className="mt-2 grid grid-cols-3 gap-2">
-                  <label className="space-y-1"><span className={labelClass}>Fixed risk %</span><input className={inputClass} inputMode="decimal" value={d.fixed_risk} onChange={(e) => updateDraft(d.key, { fixed_risk: e.target.value })} /></label>
+                <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <label className="space-y-1"><span className={labelClass}>Risk mode</span>
+                    <select className={inputClass} value={d.risk_mode} onChange={(e) => updateDraft(d.key, { risk_mode: e.target.value as FollowerDraft["risk_mode"] })}>
+                      <option value="DYNAMIC">Dynamic (profile tiers)</option>
+                      <option value="FIXED">Fixed %</option>
+                    </select>
+                  </label>
+                  {d.risk_mode === "FIXED" && (
+                    <label className="space-y-1"><span className={labelClass}>Fixed risk %</span><input className={inputClass} inputMode="decimal" value={d.fixed_risk} onChange={(e) => updateDraft(d.key, { fixed_risk: e.target.value })} /></label>
+                  )}
                   <label className="space-y-1"><span className={labelClass}>Safety buffer %</span><input className={inputClass} inputMode="decimal" value={d.safety_buffer} onChange={(e) => updateDraft(d.key, { safety_buffer: e.target.value })} /></label>
                   <label className="space-y-1"><span className={labelClass}>Max risk %</span><input className={inputClass} inputMode="decimal" placeholder="Profile" value={d.max_risk} onChange={(e) => updateDraft(d.key, { max_risk: e.target.value })} /></label>
                 </div>
@@ -240,7 +270,9 @@ export function FundedFollowersPanel({ deploymentId, sourceBrokerAccountId }: { 
                     <Stat label="Currency" value={currency || "—"} />
                   </div>
                 )}
+                {d.risk_mode === "DYNAMIC" && <p className="mt-2 text-[11px] text-purple-300/80">Risk follows this follower&apos;s own profile risk tiers and its own balance; the primary&apos;s lot size and risk are never copied.</p>}
                 {blockers.length > 0 && <p className="mt-2 text-xs text-amber-100">{blockers.join(" · ")}</p>}
+                {verifyNote && <p className="mt-2 text-[11px] text-emerald-100/80">{verifyNote}</p>}
               </div>
             );
           })}

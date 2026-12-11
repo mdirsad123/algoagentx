@@ -102,3 +102,227 @@ def test_copy_reliability_defaults_and_ui_placement():
     assert "'TRADELOCKER_SHARED_REQUEST_SPACING_MS', '600'" in broker
     assert 'ManualSignalVerificationPanel' in ui
     assert ui.index('Market Data Snapshot') < ui.index('<ManualSignalVerificationPanel') < ui.index('Recent Signals')
+
+
+# --------------------------------------------------------------------------- close-trades-history pacing / 429
+
+LIVE_RATE_LIMITS = {'rateLimits': [  # as advertised by a live TradeLocker /trade/config (no report route)
+    {'rateLimitType': 'GET_POSITIONS', 'measure': 'SECONDS', 'intervalNum': 1, 'limit': 1},
+    {'rateLimitType': 'GET_ACCOUNTS_STATE', 'measure': 'SECONDS', 'intervalNum': 2, 'limit': 4},
+    {'rateLimitType': 'QUOTES_HISTORY', 'measure': 'SECONDS', 'intervalNum': 1, 'limit': 3},
+]}
+
+
+def _tl():
+    from app.services.brokers.tradelocker import TradeLockerAdapter
+    return TradeLockerAdapter
+
+
+def test_close_trades_history_has_its_own_route():
+    tl = _tl()
+    assert tl._route_for('GET', '/trade/reports/close-trades-history') == 'CLOSE_TRADES_HISTORY'
+    assert tl._route_for('GET', '/trade/history') == 'QUOTES_HISTORY'          # unchanged
+    assert tl._route_for('GET', '/trade/accounts/1/positions') == 'GET_POSITIONS'
+    assert tl._route_for('POST', '/trade/accounts/1/orders') == 'PLACE_ORDER'
+
+
+def test_report_pacing_uses_shared_conservative_fallback_when_not_advertised(monkeypatch):
+    tl = _tl()
+    monkeypatch.delenv('TRADELOCKER_REPORTS_SPACING_MS', raising=False)
+    assert tl._route_spacing_ms('CLOSE_TRADES_HISTORY', LIVE_RATE_LIMITS) == (5000, True)
+    monkeypatch.setenv('TRADELOCKER_REPORTS_SPACING_MS', '10')              # never below the 1 req/s floor
+    assert tl._route_spacing_ms('CLOSE_TRADES_HISTORY', LIVE_RATE_LIMITS)[0] >= 1100
+    # Existing advertised routes are unchanged (per-login allowance).
+    assert tl._route_spacing_ms('GET_POSITIONS', LIVE_RATE_LIMITS) == (1100, False)
+    assert tl._route_spacing_ms('GET_ACCOUNTS_STATE', LIVE_RATE_LIMITS) == (550, False)
+    assert tl._route_spacing_ms('GET_ORDERS', LIVE_RATE_LIMITS) == (0, False)
+
+
+def test_report_pacing_prefers_a_broker_advertised_rule():
+    tl = _tl()
+    cfg = {'rateLimits': [{'rateLimitType': 'GET_REPORTS', 'measure': 'MINUTES', 'intervalNum': 1, 'limit': 20}]}
+    assert tl._route_spacing_ms('CLOSE_TRADES_HISTORY', cfg) == (3300, False)
+    with pytest.raises(RuntimeError, match='invalid broker rate-limit'):
+        tl._route_spacing_ms('CLOSE_TRADES_HISTORY', {'rateLimits': [{'rateLimitType': 'GET_REPORTS', 'limit': 0}]})
+
+
+class _FakeRedis:
+    def __init__(self, busy_rounds):
+        self.busy_rounds, self.keys = busy_rounds, []
+
+    async def set(self, key, value, nx=False, px=None):
+        self.keys.append((key, px))
+        if self.busy_rounds:
+            self.busy_rounds -= 1
+            return False
+        return True
+
+    async def pttl(self, key):
+        return 20
+
+    async def exists(self, key):
+        return 0
+
+
+def _paced_adapter(monkeypatch, busy_rounds):
+    import asyncio
+    from app.services.brokers import tradelocker as mod
+    adapter = mod.TradeLockerAdapter.__new__(mod.TradeLockerAdapter)
+    adapter.environment, adapter._session_key, adapter._login_key = 'demo', 's', 'login'
+    adapter._config_cache = LIVE_RATE_LIMITS
+    fake = _FakeRedis(busy_rounds)
+    monkeypatch.setattr(mod.redis_manager, '_redis_client', fake, raising=False)
+    monkeypatch.setattr(mod.redis_manager, '_is_connected', True, raising=False)
+
+    async def no_cooldown(wait=None):
+        return 0
+    adapter._cooldown = no_cooldown
+    return adapter, fake, asyncio
+
+
+def test_history_pages_wait_for_the_shared_slot_instead_of_abandoning_the_walk(monkeypatch):
+    adapter, fake, asyncio = _paced_adapter(monkeypatch, busy_rounds=2)
+    asyncio.run(adapter._pace_route('GET', '/trade/reports/close-trades-history', time.time() + 5))
+    keys = {k for k, _ in fake.keys}
+    assert keys == {'tradelocker:route:demo:shared:CLOSE_TRADES_HISTORY'}    # one slot for every worker/login
+    assert all(px == 5000 for _, px in fake.keys)
+
+
+def test_other_background_routes_still_defer_immediately(monkeypatch):
+    adapter, fake, asyncio = _paced_adapter(monkeypatch, busy_rounds=1)
+    with pytest.raises(RuntimeError, match='route allowance unavailable'):
+        asyncio.run(adapter._pace_route('GET', '/trade/accounts/1/positions', time.time() + 5))
+    assert fake.keys[0][0] == 'tradelocker:route:demo:login:GET_POSITIONS'
+
+
+def test_history_429_mid_walk_fails_closed_and_derivation_is_not_verified(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from app.services.brokers import tradelocker as mod
+    import app.services.brokers.factory as factory
+    from app.services.live import funded_in_progress_state as fip
+
+    adapter = mod.TradeLockerAdapter.__new__(mod.TradeLockerAdapter)
+    adapter.account_id, adapter.acc_num = '1', 1
+    calls = []
+
+    async def fake_config():
+        return {}
+
+    async def fake_request(method, path, *, params=None, body=None, auth=True):
+        calls.append(params)
+        if params:
+            raise RuntimeError('TradeLocker HTTP 429; bounded request budget exhausted')
+        return {'data': [{'closeTradeId': '9'}], 'links': {'next': {'params': {'lastTradeId': '9'}}}}
+
+    async def no_cooldown(wait=None):
+        return 0
+
+    async def instant(_):
+        return None
+
+    adapter._config, adapter._request, adapter._cooldown = fake_config, fake_request, no_cooldown
+    monkeypatch.setenv('TRADELOCKER_HISTORY_WALK_BUDGET_SECONDS', '30')
+    clock = [time.time()]
+    monkeypatch.setattr(mod.time, 'time', lambda: clock[0])
+
+    async def tick(seconds):
+        clock[0] += seconds
+    monkeypatch.setattr(mod.asyncio, 'sleep', tick)
+    with pytest.raises(RuntimeError, match='429'):
+        asyncio.run(adapter.get_closed_trades_history())                  # never a partial "complete"
+    assert calls[0] is None and all(c == {'lastTradeId': '9'} for c in calls[1:])   # page 1 read once
+    monkeypatch.undo()
+
+    class Fake:
+        async def get_account_info(self):
+            return {'connected': True, 'balance': '5000', 'equity': '5000', 'currency': 'USD'}
+
+        async def get_closed_trades_history(self):
+            raise RuntimeError('TradeLocker close-trades-history rate limited (HTTP 429) beyond the walk budget')
+
+        async def get_open_positions_raw(self):
+            return []
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr(factory, 'get_broker_adapter', lambda broker, db: Fake())
+    monkeypatch.setattr(factory, 'get_broker_code', lambda broker: 'TRADELOCKER')
+    monkeypatch.setattr(fip.asyncio, 'sleep', no_sleep)
+    snap = {'profile': {'account_size': '5000', 'account_currency': 'USD', 'challenge_type': 'TWO_STEP',
+                        'rules_json': {'rule_timezone': 'UTC', 'daily_reset_time': '03:30'}},
+            'phases': [{'phase_number': 1, 'daily_drawdown_mode': 'STATIC_INITIAL_BALANCE',
+                        'max_drawdown_mode': 'STATIC_INITIAL_BALANCE'}]}
+    sink = {}
+    out = asyncio.run(fip.derive_in_progress_state(None, SimpleNamespace(id='b1'), snap, 1, info_sink=sink))
+    assert out['status'] == 'INCOMPLETE' and out['values'] == {}
+    assert sink == {}                                                     # no reusable read from a failed derivation
+
+
+def test_concurrent_identical_history_walks_share_one_read():
+    import asyncio
+    from app.services.brokers import tradelocker as mod
+    adapter = mod.TradeLockerAdapter.__new__(mod.TradeLockerAdapter)
+    adapter.account_id, adapter.acc_num = '1', 1
+    calls = []
+
+    async def fake_config():
+        return {}
+
+    async def fake_request(method, path, *, params=None, body=None, auth=True):
+        calls.append(params)
+        await asyncio.sleep(0.01)
+        return {'data': [{'closeTradeId': '9'}], 'links': {}}
+
+    adapter._config, adapter._request = fake_config, fake_request
+
+    async def both():
+        return await asyncio.gather(adapter.get_closed_trades_history(), adapter.get_closed_trades_history())
+
+    a, b = asyncio.run(both())
+    assert len(calls) == 1 and a['complete'] and b['complete'] and a['rows'] is not b['rows']
+    assert not mod._HISTORY_INFLIGHT                                     # never kept as a cache
+    asyncio.run(adapter.get_closed_trades_history())
+    assert len(calls) == 2                                               # a later call reads fresh history
+
+
+def test_rate_limited_page_is_retried_in_place_and_walk_completes(monkeypatch):
+    import asyncio
+    from app.services.brokers import tradelocker as mod
+    adapter = mod.TradeLockerAdapter.__new__(mod.TradeLockerAdapter)
+    adapter.account_id, adapter.acc_num = '1', 1
+    calls, fail = [], {'9': 2}
+
+    async def fake_config():
+        return {}
+
+    async def fake_request(method, path, *, params=None, body=None, auth=True):
+        calls.append(params)
+        cursor = (params or {}).get('lastTradeId')
+        if cursor and fail.get(cursor):
+            fail[cursor] -= 1
+            raise RuntimeError('TradeLocker HTTP 429; bounded request budget exhausted')
+        if cursor is None:
+            return {'data': [{'closeTradeId': '9'}], 'links': {'next': {'params': {'lastTradeId': '9'}}}}
+        return {'data': [{'closeTradeId': '8'}], 'links': {}}
+
+    async def no_cooldown(wait=None):
+        return 0
+
+    slept = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    adapter._config, adapter._request, adapter._cooldown = fake_config, fake_request, no_cooldown
+    monkeypatch.setattr(mod.asyncio, 'sleep', fake_sleep)
+    out = asyncio.run(adapter.get_closed_trades_history())
+    assert out['complete'] is True and [r['closeTradeId'] for r in out['rows']] == ['9', '8']
+    assert calls == [None, {'lastTradeId': '9'}, {'lastTradeId': '9'}, {'lastTradeId': '9'}]   # page 1 never re-read
+    assert len(slept) == 2 and all(s >= 5 for s in slept)
+
+
+def test_derivation_does_not_restart_the_whole_history_walk():
+    src = (ROOT / 'app/services/live/funded_in_progress_state.py').read_text()
+    assert 'await _read(adapter.get_closed_trades_history, attempts=1)' in src

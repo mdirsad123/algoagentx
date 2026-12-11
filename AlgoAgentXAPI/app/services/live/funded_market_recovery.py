@@ -29,6 +29,7 @@ import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any, Iterable
 from uuid import UUID
 
@@ -171,6 +172,33 @@ async def broker_calendar(broker: Any, symbol: str, db=None, *, adapter_factory=
            if calendar else max(60, int(getattr(settings, 'funded_market_recovery_calendar_retry_seconds', 300))))
     _CALENDAR_CACHE[key] = (time.monotonic() + ttl, calendar)
     return calendar
+
+
+def _detached_calendar_loader(broker: Any, db=None):
+    """Snapshot the broker identity and adapter while the ORM row is still loaded.
+
+    ``handle_backfill_wait`` rolls back before broker I/O, which expires every ORM
+    instance in the AsyncSession; a later synchronous ``broker.id`` read then raises
+    sqlalchemy MissingGreenlet. The adapter copies its credentials in ``__init__``,
+    so building it here (like the STANDARD path does) keeps the I/O transaction-free.
+    """
+    key = SimpleNamespace(id=str(getattr(broker, 'id', '')))
+    adapter, build_error = None, None
+    try:
+        from ..brokers.factory import get_broker_adapter
+        adapter = get_broker_adapter(broker, db)
+    except Exception as exc:  # reported (and cached briefly) as calendar UNKNOWN below
+        build_error = exc
+
+    def factory(*_args):
+        if adapter is None:
+            raise build_error or RuntimeError('broker_adapter_unavailable')
+        return adapter
+
+    async def load(_broker, symbol, _db=None):
+        return await broker_calendar(key, symbol, None, adapter_factory=factory)
+
+    return load
 
 
 # --------------------------------------------------------------------------- candle math
@@ -423,8 +451,10 @@ async def handle_backfill_wait(db, deployment: Any, *, cursor: datetime, first_p
     _EVAL_AFTER[key] = time.monotonic() + evaluation_interval_seconds()
 
     symbol = str(deployment.broker_symbol or deployment.instrument)
+    # Bind broker identity/adapter BEFORE the rollback expires the ORM row.
+    loader = calendar_loader or _detached_calendar_loader(broker, db)
     await db.rollback()  # no transaction held across broker I/O
-    calendar = await (calendar_loader or broker_calendar)(broker, symbol, db)
+    calendar = await loader(broker, symbol, db)
     await db.refresh(deployment)
     if ensure_utc(deployment.last_processed_candle_time) != cursor:
         return _wait_result(deployment, state='RECOVERING', session='PENDING', missing=missing_open,
@@ -496,6 +526,8 @@ async def handle_backfill_wait(db, deployment: Any, *, cursor: datetime, first_p
         outcome, error_type = 'FETCH_FAILED', type(exc).__name__
         await db.rollback()
     if outcome != 'FETCH_FAILED':
+        # The candle refresh commits/rolls back internally; reload before reading attributes.
+        await db.refresh(deployment)
         try:
             present = validate_backfilled_rows(await _gap_rows(db, deployment, cursor, first_pending),
                                                cursor=cursor, first_pending=first_pending, step=step)

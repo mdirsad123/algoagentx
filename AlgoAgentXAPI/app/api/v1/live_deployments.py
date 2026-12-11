@@ -1286,6 +1286,46 @@ async def validate_deployment(payload: StrategyDeploymentCreate, db: AsyncSessio
     return success_response(result, "Deployment readiness checked")
 
 
+IN_PROGRESS_PENDING_MARKER = {"verification": "PENDING_AT_START"}
+
+
+def _in_progress_pending(row) -> bool:
+    return (str(getattr(row, "funded_attach_mode", "") or "").upper() == "EXISTING_IN_PROGRESS"
+            and (getattr(row, "funded_initialization_json", None) or {}).get("verification") == "PENDING_AT_START")
+
+
+def _fresh_saved_account_info(broker: BrokerAccount) -> dict | None:
+    """The last saved broker snapshot as an account-info dict, only when fresh (not stale) and complete."""
+    meta = broker.metadata_json if isinstance(broker.metadata_json, dict) else {}
+    view = _account_financial_view(broker, meta, meta.get("last_test") or {})
+    if view.get("snapshot_stale") or view.get("balance") in (None, "") or view.get("equity") in (None, "") or not view.get("currency"):
+        return None
+    return {"connected": True, "balance": view["balance"], "equity": view["equity"], "currency": view["currency"],
+            "message": "saved account snapshot", "snapshot_at": view.get("snapshot_at")}
+
+
+async def _verify_deferred_in_progress_at_start(db: AsyncSession, row: StrategyDeployment) -> None:
+    """Start of a follower saved with deferred verification: derive the in-progress state from complete,
+    verified broker history ONCE, before any funded account state or guard state exists (fail closed)."""
+    if not _in_progress_pending(row):
+        return
+    broker = await db.get(BrokerAccount, row.broker_account_id)
+    if broker is None or get_broker_code(broker) not in AUTO_DERIVATION_BROKERS:
+        raise HTTPException(status_code=400, detail="In-progress funded state cannot be verified automatically for this broker; recreate the deployment.")
+    derived = await derive_in_progress_state(db, broker, row.funded_profile_snapshot or {}, row.funded_phase_number)
+    if derived.get("status") != "VERIFIED":
+        reasons = "; ".join(f"{m['field']}: {m['reason']}" for m in derived.get("missing") or [])
+        await db.rollback()
+        raise HTTPException(status_code=400, detail={
+            "code": "IN_PROGRESS_STATE_INCOMPLETE",
+            "message": f"In-progress funded state cannot be verified from broker history yet; nothing was started. Try Start again shortly. {reasons}",
+            "missing": derived.get("missing") or []})
+    row.funded_initialization_json = initialization_json(derived)
+    await add_funded_event(db, row, "FUNDED_IN_PROGRESS_VERIFIED_AT_START",
+                           "In-progress funded state verified from broker history at start")
+    await db.commit()
+
+
 async def _refresh_stale_in_progress_initialization(db: AsyncSession, row: StrategyDeployment) -> None:
     """Before the deployment guard first seeds from funded_initialization_json, make sure an automatic
     derivation still belongs to the current funded day; otherwise derive it again (fail closed)."""
@@ -1350,7 +1390,12 @@ async def create_deployment(payload: StrategyDeploymentCreate, db: AsyncSession 
     return await _create_deployment_impl(payload, db, current_user)
 
 
-async def _create_deployment_impl(payload: StrategyDeploymentCreate, db: AsyncSession, current_user: dict, *, dry_run: bool = False):
+async def _create_deployment_impl(payload: StrategyDeploymentCreate, db: AsyncSession, current_user: dict, *, dry_run: bool = False,
+                                  defer_in_progress_verification: bool = False):
+    """defer_in_progress_verification (funded copy follower Save only): a TradeLocker EXISTING_IN_PROGRESS
+    follower is created stopped WITHOUT the broker-history derivation and WITHOUT a funded account state;
+    both happen once, fail closed, when the follower is started (_verify_deferred_in_progress_at_start).
+    The guard refuses to initialize while verification is pending, so nothing trades on unverified state."""
     payload_values = payload.model_dump()
     policy = str(payload_values.get("account_policy_type") or "STANDARD").upper()
     if policy == "FUNDED":
@@ -1419,9 +1464,16 @@ async def _create_deployment_impl(payload: StrategyDeploymentCreate, db: AsyncSe
         # baseline from the current broker value. Require the provider/current-day
         # state explicitly rather than guessing. Trailing max-DD rules also require
         # the historical high-water value used by the provider.
-        if payload_values["funded_attach_mode"] == "EXISTING_IN_PROGRESS" and get_broker_code(broker) in AUTO_DERIVATION_BROKERS:
+        derived_info: dict = {}   # fresh account read made by a VERIFIED derivation (same request)
+        deferred = (defer_in_progress_verification and not dry_run
+                    and payload_values["funded_attach_mode"] == "EXISTING_IN_PROGRESS"
+                    and get_broker_code(broker) in AUTO_DERIVATION_BROKERS)
+        if deferred:
+            payload_values["funded_initialization_json"] = dict(IN_PROGRESS_PENDING_MARKER)
+        elif payload_values["funded_attach_mode"] == "EXISTING_IN_PROGRESS" and get_broker_code(broker) in AUTO_DERIVATION_BROKERS:
             # Server-generated from verified broker history; client-supplied values are never used here.
-            derived = await derive_in_progress_state(db, broker, profile_snapshot, payload_values.get("funded_phase_number"))
+            derived = await derive_in_progress_state(db, broker, profile_snapshot, payload_values.get("funded_phase_number"),
+                                                     info_sink=derived_info)
             if derived.get("status") != "VERIFIED":
                 reasons = "; ".join(f"{m['field']}: {m['reason']}" for m in derived.get("missing") or [])
                 raise HTTPException(status_code=400, detail={
@@ -1429,7 +1481,7 @@ async def _create_deployment_impl(payload: StrategyDeploymentCreate, db: AsyncSe
                     "message": f"In-progress funded state cannot be verified from broker history. {reasons}",
                     "missing": derived.get("missing") or []})
             payload_values["funded_initialization_json"] = initialization_json(derived)
-        if payload_values["funded_attach_mode"] == "EXISTING_IN_PROGRESS":
+        if payload_values["funded_attach_mode"] == "EXISTING_IN_PROGRESS" and not deferred:
             init_cfg = dict(payload_values.get("funded_initialization_json") or {})
             for key, label in (("today_start_balance", "today_start_balance"), ("today_start_equity", "today_start_equity")):
                 if init_cfg.get(key) in (None, "") or _dec(init_cfg.get(key), "0") <= 0:
@@ -1463,8 +1515,14 @@ async def _create_deployment_impl(payload: StrategyDeploymentCreate, db: AsyncSe
         # Creation performs a real broker compatibility read. This does not initialize
         # the funded runtime state; Start still performs the authoritative fresh sync.
         try:
-            adapter = get_broker_adapter(broker, db)
-            info = await adapter.get_account_info() if hasattr(adapter, "get_account_info") else {}
+            cached = _fresh_saved_account_info(broker) if deferred else None
+            if derived_info.get("connected"):
+                info = derived_info   # reuse the verified derivation's fresh /state read; no second broker read
+            elif cached is not None:
+                info = cached         # follower Save: reuse the fresh saved snapshot; Start re-syncs authoritatively
+            else:
+                adapter = get_broker_adapter(broker, db)
+                info = await adapter.get_account_info() if hasattr(adapter, "get_account_info") else {}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Funded broker compatibility check failed: {exc}") from exc
         if not isinstance(info, dict) or not info.get("connected"):
@@ -1516,14 +1574,15 @@ async def _create_deployment_impl(payload: StrategyDeploymentCreate, db: AsyncSe
             raise HTTPException(status_code=400, detail=f"Broker equity {broker_equity} is already at/below a funded loss floor (daily {daily_floor}, max {max_floor}).")
 
         now_sync = datetime.now(timezone.utc)
-        broker.last_connected_at = now_sync
-        broker.metadata_json = {**(broker.metadata_json or {}), "last_test": {
-            "connected": True, "message": info.get("message"), "account_login": info.get("account_login"),
-            "server": info.get("server"), "balance": str(info.get("balance")),
-            "equity": str(info.get("equity")) if info.get("equity") is not None else None,
-            "free_margin": str(info.get("free_margin")) if info.get("free_margin") is not None else None,
-            "currency": broker_currency, "synced_at": now_sync.isoformat(),
-        }}
+        if cached is None or info is not cached:   # a reused saved snapshot is never recorded as a new sync
+            broker.last_connected_at = now_sync
+            broker.metadata_json = {**(broker.metadata_json or {}), "last_test": {
+                "connected": True, "message": info.get("message"), "account_login": info.get("account_login"),
+                "server": info.get("server"), "balance": str(info.get("balance")),
+                "equity": str(info.get("equity")) if info.get("equity") is not None else None,
+                "free_margin": str(info.get("free_margin")) if info.get("free_margin") is not None else None,
+                "currency": broker_currency, "synced_at": now_sync.isoformat(),
+            }}
         # Funded deployments must never be considered safe from the legacy fallback capital.
         # Runtime activation performs a fresh broker sync and validates balance/equity/currency.
 
@@ -1546,10 +1605,15 @@ async def _create_deployment_impl(payload: StrategyDeploymentCreate, db: AsyncSe
         from app.services.live.funded_account_state_service import (FundedAccountStateError, ensure_account_state_for_deployment,
                                                                      record_broker_snapshot_safely)
         try:
-            account_state = await ensure_account_state_for_deployment(db, row, now=now_sync)
+            # Deferred in-progress follower: no account state until Start has verified history (otherwise a
+            # background broker sync could activate the account with a wrong daily-drawdown baseline).
+            account_state = None if deferred else await ensure_account_state_for_deployment(db, row, now=now_sync)
         except FundedAccountStateError as exc:
             await db.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if deferred:
+            await add_funded_event(db, row, "FUNDED_IN_PROGRESS_VERIFICATION_PENDING",
+                                   "In-progress funded state will be verified from broker history when the deployment is started")
         if account_state is not None:
             await record_broker_snapshot_safely(db, broker_account_id=row.broker_account_id,
                                                 info={**info, "currency": broker_currency, "snapshot_at": now_sync},
@@ -2584,11 +2648,12 @@ async def _funded_source_for_copy(db: AsyncSession, deployment_id: UUID, current
     return row
 
 
-async def _follower_static_reasons(db: AsyncSession, source: dict, spec: dict, current_user: dict):
+async def _follower_static_reasons(db: AsyncSession, source: dict, spec: dict, current_user: dict, *,
+                                   risk_values: bool = True):
     """Ownership, provider/environment and spec checks for one follower (no writes). (reasons, broker)"""
     from app.services.live.funded_follower_setup import broker_reasons, spec_reasons
     from app.db.models import FundedCopyFollower
-    reasons = spec_reasons(spec, source)
+    reasons = spec_reasons(spec, source, risk_values=risk_values)
     broker = (await db.execute(select(BrokerAccount).where(BrokerAccount.id == spec["broker_account_id"]))).scalar_one_or_none()
     if broker is not None and str(broker.user_id) != str(user_id_from(current_user)):
         broker = None  # same message as missing: no cross-user existence leak
@@ -2602,37 +2667,51 @@ async def _follower_static_reasons(db: AsyncSession, source: dict, spec: dict, c
 @router.post("/{deployment_id}/funded-copy/followers/check")
 async def check_funded_follower(deployment_id: UUID, payload: FundedFollowerSpec, db: AsyncSession = Depends(get_db),
                                 current_user: dict = Depends(get_current_user)):
-    """Dry run for one new follower: static checks + the full create-deployment validation (rolled back)."""
-    from app.services.live.funded_follower_setup import follower_payload, source_values
+    """Lightweight eligibility preflight for one new follower (selection time; nothing written).
+
+    Ownership, CONNECTED broker, provider, DEMO/LIVE, funded profile/phase/rules/risk tiers, existing
+    account assignment and duplicate/chain restrictions, from the database and the last saved account
+    snapshot only. It never reads the broker, never walks closed-trade history and never runs the
+    create-deployment dry run: the full funded validation (fresh broker read, loss floors and, for
+    EXISTING_IN_PROGRESS, verified history derivation) runs once, server-side, at apply.
+    """
+    from app.services.live.funded_follower_setup import (account_state_reasons, currency_reasons, profile_reasons,
+                                                         source_values)
+    from app.db.models import FundedBrokerAccountState, FundedCopyFollower
     source = source_values(await _funded_source_for_copy(db, deployment_id, current_user))
     spec = payload.model_dump()
     checked_at = datetime.now(timezone.utc).isoformat()
-    reasons, broker = await _follower_static_reasons(db, source, spec, current_user)
-    from app.db.models import FundedCopyFollower
+    reasons, broker = await _follower_static_reasons(db, source, spec, current_user, risk_values=False)
     mapped = (await db.execute(select(StrategyDeployment.id)
                                .join(FundedCopyFollower, FundedCopyFollower.target_deployment_id == StrategyDeployment.id)
                                .where(FundedCopyFollower.source_deployment_id == UUID(source["id"]),
                                       StrategyDeployment.broker_account_id == spec["broker_account_id"]).limit(1))).scalar_one_or_none()
     if mapped:
         reasons.insert(0, "This broker account is already a follower of this deployment")
-    if reasons:
-        return success_response({"ready": False, "reasons": reasons, "checked_at": checked_at}, "Follower is not eligible")
-    label = broker.account_label
+    financial: dict = {}
+    if broker is not None:
+        meta = broker.metadata_json if isinstance(broker.metadata_json, dict) else {}
+        financial = _account_financial_view(broker, meta, meta.get("last_test") or {})
     try:
-        result = await _create_deployment_impl(StrategyDeploymentCreate(**follower_payload(source, spec, label)), db,
-                                               current_user, dry_run=True)
-    except HTTPException as exc:
-        await db.rollback()
-        detail = exc.detail
-        return success_response({"ready": False, "reasons": [detail.get("message") if isinstance(detail, dict) else str(detail)],
-                                 "checked_at": checked_at}, "Follower is not eligible")
-    except ValueError as exc:  # payload validation
-        await db.rollback()
-        return success_response({"ready": False, "reasons": [str(exc)], "checked_at": checked_at}, "Follower is not eligible")
-    ready = bool(result.get("ready"))
-    return success_response({"ready": ready, "reasons": [] if ready else [result.get("reason") or "Funded guard did not allow entries"],
-                             "broker": result.get("broker"), "guard": result.get("guard"), "checked_at": checked_at},
-                            "Follower checked")
+        profile, phases, risk_tiers = await validate_funded_profile_for_user(db, payload.funded_profile_id, user_id_from(current_user))
+    except ValueError as exc:
+        reasons.append(str(exc))
+    else:
+        reasons += profile_reasons(profile, phases, build_profile_snapshot(profile, phases, risk_tiers), spec)
+        reasons += currency_reasons(financial, profile)
+        phase = None if str(profile.challenge_type or "").upper() == "INSTANT" else spec.get("funded_phase_number")
+        state = (await db.execute(select(FundedBrokerAccountState).where(
+            FundedBrokerAccountState.broker_account_id == spec["broker_account_id"]))).scalar_one_or_none()
+        reasons += account_state_reasons(state, spec, phase)
+    in_progress = str(spec.get("funded_attach_mode") or "").upper() == "EXISTING_IN_PROGRESS"
+    snapshot = {k: financial.get(k) for k in ("balance", "equity", "currency", "snapshot_at")} if financial else None
+    return success_response({
+        "ready": not reasons, "eligibility": "BLOCKED" if reasons else "ELIGIBLE", "reasons": reasons,
+        "preflight": True, "broker": snapshot, "checked_at": checked_at,
+        # What still runs later (server-side, fail closed):
+        # EXISTING_IN_PROGRESS on TradeLocker: Save creates the follower stopped; history is verified at Start.
+        "verification": "HISTORY_AT_START" if in_progress else "BROKER_AT_APPLY",
+    }, "Follower is not eligible" if reasons else "Follower is eligible")
 
 
 @router.post("/{deployment_id}/funded-copy/followers/apply")
@@ -2644,7 +2723,7 @@ async def apply_funded_followers(deployment_id: UUID, payload: FundedFollowersAp
     Runner off); nothing starts trading automatically.
     """
     from app.services.live.funded_copy_service import (FundedCopyConfigError, follower_block_reasons, follower_options,
-                                                       set_followers)
+                                                       mapping_block_reasons, set_followers)
     from app.services.live.funded_follower_setup import duplicate_account_reasons, follower_payload, source_values
     from app.db.models import FundedCopyFollower
     source_row = await _funded_source_for_copy(db, deployment_id, current_user)
@@ -2668,7 +2747,7 @@ async def apply_funded_followers(deployment_id: UUID, payload: FundedFollowersAp
             continue
         try:
             body = await _create_deployment_impl(StrategyDeploymentCreate(**follower_payload(source, spec, broker.account_label)),
-                                                 db, current_user)
+                                                 db, current_user, defer_in_progress_verification=True)
             new_id = str((body.get("data") or {}).get("id"))
             created.append(new_id)
             results.append({**entry, "created": True, "deployment_id": new_id, "reasons": []})
@@ -2683,7 +2762,7 @@ async def apply_funded_followers(deployment_id: UUID, payload: FundedFollowersAp
     targets, not_mapped = [], []
     for tid in keep_ids + created:
         target = await db.get(StrategyDeployment, UUID(tid))
-        block = await follower_block_reasons(db, source_row, target)
+        block = mapping_block_reasons(await follower_block_reasons(db, source_row, target))
         if block and tid not in keep_ids:
             not_mapped.append({"deployment_id": tid, "reasons": block})
             continue
@@ -3091,6 +3170,7 @@ async def start_deployment(deployment_id: UUID, db: AsyncSession = Depends(get_d
             row.live_approved_at = datetime.now(timezone.utc)
     if str(getattr(row, "account_policy_type", "STANDARD") or "STANDARD").upper() == "FUNDED":
         from app.services.live.funded_account_state_service import FundedAccountStateError, ensure_account_state_for_deployment
+        await _verify_deferred_in_progress_at_start(db, row)
         try:
             await ensure_account_state_for_deployment(db, row)
             await db.commit()

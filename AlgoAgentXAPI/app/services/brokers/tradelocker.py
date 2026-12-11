@@ -39,6 +39,9 @@ _HTTP_CLIENTS: WeakKeyDictionary = WeakKeyDictionary()
 _METADATA_LOCKS: dict[str, asyncio.Lock] = {}
 _LOCAL_REQUEST_SLOTS: dict[str, float] = {}
 _LOCAL_REQUEST_LOCKS: dict[str, asyncio.Lock] = {}
+# In-flight closed-trade history walks (same account + window) shared by concurrent callers in one
+# process. Never a cache: the entry is removed as soon as the walk finishes or fails.
+_HISTORY_INFLIGHT: dict[tuple, asyncio.Future] = {}
 
 
 def _account_key(environment: str, email: str, server: str, account_id: str, password: str) -> str:
@@ -312,35 +315,77 @@ class TradeLockerAdapter(BrokerAdapter):
             raise RuntimeError(f'TradeLocker API returned status {data.get("s")!r}')
         return data
 
-    async def _pace_route(self, method, path, deadline):
-        """Use broker-advertised route quotas; share allowance across login accounts."""
+    # /trade/reports/close-trades-history is not in the broker's advertised rateLimits (verified against
+    # a live /trade/config: only GET_ACCOUNTS..QUOTES_HISTORY are published). Use an advertised rule if
+    # the broker ever publishes one under these names; otherwise a conservative interval shared by every
+    # worker and login on the environment, since the broker's real report quota is unknown.
+    _REPORT_ROUTE = 'CLOSE_TRADES_HISTORY'
+    _REPORT_RATE_LIMIT_TYPES = ('CLOSE_TRADES_HISTORY', 'GET_CLOSE_TRADES_HISTORY', 'REPORTS', 'GET_REPORTS',
+                                'TRADES_HISTORY', 'GET_TRADES_HISTORY')
+
+    @staticmethod
+    def _route_for(method, path):
         routes = {'accounts': 'GET_ACCOUNTS', 'state': 'GET_ACCOUNTS_STATE',
                   'positions': 'GET_POSITIONS', 'instruments': 'GET_INSTRUMENTS',
                   'ordersHistory': 'GET_ORDERS_HISTORY', 'quotes': 'QUOTES',
-                  'history': 'QUOTES_HISTORY', 'orders': 'GET_ORDERS' if method == 'GET' else 'PLACE_ORDER'}
-        route = routes.get(path.rsplit('/', 1)[-1])
+                  'history': 'QUOTES_HISTORY', 'orders': 'GET_ORDERS' if method == 'GET' else 'PLACE_ORDER',
+                  'close-trades-history': TradeLockerAdapter._REPORT_ROUTE}
+        route = routes.get(path.split('?', 1)[0].rsplit('/', 1)[-1])
         if '/trade/positions/' in path and method == 'PATCH':
             route = 'MODIFY_POSITION'
         elif '/trade/orders/' in path and method == 'PATCH':
             route = 'MODIFY_ORDER'
-        if not route:
-            return
-        config = getattr(self, '_config_cache', None) or {}
+        return route
+
+    @classmethod
+    def _route_spacing_ms(cls, route, config):
+        """(spacing_ms, shared_across_logins) for a route; (0, False) when the route is not paced."""
+        names = cls._REPORT_RATE_LIMIT_TYPES if route == cls._REPORT_ROUTE else (route,)
         spacing = 0
-        for rule in config.get('rateLimits') or []:
-            if rule.get('rateLimitType') != route:
+        for rule in (config or {}).get('rateLimits') or []:
+            if rule.get('rateLimitType') not in names:
                 continue
             try:
                 seconds = {'SECONDS': 1, 'MINUTES': 60}[rule['measure']]
                 spacing = max(spacing, math.ceil(1100 * seconds * float(rule['intervalNum']) / float(rule['limit'])))
             except (KeyError, ValueError, TypeError, ZeroDivisionError):
                 raise RuntimeError('TradeLocker invalid broker rate-limit configuration') from None
+        if spacing or route != cls._REPORT_ROUTE:
+            return spacing, False
+        try:
+            # Observed on DEMO (2026-12-10): two report pages 2 s apart succeed, the third is HTTP 429.
+            fallback = int(os.environ.get('TRADELOCKER_REPORTS_SPACING_MS', '5000'))
+        except ValueError:
+            fallback = 5000
+        return max(1100, min(10000, fallback)), True
+
+    async def _pace_route(self, method, path, deadline):
+        """Use broker-advertised route quotas; share allowance across login accounts."""
+        route = self._route_for(method, path)
+        if not route:
+            return
+        config = getattr(self, '_config_cache', None) or {}
+        spacing, shared = self._route_spacing_ms(route, config)
         if not spacing:
             return  # Global conservative pacing still applies during bootstrap.
-        key = f'tradelocker:route:{self.environment}:{getattr(self, "_login_key", self._session_key)}:{route}'
+        scope = 'shared' if shared else getattr(self, "_login_key", self._session_key)
+        key = f'tradelocker:route:{self.environment}:{scope}:{route}'
+        # A paginated report walk must wait for its slot (bounded by the request deadline) rather than
+        # abandon the walk half way; other background reads keep deferring to order work as before.
+        waits = order_request_context.get() is not None or route == self._REPORT_ROUTE
         redis = redis_manager.client
         if redis is None:
-            return  # Isolated/offline fallback is covered by global pacing.
+            if route != self._REPORT_ROUTE:
+                return  # Isolated/offline fallback is covered by global pacing.
+            lock = _LOCAL_REQUEST_LOCKS.setdefault(key, asyncio.Lock())
+            async with lock:
+                remaining = _LOCAL_REQUEST_SLOTS.get(key, 0) - time.monotonic()
+                if remaining > 0:
+                    if time.time() + remaining >= deadline:
+                        raise RuntimeError('TradeLocker route allowance unavailable within request budget')
+                    await asyncio.sleep(remaining)
+                _LOCAL_REQUEST_SLOTS[key] = time.monotonic() + spacing / 1000
+            return
         while time.time() < deadline:
             if method == 'GET':
                 await self._yield_background()
@@ -350,7 +395,7 @@ class TradeLockerAdapter(BrokerAdapter):
             if await redis.set(key, '1', nx=True, px=spacing):
                 return
             wait = max(0.01, (await redis.pttl(key)) / 1000)
-            if order_request_context.get() is None or time.time() + wait >= deadline:
+            if not waits or time.time() + wait >= deadline:
                 raise RuntimeError('TradeLocker route allowance unavailable within request budget')
             await asyncio.sleep(min(wait, 0.25))
         raise TimeoutError('TradeLocker route pacing exceeds request budget')
@@ -866,11 +911,45 @@ class TradeLockerAdapter(BrokerAdapter):
         complete for every close at/after since_ms.
         """
         self._require_selected()
-        await self._config()
         cap = int(max_pages or self._CLOSED_TRADES_PAGE_CAP)
+        key = (id(asyncio.get_running_loop()), getattr(self, 'environment', None), getattr(self, '_session_key', None),
+               str(self.account_id), str(self.acc_num), since_ms, cap)
+        running = _HISTORY_INFLIGHT.get(key)
+        if running is None:
+            running = asyncio.ensure_future(self._walk_closed_trades_history(cap, since_ms))
+            _HISTORY_INFLIGHT[key] = running
+            running.add_done_callback(lambda _f, k=key: _HISTORY_INFLIGHT.pop(k, None))
+        result = await asyncio.shield(running)
+        return {**result, 'rows': list(result['rows'])}
+
+    async def _close_history_page(self, params, budget_until):
+        """One report page. On a broker 429/cooldown, wait out the shared cooldown and retry THIS page
+        (the walk keeps its progress) until the walk budget ends; then fail closed (never partial)."""
+        while True:
+            try:
+                return await self._request('GET', '/trade/reports/close-trades-history', params=params or None)
+            except RuntimeError as exc:
+                text = str(exc).lower()
+                if '429' not in text and 'rate limit' not in text and 'allowance' not in text and 'pacing' not in text \
+                        and 'deferred' not in text:
+                    raise
+                wait = max(5.0, float(await self._cooldown() or 0)) + random.uniform(0, 1)
+                if time.time() + wait >= budget_until:
+                    raise RuntimeError(f'TradeLocker close-trades-history rate limited (HTTP 429) beyond the walk budget; '
+                                       f'history cannot be trusted: {exc}') from None
+                logger.warning('TRADELOCKER_HISTORY_PAGE_RETRY account=%s wait_s=%.1f reason=%s', self.account_id, wait, text[:120])
+                await asyncio.sleep(wait)
+
+    async def _walk_closed_trades_history(self, cap, since_ms):
+        await self._config()
+        try:
+            budget = max(30, min(300, int(os.environ.get('TRADELOCKER_HISTORY_WALK_BUDGET_SECONDS', '150'))))
+        except ValueError:
+            budget = 150
+        budget_until = time.time() + budget
         rows, seen, params = [], set(), {}
         for page_no in range(1, cap + 1):
-            data = await self._request('GET', '/trade/reports/close-trades-history', params=params or None)
+            data = await self._close_history_page(params, budget_until)
             page = data.get('data') if isinstance(data, dict) else None
             if not isinstance(page, list):
                 raise RuntimeError('TradeLocker close-trades-history response missing data list; history cannot be trusted')

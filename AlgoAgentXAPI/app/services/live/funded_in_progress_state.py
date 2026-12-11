@@ -344,8 +344,13 @@ def derivation_rule_date(init_cfg: dict | None) -> str | None:
 
 
 async def derive_in_progress_state(db, broker, profile_snapshot: dict, phase_number: int | None, *,
-                                   now: datetime | None = None, persist_snapshot: bool = False) -> dict:
-    """Fresh broker read (same /state sync as Standard Live) + complete closed-trade history -> derivation."""
+                                   now: datetime | None = None, persist_snapshot: bool = False,
+                                   info_sink: dict | None = None) -> dict:
+    """Fresh broker read (same /state sync as Standard Live) + complete closed-trade history -> derivation.
+
+    info_sink (optional) receives the fresh account read of a successful derivation, so a caller in the
+    same request can reuse it instead of repeating the /state read.
+    """
     from ..brokers.factory import get_broker_adapter, get_broker_code
     from .account_snapshot_service import build_account_snapshot, persist_account_snapshot
 
@@ -360,8 +365,12 @@ async def derive_in_progress_state(db, broker, profile_snapshot: dict, phase_num
         info = await _read(adapter.get_account_info)
         if not isinstance(info, dict) or not info.get("connected"):
             raise RuntimeError(str((info or {}).get("message") if isinstance(info, dict) else "") or "Broker is not connected")
-        history = await _read(adapter.get_closed_trades_history)
+        # The adapter retries a rate-limited page itself (keeping progress); never restart the whole walk.
+        history = await _read(adapter.get_closed_trades_history, attempts=1)
         open_rows = await _read(adapter.get_open_positions_raw)
+        if info_sink is not None:
+            info_sink.clear()
+            info_sink.update(info)
         if persist_snapshot:
             # Last, and never from create/validate/start: this bulk UPDATE expires the loaded
             # BrokerAccount row, and those paths read it again synchronously afterwards.

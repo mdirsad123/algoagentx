@@ -262,3 +262,48 @@ async def test_derive_never_persists_by_default_and_persists_only_after_all_read
     calls.clear()
     await mod.derive_in_progress_state(None, broker, snap, 1, now=NOW, persist_snapshot=True)
     assert calls == ["info", "history", "positions", "persist"]
+
+
+@pytest.mark.asyncio
+async def test_verified_derivation_shares_its_fresh_read_and_create_still_requires_verified(monkeypatch):
+    """EXISTING_IN_PROGRESS: history is verified once, at create/apply (never in the selection preflight),
+    and the same fresh /state read is reused instead of a second broker read."""
+    import ast
+    import inspect
+    import app.services.brokers.factory as factory
+    from app.api.v1 import live_deployments as ld
+    from app.services.live import funded_in_progress_state as mod
+
+    info = {"connected": True, "balance": D("5000") + NET, "account_equity": D("5000") + NET, "currency": "USD"}
+
+    class FakeAdapter:
+        async def get_account_info(self):
+            return dict(info)
+
+        async def get_closed_trades_history(self):
+            return {"rows": HISTORY, "complete": True}
+
+        async def get_open_positions_raw(self):
+            return []
+
+    monkeypatch.setattr(factory, "get_broker_adapter", lambda broker, db: FakeAdapter())
+    monkeypatch.setattr(factory, "get_broker_code", lambda broker: "TRADELOCKER")
+    snap = {"profile": {"account_size": "5000", "account_currency": "USD", "challenge_type": "TWO_STEP",
+                        "rules_json": {"rule_timezone": "UTC", "daily_reset_time": "03:30"}},
+            "phases": [{"phase_number": 1, "daily_drawdown_mode": "STATIC_INITIAL_BALANCE",
+                        "max_drawdown_mode": "STATIC_INITIAL_BALANCE", "qualifying_day_mode": "MIN_PROFIT_DAY",
+                        "minimum_qualifying_day_profit_pct": "0.005"}]}
+    sink = {}
+    out = await mod.derive_in_progress_state(None, SimpleNamespace(id="b1"), snap, 1, now=NOW, info_sink=sink)
+    assert out["status"] == "VERIFIED" and sink["connected"] is True and sink["currency"] == "USD"
+
+    create = ast.parse(inspect.getsource(ld._create_deployment_impl))
+    text = ast.unparse(create)
+    assert "info_sink=derived_info" in text
+    assert "if derived.get('status') != 'VERIFIED'" in text                     # fail closed before init
+    assert "initialization_json(derived)" in text
+    # The second /state read only happens when no verified derivation supplied one.
+    assert "if derived_info.get('connected'):" in text
+    preflight = ast.unparse(ast.parse(inspect.getsource(ld.check_funded_follower)))
+    for forbidden in ("derive_in_progress_state(", "_create_deployment_impl(", "get_broker_adapter(", "get_closed_trades_history"):
+        assert forbidden not in preflight, forbidden

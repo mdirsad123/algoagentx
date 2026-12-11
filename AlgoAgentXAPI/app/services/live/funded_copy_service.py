@@ -106,6 +106,40 @@ def signal_copy_block_reason(signal_state: dict) -> str | None:
     return None
 
 
+# A follower saved with deferred EXISTING_IN_PROGRESS verification: it may be mapped (it is stopped and
+# never receives a dispatch until RUNNING, and Start verifies its history before any state exists).
+PENDING_START_REASON = "Follower in-progress state is verified from broker history when the follower is started"
+
+
+def mapping_block_reasons(reasons: list[str]) -> list[str]:
+    """Reasons that prevent mapping a follower (the pending-at-start verification does not)."""
+    return [r for r in reasons if r != PENDING_START_REASON]
+
+
+def follower_risk_reasons(target) -> list[str]:
+    """The follower's OWN risk configuration (never the source's): FIXED needs its own positive fixed %;
+    DYNAMIC needs valid active risk tiers in the follower's own frozen profile snapshot."""
+    from .funded_guard_service import validate_risk_tiers
+    mode = str(getattr(target, "funded_risk_mode", None) or "").upper()
+    if mode == "FIXED":
+        fixed = getattr(target, "funded_fixed_risk_pct", None)
+        if not fixed or float(fixed) <= 0 or float(fixed) > 0.10:
+            return ["Follower FIXED risk requires a fixed risk % greater than 0 and at most 10%"]
+        return []
+    if mode == "DYNAMIC":
+        raw = getattr(target, "funded_risk_plan_snapshot", None)
+        if isinstance(raw, dict):
+            raw = raw.get("risk_tiers") or []
+        if not isinstance(raw, list):   # same resolution as funded_guard_service._snapshot_tiers
+            raw = (getattr(target, "funded_profile_snapshot", None) or {}).get("risk_tiers") or []
+        try:
+            validate_risk_tiers([dict(x) for x in raw if isinstance(x, dict)])
+        except ValueError as exc:
+            return [f"Follower DYNAMIC risk needs valid risk tiers in its own funded profile: {exc}"]
+        return []
+    return ["Follower risk mode must be DYNAMIC or FIXED"]
+
+
 async def follower_block_reasons(db, source, target, *, at_dispatch: bool = False) -> list[str]:
     """Everything that makes `target` an invalid/ineligible funded follower of `source`."""
     from ..brokers.factory import get_broker_code
@@ -134,9 +168,7 @@ async def follower_block_reasons(db, source, target, *, at_dispatch: bool = Fals
         reasons.append("Follower instrument differs from the source instrument")
     if str(target.timeframe or "") != str(source.timeframe or ""):
         reasons.append("Follower timeframe differs from the source timeframe")
-    if str(target.funded_risk_mode or "").upper() != "FIXED" or not target.funded_fixed_risk_pct \
-            or float(target.funded_fixed_risk_pct) <= 0:
-        reasons.append("Follower must use FIXED base risk with a positive fixed risk %")
+    reasons.extend(follower_risk_reasons(target))
     if bool(getattr(target, "auto_runner_enabled", False)):
         reasons.append("Follower must be execution-only (Auto Runner off) so it never also trades its own signals")
     if at_dispatch:
@@ -156,10 +188,14 @@ async def follower_block_reasons(db, source, target, *, at_dispatch: bool = Fals
             provider = get_broker_code(broker)
             if provider not in SUPPORTED_FOLLOWER_PROVIDERS:
                 reasons.append(f"Funded follower execution is not supported for provider {provider}")
+        pending = (str(getattr(target, "funded_attach_mode", "") or "").upper() == "EXISTING_IN_PROGRESS"
+                   and (getattr(target, "funded_initialization_json", None) or {}).get("verification") == "PENDING_AT_START")
         state = (await db.execute(select(FundedBrokerAccountState.status, FundedBrokerAccountState.profile_id,
                                          FundedBrokerAccountState.phase_number, FundedBrokerAccountState.profile_snapshot)
                                   .where(FundedBrokerAccountState.broker_account_id == target.broker_account_id))).one_or_none()
-        if state is None:
+        if state is None and pending:
+            reasons.append(PENDING_START_REASON)
+        elif state is None:
             reasons.append("Follower broker account has no funded account state")
         else:
             if str(state.profile_id) != str(target.funded_profile_id) or int(state.phase_number) != int(target.funded_phase_number or 1):
@@ -206,7 +242,7 @@ async def set_followers(db, source: StrategyDeployment, target_ids: Iterable[Any
             FundedCopyFollower.source_deployment_id != source.id))).scalar_one_or_none() if target is not None else None
         if other_source is not None:
             raise FundedCopyConfigError(f"Deployment {tid} already follows another source (ambiguous)")
-        reasons = await follower_block_reasons(db, source, target)
+        reasons = mapping_block_reasons(await follower_block_reasons(db, source, target))
         if reasons and tid in keep and target is not None:
             # identity/ownership/chain problems are never kept, only transient readiness ones
             hard = [r for r in reasons if r in ("Follower deployment not found", "A deployment cannot follow itself")
@@ -536,7 +572,8 @@ async def follower_options(db, source: StrategyDeployment) -> list[dict]:
                     "broker_label": getattr(broker, "account_label", None), "provider": get_broker_code(broker) if broker else None,
                     "mode": row.mode, "profile_name": profile.get("name"), "phase_number": row.funded_phase_number,
                     "profile_version": snapshot_version(row.funded_profile_snapshot),
-                    "account_status": state, "eligible": not reasons, "reasons": reasons,
+                    "account_status": state, "eligible": not mapping_block_reasons(reasons), "reasons": reasons,
+                    "verification_pending": PENDING_START_REASON in reasons,
                     "selected": str(row.id) in selected,
                     "deployment_status": row.status, "auto_trade_enabled": bool(row.auto_trade_enabled),
                     "risk_mode": row.funded_risk_mode, "fixed_risk_pct": _num(row.funded_fixed_risk_pct),

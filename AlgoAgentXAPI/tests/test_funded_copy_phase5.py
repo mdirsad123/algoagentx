@@ -542,12 +542,71 @@ def test_valid_tradelocker_demo_follower_is_eligible():
     ({"mode": "LIVE"}, "DEMO/LIVE mode"),
     ({"instrument": "XAUUSD"}, "instrument"),
     ({"timeframe": "15m"}, "timeframe"),
-    ({"funded_risk_mode": "DYNAMIC"}, "FIXED"),
+    ({"funded_risk_mode": "DYNAMIC"}, "DYNAMIC risk needs valid risk tiers"),          # no tiers in its own snapshot
+    ({"funded_risk_mode": "FIXED", "funded_fixed_risk_pct": None}, "FIXED risk requires"),
+    ({"funded_risk_mode": "FIXED", "funded_fixed_risk_pct": Decimal("0.2")}, "FIXED risk requires"),
+    ({"funded_risk_mode": None}, "DYNAMIC or FIXED"),
     ({"auto_runner_enabled": True}, "execution-only"),
 ])
 def test_ineligible_followers(change, needle):
     reasons = _reasons(*_pair(**change))
     assert any(needle in r for r in reasons), reasons
+
+
+TIERS = [{"name": "Base", "sort_order": 1, "risk_percent": "0.01", "is_active": True,
+          "min_account_return_pct": None, "max_account_return_pct": "0.05"},
+         {"name": "Ahead", "sort_order": 2, "risk_percent": "0.005", "is_active": True,
+          "min_account_return_pct": "0.05", "max_account_return_pct": None}]
+
+
+def test_dynamic_follower_with_its_own_tiers_is_eligible():
+    assert _reasons(*_pair(funded_risk_mode="DYNAMIC", funded_fixed_risk_pct=None, funded_risk_plan_snapshot=TIERS),
+                    at_dispatch=True) == []
+    # Tiers resolved from its own profile snapshot when the plan snapshot is absent (guard's resolution).
+    assert _reasons(*_pair(funded_risk_mode="DYNAMIC", funded_risk_plan_snapshot=None,
+                           funded_profile_snapshot={"risk_tiers": TIERS})) == []
+
+
+def test_each_follower_sizes_from_its_own_tiers_balance_and_max_cap():
+    """The guard path a follower runs: its OWN tiers on its OWN balance, then its OWN max cap/buffer."""
+    from app.services.funded_backtest.risk_policy import apply_effective_risk_guard, resolve_dynamic_risk
+    import inspect
+    from app.services.live import funded_guard_service as guard
+
+    # Follower A: $100k profile, +6% -> "Ahead" tier 0.5%. Follower B: $5k profile, flat -> "Base" 1%.
+    a = resolve_dynamic_risk(Decimal("100000"), Decimal("106000"), TIERS)
+    b = resolve_dynamic_risk(Decimal("5000"), Decimal("5000"), TIERS)
+    assert (a.selected_tier_name, a.requested_risk_percentage) == ("Ahead", Decimal("0.005"))
+    assert (b.selected_tier_name, b.requested_risk_percentage) == ("Base", Decimal("0.01"))
+    ea = apply_effective_risk_guard(current_balance=Decimal("106000"), requested_risk_percentage=a.requested_risk_percentage)
+    eb = apply_effective_risk_guard(current_balance=Decimal("5000"), requested_risk_percentage=b.requested_risk_percentage)
+    assert ea.effective_risk_amount == Decimal("530") and eb.effective_risk_amount == Decimal("50")
+    # Configured max risk caps both DYNAMIC and FIXED requests; the safety buffer shrinks DD capacity.
+    for requested in (b.requested_risk_percentage, Decimal("0.02")):         # DYNAMIC tier, FIXED 2%
+        capped = apply_effective_risk_guard(current_balance=Decimal("5000"), requested_risk_percentage=requested,
+                                            configured_max_risk=Decimal("0.004"))
+        assert capped.effective_risk_amount == Decimal("20") and capped.limiting_rule == "CONFIGURED_MAX_RISK"
+    buffered = apply_effective_risk_guard(current_balance=Decimal("5000"), requested_risk_percentage=Decimal("0.01"),
+                                          remaining_daily_capacity=Decimal("40"), safety_buffer_percentage=Decimal("0.5"))
+    assert buffered.effective_risk_amount == Decimal("20") and buffered.limiting_rule == "DAILY_DD"
+    # The live guard feeds exactly the deployment's own mode, tiers, max cap and buffer into these.
+    src = inspect.getsource(guard)
+    for needle in ("deployment.funded_risk_mode", "_snapshot_tiers(deployment)",
+                   "configured_max_risk=deployment.funded_configured_max_risk_pct",
+                   "safety_buffer_percentage=_d(deployment.funded_safety_buffer_pct)"):
+        assert needle in src, needle
+
+
+def test_pending_in_progress_follower_can_be_mapped_but_never_dispatched():
+    pending = {"funded_attach_mode": "EXISTING_IN_PROGRESS", "funded_initialization_json": {"verification": "PENDING_AT_START"}}
+    source, target, broker, _state = _pair(**pending)
+    reasons = _reasons(source, target, broker, None)
+    assert reasons == [fcs.PENDING_START_REASON]
+    assert fcs.mapping_block_reasons(reasons) == []                       # Save may map it (it is stopped)
+    stopped = _reasons(*_pair(status="DRAFT", auto_trade_enabled=False, **pending)[:3], None, at_dispatch=True)
+    assert fcs.PENDING_START_REASON in stopped and len(fcs.mapping_block_reasons(stopped)) >= 1   # never dispatched
+    # A non-pending follower without account state is still blocked for mapping.
+    assert fcs.mapping_block_reasons(_reasons(*_pair()[:3], None)) == ["Follower broker account has no funded account state"]
 
 
 def test_other_users_and_self_and_same_account_rejected():
