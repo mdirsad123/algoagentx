@@ -25,7 +25,10 @@ from app.services.live import funded_copy_service as fcs
 API_ROOT = Path(__file__).resolve().parents[1]
 REVISION = "20270104_funded_copy_trading"
 PARENT = "20270103_funded_account_protection"
-CURRENT_HEAD = "20270105_funded_profile_versions"
+PROFILE_REVISION = "20270105_funded_profile_versions"
+BASELINE_REVISION = "20270106_funded_balance_only_daily_baseline"
+FOLLOWERS_REVISION = "20270107_funded_copy_follower_accounts"
+CURRENT_HEAD = "20270108_live_order_status_values"
 
 
 def now():
@@ -42,7 +45,10 @@ def test_alembic_parent_and_single_head():
     script = ScriptDirectory.from_config(Config(str(API_ROOT / "alembic.ini")))
     assert script.get_heads() == [CURRENT_HEAD]
     assert script.get_revision(REVISION).down_revision == PARENT
-    assert script.get_revision(CURRENT_HEAD).down_revision == REVISION
+    assert script.get_revision(PROFILE_REVISION).down_revision == REVISION
+    assert script.get_revision(BASELINE_REVISION).down_revision == PROFILE_REVISION
+    assert script.get_revision(FOLLOWERS_REVISION).down_revision == BASELINE_REVISION
+    assert script.get_revision(CURRENT_HEAD).down_revision == FOLLOWERS_REVISION
 
 
 def test_migration_matches_models():
@@ -113,8 +119,8 @@ def test_protection_service_has_no_copy_or_signal_path():
 
 def test_follower_execution_never_fans_out_again():
     code = inspect.getsource(fcs.run_dispatch)
-    assert "_execute_signal_for_account" in code
-    assert "execute_signal(" not in code.replace("_execute_signal_for_account", "")
+    assert "_dispatch_copy_account(" in code          # the Standard copy account worker, reused
+    assert "execute_signal(" not in code
 
 
 # --------------------------------------------------------------------------- outcome mapping
@@ -251,11 +257,12 @@ def test_entry_deadline_and_exit_has_none():
 class _Store:
     """In-memory stand-in for funded_copy_dispatches + the session used by run_dispatch."""
 
-    def __init__(self, deployments, signal):
-        self.rows, self.deployments, self.signal = {}, deployments, signal
+    def __init__(self, source, followers, signal):
+        self.rows, self.source, self.followers, self.signal = {}, source, followers, signal
 
     def add(self, target, *, deadline=..., attempts=0):
-        row = SimpleNamespace(id=uuid.uuid4(), target_deployment_id=target.id, source_deployment_id=self.source.id,
+        row = SimpleNamespace(id=uuid.uuid4(), target_broker_account_id=target.broker_account_id,
+                              source_deployment_id=self.source.id, signal_type=self.signal.signal_type,
                               signal_id=self.signal.id, status="PENDING", attempts=attempts,
                               deadline_at=now() + timedelta(minutes=5) if deadline is ... else deadline,
                               client_order_id=None, result=None)
@@ -275,14 +282,21 @@ class _Store:
             async def get(self, model, key):
                 if model.__name__ == "LiveSignal":
                     return store.signal if key == store.signal.id else None
-                return store.deployments.get(key)
+                if model.__name__ == "StrategyDeployment":
+                    return store.source if key == store.source.id else None
+                return next((f.broker for f in store.followers if f.broker.id == key), None)
 
-            async def execute(self, stmt):
+            async def execute(self, stmt, values=None):
                 params = stmt.compile().params
+                if "pg_try_advisory_xact_lock" in str(stmt):
+                    return SimpleNamespace(scalar=lambda: True)
+                if stmt.is_select:
+                    found = next((f for f in store.followers if f.broker_account_id in params.values()), None)
+                    if "FROM broker_accounts" in str(stmt):
+                        found = found and found.broker
+                    return SimpleNamespace(scalar_one_or_none=lambda: found, all=lambda: [])
                 row = next(r for r in store.rows.values() if r.id in params.values())
-                for k in ("client_order_id", "target_broker_account_id"):
-                    if k in params:
-                        setattr(row, k, params[k])
+                row.client_order_id = params.get("client_order_id", row.client_order_id)
                 return None
 
             async def commit(self):
@@ -296,23 +310,31 @@ class _Store:
 
 @pytest.fixture
 def world(monkeypatch):
-    from app.db.models import LiveSignal
+    from app.db.models import LiveSignal, StrategyDeployment
+    from app.services.live import execution_engine as ee
 
     user = uuid.uuid4()
+    source = StrategyDeployment(id=uuid.uuid4(), user_id=user, name="source", broker_account_id=uuid.uuid4(), instrument="EURUSD",
+                                timeframe="5m", mode="DEMO", account_policy_type="FUNDED", strategy_id="s1", status="RUNNING",
+                                auto_trade_enabled=True, funded_fixed_risk_pct=Decimal("0.02"))
 
-    def dep(name, account, **kw):
-        return SimpleNamespace(id=uuid.uuid4(), user_id=user, name=name, broker_account_id=account, instrument="EURUSD",
-                               timeframe="5m", mode="DEMO", account_policy_type="FUNDED", strategy_id="s1", **kw)
+    def follower(i):
+        account = uuid.uuid4()
+        return SimpleNamespace(id=uuid.uuid4(), broker_account_id=account, name=f"f{i}", enabled=True, source_deployment_id=source.id,
+                               funded_profile_id=uuid.uuid4(), funded_phase_number=1, funded_profile_snapshot={},
+                               funded_risk_plan_snapshot=[], funded_risk_mode="FIXED", funded_fixed_risk_pct=Decimal("0.005"),
+                               funded_safety_buffer_pct=Decimal("0.05"), funded_configured_max_risk_pct=None,
+                               funded_initialization_json={"status": "READY"},
+                               broker=SimpleNamespace(id=account, user_id=user, status="CONNECTED", mode="DEMO",
+                                                      broker_code="TRADELOCKER", broker_name="TRADELOCKER"))
 
-    source = dep("source", uuid.uuid4())
-    followers = [dep(f"f{i}", uuid.uuid4()) for i in range(3)]
+    followers = [follower(i) for i in range(3)]
     sig_kwargs = {c.key: None for c in LiveSignal.__mapper__.column_attrs}
     sig_kwargs.update(id=uuid.uuid4(), deployment_id=source.id, user_id=user, strategy_id="s1", source="ENGINE",
                       symbol="EURUSD.src", timeframe="5m", signal_type="BUY", price=Decimal("1.1"),
                       candle_time=now() - timedelta(minutes=5), raw_payload={"stop_loss": "1.095"}, status="PLACED")
     signal = LiveSignal(**sig_kwargs)
-    store = _Store({d.id: d for d in [source, *followers]}, signal)
-    store.source = source
+    store = _Store(source, followers, signal)
 
     async def claim(factory, dispatch_id, owner, at):
         row = store.rows[dispatch_id]
@@ -325,20 +347,36 @@ def world(monkeypatch):
         row = store.rows[dispatch_id]
         row.status, row.reason, row.result, row.retry_at = status, reason, result, retry_at
 
-    async def reasons(db, src, target, *, at_dispatch=False):
+    async def reasons(db, src, target, *, exit_only=False):
         return list(getattr(target, "_block", []))
+
+    async def symbol(db, dep, sig):
+        return "EURUSD"
+
+    async def instrument(name):
+        return {"name": name}
+
+    async def symbol_log(*a, **k):
+        return None
 
     monkeypatch.setattr(fcs, "_claim", claim)
     monkeypatch.setattr(fcs, "_finish", finish)
     monkeypatch.setattr(fcs, "follower_block_reasons", reasons)
+    monkeypatch.setattr(ee, "_canonical_copy_symbol", symbol)
+    monkeypatch.setattr(ee, "get_broker_adapter", lambda broker, db=None: SimpleNamespace(_instrument=instrument))
+    monkeypatch.setattr(ee, "_log", symbol_log)
     return SimpleNamespace(store=store, source=source, followers=followers, signal=signal)
+
+
+def _placed():
+    return SimpleNamespace(id=uuid.uuid4(), status="PLACED", broker_order_id="B1")
 
 
 def _run(world, dispatch_id, executor):
     return asyncio.run(fcs.run_dispatch(world.store.factory, dispatch_id, owner="t", executor=executor))
 
 
-def test_follower_executes_with_its_own_real_deployment_and_marked_signal(world):
+def test_follower_executes_on_its_own_account_with_marked_signal(world):
     seen = []
 
     async def executor(db, deployment, signal):
@@ -350,8 +388,11 @@ def test_follower_executes_with_its_own_real_deployment_and_marked_signal(world)
     row = world.store.add(target)
     assert _run(world, row.id, executor)["outcome"] == "SUBMITTED"
     deployment, signal, ctx = seen[0]
-    assert deployment is target                                   # the real follower row, never a clone
-    assert signal.symbol == target.instrument and signal.raw_payload["funded_copy"]["target_deployment_id"] == str(target.id)
+    assert deployment.id == world.source.id                       # everything is stored under the one primary deployment
+    assert deployment.broker_account_id == target.broker_account_id
+    assert deployment.funded_fixed_risk_pct == Decimal("0.005")   # own risk, not the primary's 2%
+    assert world.source.broker_account_id != target.broker_account_id and world.source.funded_fixed_risk_pct == Decimal("0.02")
+    assert signal.raw_payload["funded_copy"]["follower_broker_account_id"] == str(target.broker_account_id)
     assert "quantity" not in signal.raw_payload and "lots" not in signal.raw_payload  # no leader lot size
     assert ctx.account_id == str(target.broker_account_id)
     assert abs(ctx.deadline - row.deadline_at.timestamp()) < 1e-6
@@ -362,7 +403,7 @@ def test_target_specific_idempotency_keys(world):
     ids = []
 
     async def executor(db, deployment, signal):
-        return SimpleNamespace(status="PLACED")
+        return _placed()
 
     for target in world.followers:
         row = world.store.add(target)
@@ -373,10 +414,10 @@ def test_target_specific_idempotency_keys(world):
 
 def test_rejected_and_succeeding_followers_are_independent(world):
     async def executor(db, deployment, signal):
-        if deployment is world.followers[0]:
+        if deployment.broker_account_id == world.followers[0].broker_account_id:
             signal.status, signal.rejection_reason = "REJECTED", "Funded risk reservation refused: exceeds budget"
             return None
-        return SimpleNamespace(status="PLACED")
+        return _placed()
 
     rows = [world.store.add(t) for t in world.followers]
 
@@ -390,10 +431,10 @@ def test_rejected_and_succeeding_followers_are_independent(world):
 def test_timeout_after_submission_is_unknown_and_never_resent(world):
     async def executor(db, deployment, signal):
         from app.services.brokers.request_context import order_request_context
-        if deployment is world.followers[0]:
+        if deployment.broker_account_id == world.followers[0].broker_account_id:
             order_request_context.get().metrics["submitted_at"] = now().isoformat()
             raise asyncio.TimeoutError("broker did not answer")
-        return SimpleNamespace(status="PLACED")
+        return _placed()
 
     slow, fine = world.store.add(world.followers[0]), world.store.add(world.followers[1])
     assert _run(world, slow.id, executor)["outcome"] == "UNKNOWN"
@@ -428,21 +469,21 @@ def test_locked_or_breached_follower_is_skipped_while_others_continue(world):
     calls = []
 
     async def executor(db, deployment, signal):
-        calls.append(deployment.name)
-        return SimpleNamespace(status="PLACED")
+        calls.append(deployment.broker_account_id)
+        return _placed()
 
     blocked, ok = world.store.add(world.followers[0]), world.store.add(world.followers[1])
     assert _run(world, blocked.id, executor)["outcome"] == "SKIPPED"
     assert _run(world, ok.id, executor)["outcome"] == "SUBMITTED"
-    assert calls == ["f1"]
+    assert calls == [world.followers[1].broker_account_id]
 
 
 def test_stale_equity_blocks_only_affected_follower(world):
     async def executor(db, deployment, signal):
-        if deployment is world.followers[2]:
+        if deployment.broker_account_id == world.followers[2].broker_account_id:
             signal.status, signal.rejection_reason = "REJECTED", "Funded risk reservation refused: account equity snapshot is stale"
             return None
-        return SimpleNamespace(status="PLACED")
+        return _placed()
 
     rows = [world.store.add(t) for t in world.followers]
     assert [_run(world, r.id, executor)["outcome"] for r in rows] == ["SUBMITTED", "SUBMITTED", "REJECTED"]
@@ -461,7 +502,7 @@ def test_duplicate_run_of_same_dispatch_is_a_noop(world):
 
     async def executor(db, deployment, signal):
         calls.append(1)
-        return SimpleNamespace(status="PLACED")
+        return _placed()
 
     row = world.store.add(world.followers[0])
     _run(world, row.id, executor)
@@ -497,56 +538,47 @@ def test_budget_is_computed_from_each_followers_own_account(monkeypatch):
 
 
 class _EligDb:
-    def __init__(self, brokers, state, chained=False):
-        self.brokers, self.state, self.chained = brokers, state, chained
-        self.calls = 0
+    def __init__(self, brokers, state):
+        self.brokers, self.state = brokers, state
 
     async def get(self, model, key):
         return self.brokers.get(key)
 
     async def execute(self, stmt):
-        self.calls += 1
-        text = str(stmt)
-        if "funded_broker_account_states" in text:
-            return SimpleNamespace(one_or_none=lambda: self.state)
-        return SimpleNamespace(scalar_one_or_none=lambda: uuid.uuid4() if self.chained else None)
+        assert "funded_broker_account_states" in str(stmt)
+        return SimpleNamespace(one_or_none=lambda: self.state)
 
 
 def _pair(**target_kw):
     user, profile = uuid.uuid4(), uuid.uuid4()
     source = SimpleNamespace(id=uuid.uuid4(), user_id=user, account_policy_type="FUNDED", broker_account_id=uuid.uuid4(),
                              mode="DEMO", instrument="EURUSD", timeframe="5m")
-    target = dict(id=uuid.uuid4(), user_id=user, account_policy_type="FUNDED", broker_account_id=uuid.uuid4(), mode="DEMO",
-                  instrument="EURUSD", timeframe="5m", funded_risk_mode="FIXED", funded_fixed_risk_pct=Decimal("0.005"),
-                  auto_runner_enabled=False, status="RUNNING", auto_trade_enabled=True, funded_profile_id=profile,
-                  funded_phase_number=1)
+    target = dict(id=uuid.uuid4(), broker_account_id=uuid.uuid4(), enabled=True, funded_risk_mode="FIXED",
+                  funded_fixed_risk_pct=Decimal("0.005"), funded_profile_id=profile, funded_phase_number=1,
+                  funded_profile_snapshot={})
     target.update(target_kw)
     target = SimpleNamespace(**target)
     broker = SimpleNamespace(id=target.broker_account_id, user_id=user, status="CONNECTED", mode="DEMO",
                              broker_code="TRADELOCKER", broker_name="TRADELOCKER")
-    state = SimpleNamespace(status="ACTIVE", profile_id=profile, phase_number=1)
+    state = SimpleNamespace(status="ACTIVE", profile_id=profile, phase_number=1, profile_snapshot={})
     return source, target, broker, state
 
 
 def _reasons(source, target, broker, state, **kw):
-    db = _EligDb({broker.id: broker}, state, chained=kw.pop("chained", False))
+    db = _EligDb({broker.id: broker}, state)
     return asyncio.run(fcs.follower_block_reasons(db, source, target, **kw))
 
 
 def test_valid_tradelocker_demo_follower_is_eligible():
-    assert _reasons(*_pair(), at_dispatch=True) == []
+    assert _reasons(*_pair()) == []
 
 
 @pytest.mark.parametrize("change,needle", [
-    ({"account_policy_type": "STANDARD"}, "FUNDED deployment"),
-    ({"mode": "LIVE"}, "DEMO/LIVE mode"),
-    ({"instrument": "XAUUSD"}, "instrument"),
-    ({"timeframe": "15m"}, "timeframe"),
+    ({"enabled": False}, "removed from copy trading"),
     ({"funded_risk_mode": "DYNAMIC"}, "DYNAMIC risk needs valid risk tiers"),          # no tiers in its own snapshot
     ({"funded_risk_mode": "FIXED", "funded_fixed_risk_pct": None}, "FIXED risk requires"),
     ({"funded_risk_mode": "FIXED", "funded_fixed_risk_pct": Decimal("0.2")}, "FIXED risk requires"),
     ({"funded_risk_mode": None}, "DYNAMIC or FIXED"),
-    ({"auto_runner_enabled": True}, "execution-only"),
 ])
 def test_ineligible_followers(change, needle):
     reasons = _reasons(*_pair(**change))
@@ -560,8 +592,7 @@ TIERS = [{"name": "Base", "sort_order": 1, "risk_percent": "0.01", "is_active": 
 
 
 def test_dynamic_follower_with_its_own_tiers_is_eligible():
-    assert _reasons(*_pair(funded_risk_mode="DYNAMIC", funded_fixed_risk_pct=None, funded_risk_plan_snapshot=TIERS),
-                    at_dispatch=True) == []
+    assert _reasons(*_pair(funded_risk_mode="DYNAMIC", funded_fixed_risk_pct=None, funded_risk_plan_snapshot=TIERS)) == []
     # Tiers resolved from its own profile snapshot when the plan snapshot is absent (guard's resolution).
     assert _reasons(*_pair(funded_risk_mode="DYNAMIC", funded_risk_plan_snapshot=None,
                            funded_profile_snapshot={"risk_tiers": TIERS})) == []
@@ -591,30 +622,34 @@ def test_each_follower_sizes_from_its_own_tiers_balance_and_max_cap():
     assert buffered.effective_risk_amount == Decimal("20") and buffered.limiting_rule == "DAILY_DD"
     # The live guard feeds exactly the deployment's own mode, tiers, max cap and buffer into these.
     src = inspect.getsource(guard)
-    for needle in ("deployment.funded_risk_mode", "_snapshot_tiers(deployment)",
-                   "configured_max_risk=deployment.funded_configured_max_risk_pct",
+    for needle in ("deployment.funded_risk_mode", "resolve_funded_risk_config(",
+                   "_snapshot_tiers(deployment)",
                    "safety_buffer_percentage=_d(deployment.funded_safety_buffer_pct)"):
         assert needle in src, needle
 
 
-def test_pending_in_progress_follower_can_be_mapped_but_never_dispatched():
-    pending = {"funded_attach_mode": "EXISTING_IN_PROGRESS", "funded_initialization_json": {"verification": "PENDING_AT_START"}}
-    source, target, broker, _state = _pair(**pending)
-    reasons = _reasons(source, target, broker, None)
-    assert reasons == [fcs.PENDING_START_REASON]
-    assert fcs.mapping_block_reasons(reasons) == []                       # Save may map it (it is stopped)
-    stopped = _reasons(*_pair(status="DRAFT", auto_trade_enabled=False, **pending)[:3], None, at_dispatch=True)
-    assert fcs.PENDING_START_REASON in stopped and len(fcs.mapping_block_reasons(stopped)) >= 1   # never dispatched
-    # A non-pending follower without account state is still blocked for mapping.
-    assert fcs.mapping_block_reasons(_reasons(*_pair()[:3], None)) == ["Follower broker account has no funded account state"]
-
-
-def test_other_users_and_self_and_same_account_rejected():
+def test_pending_broker_history_follower_never_trades():
     source, target, broker, state = _pair()
-    assert _reasons(source, SimpleNamespace(**{**vars(target), "user_id": uuid.uuid4()}), broker, state) == ["Follower deployment not found"]
-    assert _reasons(source, source, broker, state) == ["A deployment cannot follow itself"]
-    same = SimpleNamespace(**{**vars(target), "broker_account_id": source.broker_account_id})
-    assert any("own broker account" in r for r in _reasons(source, same, broker, state))
+    state.status = "PENDING_VERIFICATION"
+    assert _reasons(source, target, broker, state) == [fcs.PENDING_START_REASON]
+    assert _reasons(source, target, broker, None) == ["Follower broker account has no funded account state"]
+
+
+def test_other_users_and_primary_account_rejected():
+    source, target, broker, state = _pair()
+    broker.user_id = uuid.uuid4()
+    assert _reasons(source, target, broker, state) == ["Follower broker account not found"]
+    source, target, broker, state = _pair()
+    source.broker_account_id = target.broker_account_id
+    assert any("own broker account" in r for r in _reasons(source, target, broker, state))
+
+
+def test_exit_is_never_held_back_by_risk_or_funded_status():
+    source, target, broker, state = _pair(enabled=False, funded_risk_mode=None)
+    state.status = "BREACHED"
+    assert _reasons(source, target, broker, state, exit_only=True) == []
+    broker.status = "DISCONNECTED"
+    assert _reasons(source, target, broker, state, exit_only=True) == ["Follower broker account is not CONNECTED"]
 
 
 @pytest.mark.parametrize("provider", ["CTRADER", "MT5", "UPSTOX"])
@@ -626,19 +661,11 @@ def test_unverified_providers_fail_closed(provider):
 
 def test_disconnected_mismatched_profile_and_locked_state_rejected():
     source, target, broker, state = _pair()
-    broker.status = "DISCONNECTED"
-    state.profile_id, state.status = uuid.uuid4(), "LOCKED"
+    broker.status, state.status = "DISCONNECTED", "LOCKED"
     reasons = _reasons(source, target, broker, state)
-    assert any("CONNECTED" in r for r in reasons)
-    assert any("profile/phase" in r for r in reasons)
-    assert any("LOCKED" in r for r in reasons)
-
-
-def test_chains_rejected_and_dispatch_time_gates():
-    source, target, broker, state = _pair(status="PAUSED", auto_trade_enabled=False)
-    reasons = _reasons(source, target, broker, state, chained=True, at_dispatch=True)
-    assert any("chains" in r for r in reasons)
-    assert any("PAUSED" in r for r in reasons) and any("Auto Trade" in r for r in reasons)
+    assert any("CONNECTED" in r for r in reasons) and any("LOCKED" in r for r in reasons)
+    state.profile_id = uuid.uuid4()
+    assert any("profile/phase" in r for r in _reasons(source, target, broker, state))
 
 
 # --------------------------------------------------------------------------- cross-policy (engine boundary)
@@ -689,7 +716,7 @@ def test_cross_policy_check_is_narrow():
 
 from tests.test_funded_reservations_phase1c import DB_URL, TABLES as P1C_TABLES, _world, requires_pg  # noqa: E402
 
-P5_TABLES = P1C_TABLES + ("live_signals", "funded_copy_followers", "funded_copy_dispatches", "live_trade_logs")
+P5_TABLES = P1C_TABLES + ("live_signals", "funded_copy_dispatches", "live_trade_logs")
 
 
 @pytest_asyncio.fixture
@@ -721,115 +748,6 @@ async def pg(monkeypatch):
         async with admin.begin() as conn:
             await conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         await admin.dispose()
-
-
-async def _followers_world(Session):
-    """Phase 1C world (accounts A,B ACTIVE) + a third ACTIVE account C; source a1 on A, followers b1 (B) and c1 (C)."""
-    from app.db.models import BrokerAccount, StrategyDeployment
-    from app.services.live import funded_account_state_service as svc
-
-    w = await _world(Session)
-    async with Session() as db:
-        src = await db.get(StrategyDeployment, w.deps["a1"])
-        profile_id = src.funded_profile_id
-        c = BrokerAccount(id=uuid.uuid4(), user_id=w.owner, account_label="accC", broker_code="TRADELOCKER",
-                          status="CONNECTED", mode="DEMO")
-        db.add(c)
-        await db.flush()
-        c1 = StrategyDeployment(id=uuid.uuid4(), user_id=w.owner, strategy_id="s1", name="c1", instrument="EURUSD",
-                                timeframe="5m", broker_account_id=c.id, account_policy_type="FUNDED",
-                                funded_profile_id=profile_id, funded_phase_number=1)
-        db.add(c1)
-        for acc in (w.a, w.b):
-            row = await db.get(BrokerAccount, acc)
-            row.broker_code, row.status, row.mode = "TRADELOCKER", "CONNECTED", "DEMO"
-        for key in ("a1", "b1"):
-            dep = await db.get(StrategyDeployment, w.deps[key])
-            dep.mode = "DEMO"
-        for dep in (await db.get(StrategyDeployment, w.deps["b1"]), c1):
-            dep.mode, dep.status, dep.auto_trade_enabled = "DEMO", "RUNNING", True
-            dep.funded_risk_mode, dep.funded_fixed_risk_pct, dep.auto_runner_enabled = "FIXED", Decimal("0.005"), False
-        await db.commit()
-    async with Session() as db:
-        await svc.assign_funded_profile(db, broker_account_id=c.id, user_id=w.owner, profile_id=profile_id)
-        await db.commit()
-    async with Session() as db:
-        res = await svc.record_verified_broker_snapshot(db, broker_account_id=c.id, balance="100000", equity="100000",
-                                                        snapshot_at=now(), currency="USD")
-        await db.commit()
-        assert res.outcome == "ACTIVATED"
-    w.c, w.deps["c1"] = c.id, c1.id
-    return w
-
-
-@requires_pg
-@pytest.mark.asyncio
-async def test_pg_followers_mapping_and_dispatch_idempotency(pg):
-    from sqlalchemy import func, select
-
-    from app.db.models import FundedCopyDispatch, LiveSignal, StrategyDeployment
-
-    Session = pg
-    w = await _followers_world(Session)
-    async with Session() as db:
-        src = await db.get(StrategyDeployment, w.deps["a1"])
-        with pytest.raises(fcs.FundedCopyConfigError):
-            await fcs.set_followers(db, src, [w.deps["b1"], w.deps["b1"]])        # duplicate
-        with pytest.raises(fcs.FundedCopyConfigError):
-            await fcs.set_followers(db, src, [w.deps["a2"]])                       # source's own account
-        await db.rollback()
-    async with Session() as db:
-        src = await db.get(StrategyDeployment, w.deps["a1"])
-        await fcs.set_followers(db, src, [w.deps["b1"], w.deps["c1"]])
-        await db.commit()
-    async with Session() as db:
-        other = await db.get(StrategyDeployment, w.deps["a2"])
-        with pytest.raises(fcs.FundedCopyConfigError):                            # ambiguous: b1 already follows a1
-            await fcs.set_followers(db, other, [w.deps["b1"]])
-        await db.rollback()
-    async with Session() as db:
-        src = await db.get(StrategyDeployment, w.deps["a1"])
-        signal = LiveSignal(id=uuid.uuid4(), deployment_id=src.id, user_id=w.owner, strategy_id="s1", source="ENGINE",
-                            symbol="EURUSD", timeframe="5m", signal_type="BUY", candle_time=now(), raw_payload={})
-        db.add(signal)
-        await db.flush()
-        first = await fcs.prepare_dispatches(db, src, signal)
-        second = await fcs.prepare_dispatches(db, src, signal)                     # duplicate signal delivery
-        await db.commit()
-        assert len(first) == 2 and sorted(map(str, first)) == sorted(map(str, second))
-        count = (await db.execute(select(func.count()).select_from(FundedCopyDispatch))).scalar()
-        assert count == 2
-
-
-@requires_pg
-@pytest.mark.asyncio
-async def test_pg_restart_recovery_reconciles_before_retry(pg):
-    from sqlalchemy import select
-
-    from app.db.models import FundedCopyDispatch, LiveOrder, LiveSignal, StrategyDeployment
-
-    Session = pg
-    w = await _followers_world(Session)
-    async with Session() as db:
-        src = await db.get(StrategyDeployment, w.deps["a1"])
-        await fcs.set_followers(db, src, [w.deps["b1"], w.deps["c1"]])
-        signal = LiveSignal(id=uuid.uuid4(), deployment_id=src.id, user_id=w.owner, strategy_id="s1", source="ENGINE",
-                            symbol="EURUSD", timeframe="5m", signal_type="BUY", candle_time=now(), raw_payload={})
-        db.add(signal)
-        await db.flush()
-        await fcs.prepare_dispatches(db, src, signal)
-        rows = (await db.execute(select(FundedCopyDispatch).order_by(FundedCopyDispatch.target_deployment_id))).scalars().all()
-        past = now() - timedelta(minutes=10)
-        for i, row in enumerate(rows):   # both crashed mid-run; only the first had persisted its order
-            row.status, row.lease_until, row.client_order_id = "RUNNING", past, f"coid-{i}"
-        db.add(LiveOrder(id=uuid.uuid4(), deployment_id=rows[0].target_deployment_id, user_id=w.owner, symbol="EURUSD",
-                         side="BUY", qty=Decimal("1"), status="UNCERTAIN", client_order_id="coid-0"))
-        await db.commit()
-    assert await fcs.recover_stale_running(Session) == 2
-    async with Session() as db:
-        rows = (await db.execute(select(FundedCopyDispatch).order_by(FundedCopyDispatch.target_deployment_id))).scalars().all()
-        statuses = {r.client_order_id: r.status for r in rows}
-        assert statuses == {"coid-0": "UNKNOWN", "coid-1": "RETRY"}               # never a blind resend
 
 
 @requires_pg

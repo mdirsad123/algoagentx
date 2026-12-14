@@ -962,6 +962,17 @@ async def delete_broker_account(
                 ],
             },
         )
+    from ...services.live.funded_account_state_service import funded_followers_of_account
+    followers = await funded_followers_of_account(db, row.id)
+    if followers and not force:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "This broker is a funded copy follower. Remove it from the deployment's followers first, or confirm force delete.",
+                "requires_confirmation": True,
+                "active_deployments": [{"id": str(f.source_deployment_id)} for f in followers],
+            },
+        )
     # Safe delete: clear sensitive fields before removing the account row. Credentials are never returned to the frontend.
     row.encrypted_password = None
     row.encrypted_token = None

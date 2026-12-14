@@ -1,6 +1,6 @@
 "use client";
 
-import { Loader2, RefreshCw } from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { summarizeReason, type ReadinessState } from "@/lib/live/deployment-readiness";
 
 export interface FundedReadinessPanelProps {
@@ -11,8 +11,6 @@ export interface FundedReadinessPanelProps {
   state: ReadinessState;
   checkedAt?: string | null;
   reason?: string | null;
-  canRecheck: boolean;
-  onRecheck: () => void;
   /** Present only when the server reports a conflicting assignment that may be released. */
   onRelease?: () => void;
   releasing?: boolean;
@@ -39,8 +37,8 @@ function Stat({ label, value }: { label: string; value: string }) {
 export function FundedReadinessPanel(props: FundedReadinessPanelProps) {
   const { state, reason } = props;
   const badge = BADGE[state];
-  const hint = state === "NOT_CHECKED" ? "Sync the broker to run the server check."
-    : state === "OUTDATED" ? "Settings changed or the check expired."
+  const hint = state === "NOT_CHECKED" ? "Select a broker account and strategy to run the server check."
+    : state === "OUTDATED" ? "Settings changed or the check expired; readiness refreshes automatically."
     : state === "BLOCKED" ? summarizeReason(reason) : null;
   return (
     <section className="rounded-xl border border-white/10 bg-black/10 p-4" data-testid="funded-readiness-panel">
@@ -54,11 +52,6 @@ export function FundedReadinessPanel(props: FundedReadinessPanelProps) {
           <span className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium ${badge.cls}`} data-testid="readiness-badge">
             {state === "CHECKING" && <Loader2 className="h-3 w-3 animate-spin" />}{badge.text}
           </span>
-          {props.canRecheck && state !== "CHECKING" && (
-            <button type="button" onClick={props.onRecheck} title="Re-check readiness" className="rounded-md border border-white/10 p-1 text-purple-200 hover:bg-white/10">
-              <RefreshCw className="h-3.5 w-3.5" />
-            </button>
-          )}
         </div>
       </header>
 

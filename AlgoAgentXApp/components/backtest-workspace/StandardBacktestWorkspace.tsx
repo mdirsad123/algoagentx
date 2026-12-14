@@ -1351,6 +1351,10 @@ export default function StandardBacktestWorkspace() {
             }
             throw new Error(failureMessage);
           }
+
+          if (jobStatus === "cancelled") {
+            throw new Error(job.message || "Backtest cancelled.");
+          }
         }
       }
 
@@ -1379,6 +1383,9 @@ export default function StandardBacktestWorkspace() {
         await loadResultDetail(backtestId);
       }
     } catch (error) {
+      // A failed run has no result: drop the "queued" response so the result card
+      // does not show zero PnL as if the backtest had produced it.
+      setRunResponse((current) => (String(current?.status || "").toLowerCase() === "completed" ? current : null));
       const parsed = parseApiError(error);
       const detail = parsed.raw?.detail;
       const insufficientFromJob = error instanceof Error && error.message === INSUFFICIENT_CREDITS_MESSAGE;

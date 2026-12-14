@@ -140,6 +140,7 @@ TABLES = ("users", "broker_providers", "broker_accounts", "funded_account_profil
           "instruments", "funded_risk_reservations", "funded_account_exposures", "funded_reservation_events",
           "live_orders", "funded_account_protections", "funded_protection_actions", "notifications",
           "funded_account_profile_versions",  # Phase 6 schema is required to load funded profiles
+          "funded_copy_followers",  # a follower account draws on its own budget through the primary deployment
           "admin_audit_log")  # shared-template writes are recorded in the hash-chained admin audit log
 
 
@@ -193,6 +194,17 @@ async def pg():
         await admin.dispose()
 
 
+def verified_initialization(balance="100000"):
+    """What the broker-history worker derives for an untouched account; a snapshot alone never activates one."""
+    day = now().date().isoformat()   # test profiles use UTC with a 00:00 reset
+    verified = {"status": "VERIFIED"}
+    return {"today_start_balance": balance, "today_start_equity": balance,
+            "existing_high_water_balance": balance, "existing_high_water_equity": balance,
+            "auto_derivation": {"source": "TRADELOCKER_BROKER_HISTORY", "rule_date": day, "window_start": f"{day}T00:00:00+00:00",
+                                "reconciliation": {"reconciled": True, "history_complete": True},
+                                "fields": {"today_start_balance": verified, "today_start_equity": verified}}}
+
+
 async def _world(Session, *, accounts=2):
     """User with funded accounts (ACTIVE, $100k, 5% daily / 10% static max => $5,000 capacity),
     two FUNDED deployments on account A, one on B, one STANDARD on A, and an EURUSD spec."""
@@ -229,7 +241,8 @@ async def _world(Session, *, accounts=2):
             await db.commit()
         async with Session() as db:
             res = await svc.record_verified_broker_snapshot(db, broker_account_id=acc.id, balance="100000",
-                                                            equity="100000", snapshot_at=now(), currency="USD")
+                                                            equity="100000", snapshot_at=now(), currency="USD",
+                                                            initialization=verified_initialization())
             await db.commit()
             assert res.outcome == "ACTIVATED"
         await _reconcile(Session, acc.id)  # complete, empty broker book

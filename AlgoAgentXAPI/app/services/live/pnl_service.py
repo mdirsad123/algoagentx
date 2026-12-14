@@ -42,7 +42,9 @@ async def totals_for_deployment(db: AsyncSession, deployment_id) -> tuple[Decima
     return to_decimal(realized_result.scalar()), to_decimal(unrealized_result.scalar())
 
 
-async def create_equity_point(db: AsyncSession, deployment: StrategyDeployment, event: str = "EQUITY_UPDATED") -> LiveEquityPoint:
+async def create_equity_point(db: AsyncSession, deployment: StrategyDeployment, event: str = "EQUITY_UPDATED") -> LiveEquityPoint | None:
+    if getattr(deployment, "_funded_follower_id", None):
+        return None  # the equity history is the primary account's; a follower's equity is on its account state
     realized, unrealized = await totals_for_deployment(db, deployment.id)
     broker_account = None
     if getattr(deployment, "broker_account_id", None):

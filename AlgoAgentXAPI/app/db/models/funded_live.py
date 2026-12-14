@@ -230,7 +230,8 @@ class FundedBrokerAccountState(Base):
         CheckConstraint(
             "(daily_rule_date IS NULL AND daily_baseline_balance IS NULL AND daily_baseline_equity IS NULL "
             "AND daily_baseline_at IS NULL) OR (daily_rule_date IS NOT NULL AND daily_baseline_balance IS NOT NULL "
-            "AND daily_baseline_equity IS NOT NULL AND daily_baseline_at IS NOT NULL)",
+            "AND daily_baseline_at IS NOT NULL AND (daily_baseline_equity IS NOT NULL OR "
+            "upper(coalesce(phase_rules_snapshot->>'daily_drawdown_mode', '')) = 'START_OF_DAY_BALANCE'))",
             name="ck_funded_account_state_daily_baseline",
         ),
         CheckConstraint(

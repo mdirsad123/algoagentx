@@ -125,7 +125,11 @@ async def test_null_metadata_and_legacy_string_snapshot_are_handled():
         await persist_account_snapshot(db, null_id, fresh)
         for account_id in (legacy_id, null_id):
             meta, kind = await _read(conn, account_id)
-            assert kind == "object" and meta["account_snapshot"] == fresh
+            stored = dict(meta["account_snapshot"])
+            # persist stamps the observation identity (account + fingerprint) onto the stored snapshot
+            assert stored.pop("broker_account_id") == str(account_id)
+            assert stored.pop("observation_id", "").startswith("obs_")
+            assert kind == "object" and stored == fresh
         meta, _ = await _read(conn, legacy_id)
         assert all(meta[k] == v for k, v in UNRELATED_META.items())
 

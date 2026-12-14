@@ -381,8 +381,11 @@ services:
       dockerfile: Dockerfile.prod
     container_name: algoagentx_backtest_worker
     restart: unless-stopped
-    mem_limit: ${BACKTEST_MEMORY_LIMIT:-1536m}
-    memswap_limit: ${BACKTEST_MEMORY_SWAP_LIMIT:-2048m}
+    # Memory grows with the candle count: 480K M5 candles (about 5 years + warmup) peak near 1.4 GB.
+    mem_limit: ${BACKTEST_MEMORY_LIMIT:-3072m}
+    memswap_limit: ${BACKTEST_MEMORY_SWAP_LIMIT:-3072m}
+    # If the host itself runs out of memory, the kernel must pick the backtest, never live trading or PostgreSQL.
+    oom_score_adj: 800
     cpus: ${BACKTEST_CPUS:-1.0}
     stop_grace_period: 15000s
     env_file:
@@ -390,6 +393,11 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres_prod:5432/${POSTGRES_DB}
       SERVICE_ROLE: backtest_worker
+      # User-uploaded strategies run in a sandbox child with its own limits. Keep its memory below
+      # mem_limit (the worker itself needs about 400 MB) and its time below the 4 h Celery task limit.
+      STRATEGY_BACKTEST_SANDBOX_MEMORY_MB: ${STRATEGY_BACKTEST_SANDBOX_MEMORY_MB:-2560}
+      STRATEGY_BACKTEST_SANDBOX_TIMEOUT_SECONDS: ${STRATEGY_BACKTEST_SANDBOX_TIMEOUT_SECONDS:-7200}
+      STRATEGY_BACKTEST_SANDBOX_CPU_SECONDS: ${STRATEGY_BACKTEST_SANDBOX_CPU_SECONDS:-7200}
       REDIS_URL: redis://redis:6379/0
       LIVE_LEGACY_RUNNER_ENABLED: "false"
     command: ["celery", "-A", "app.backtest_celery.backtest_app", "worker", "--loglevel=info", "--concurrency=1", "--prefetch-multiplier=1", "--max-tasks-per-child=1", "--max-memory-per-child=655360", "--without-gossip", "--without-mingle", "-Q", "backtest", "-n", "backtest@%h"]

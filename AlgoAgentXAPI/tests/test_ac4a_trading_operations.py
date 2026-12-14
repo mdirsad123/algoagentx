@@ -231,7 +231,9 @@ def test_copy_recovery_worker_dispatches_nothing_while_switch_on(monkeypatch):
 
 def test_copy_accounts_share_the_gated_execution_path():
     src = inspect.getsource(ee._dispatch_copy_account)
-    assert "_execute_signal_for_account(" in src  # -> check_execution_safety -> kill switch
+    # `executor` is a test-only seam; production callers never pass it -> check_execution_safety -> kill switch
+    assert "(executor or _execute_signal_for_account)(copy_db, target, copy_signal)" in src
+    assert inspect.signature(ee._dispatch_copy_account).parameters["executor"].default is None
 
 
 def test_demo_micro_order_qa_path_is_gated(monkeypatch):

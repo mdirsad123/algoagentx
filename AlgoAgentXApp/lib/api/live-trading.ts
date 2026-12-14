@@ -2,10 +2,9 @@ import { getApiBaseUrl } from "@/lib/api-base";
 import axiosInstance from "@/lib/axios";
 import { HEAVY_API_TIMEOUT_MS } from "@/lib/api-timeouts";
 import type {
-  FundedFollowerOptions,
   FundedFollowerSpec,
   FundedFollowerCheck,
-  FundedFollowersApplyResponse,
+  FundedFollowersResponse,
   LiveApprovalRequestPayload,
   LiveTradingApproval,
   BrokerAccount,
@@ -368,15 +367,15 @@ export const liveTradingApi = {
     return unwrap(response.data);
   },
 
-  async getFundedFollowers(id: string): Promise<FundedFollowerOptions> {
-    const response = await axiosInstance.get<Envelope<FundedFollowerOptions>>(`/api/v1/live/deployments/${id}/funded-copy/followers`);
+  async getFundedFollowers(id: string): Promise<FundedFollowersResponse> {
+    const response = await axiosInstance.get<Envelope<FundedFollowersResponse>>(`/api/v1/live/deployments/${id}/funded-copy/followers`);
     return unwrap(response.data);
   },
 
-  async setFundedFollowers(id: string, targetDeploymentIds: string[]): Promise<FundedFollowerOptions> {
-    const response = await axiosInstance.put<Envelope<FundedFollowerOptions>>(
-      `/api/v1/live/deployments/${id}/funded-copy/followers`,
-      { target_deployment_ids: targetDeploymentIds }
+  /** Replace the whole follower account list (all or nothing). Only configuration is saved. */
+  async saveFundedFollowers(id: string, followers: FundedFollowerSpec[]): Promise<FundedFollowersResponse> {
+    const response = await axiosInstance.put<Envelope<FundedFollowersResponse>>(
+      `/api/v1/live/deployments/${id}/funded-copy/followers`, { followers }, { timeout: 60000 }
     );
     return unwrap(response.data);
   },
@@ -384,16 +383,6 @@ export const liveTradingApi = {
   async checkFundedFollower(id: string, spec: FundedFollowerSpec): Promise<FundedFollowerCheck> {
     const response = await axiosInstance.post<Envelope<FundedFollowerCheck>>(
       `/api/v1/live/deployments/${id}/funded-copy/followers/check`, spec, { timeout: 30000 }
-    );
-    return unwrap(response.data);
-  },
-
-  /** Keep existing followers and create new ones through the normal create workflow (each independently). */
-  async applyFundedFollowers(id: string, keepDeploymentIds: string[], newFollowers: FundedFollowerSpec[]): Promise<FundedFollowersApplyResponse> {
-    const response = await axiosInstance.post<Envelope<FundedFollowersApplyResponse>>(
-      `/api/v1/live/deployments/${id}/funded-copy/followers/apply`,
-      { keep_deployment_ids: keepDeploymentIds, new_followers: newFollowers },
-      { timeout: 120000 }
     );
     return unwrap(response.data);
   },

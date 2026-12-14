@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { GlassCard } from "@/components/ui/GlassCard";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { PageShell } from "@/components/ui/PageShell";
+import { FundedFollowerActivity } from "@/components/live/FundedFollowerActivity";
 import { OrderCalculationAuditPanel } from "@/components/live/OrderCalculationAuditPanel";
 import { ManualSignalVerificationPanel } from "@/components/live/ManualSignalVerificationPanel";
 import { FundedAccountProtectionPanel } from "@/components/live/FundedAccountProtectionPanel";
@@ -19,6 +20,7 @@ import axiosInstance from "@/lib/axios";
 import type { BrokerAccount, LiveCandleSnapshot, FullDryTestResponse, LiveDeploymentSummary, LivePipelineHealth, LiveReadiness, LiveReadinessCheck, StrategyDeployment } from "@/types/live-trading";
 import { formatDateTimeIST } from "@/lib/timezone";
 import { dayBoundaryText, pnlSourceText, todayPnlAvailable } from "@/lib/live/today-pnl";
+import { engineStatusOf, qualifyingDaysLabel, tradingDaysLabel, type EngineStatus } from "@/lib/live/funded-qualification";
 import { accountTargetMetrics, fmtPct, fmtSignedPct, targetMetrics } from "@/lib/live/target-metrics";
 
 const date = (value?: string | null) => formatDateTimeIST(value);
@@ -143,7 +145,7 @@ function readinessTheme(status?: string) {
   return { title: "Not ready yet", badge: "border-red-400/30 bg-red-400/20 text-red-100", panel: "border-red-400/20 bg-red-400/10" };
 }
 
-function ReadinessChecklist({ readiness, onRunFullDryTest, dryTestDisabled }: { readiness: LiveReadiness | null; onRunFullDryTest: () => void; dryTestDisabled?: boolean }) {
+function ReadinessChecklist({ readiness, engine, onRunFullDryTest, dryTestDisabled }: { readiness: LiveReadiness | null; engine: EngineStatus; onRunFullDryTest: () => void; dryTestDisabled?: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const theme = readinessTheme(readiness?.overall_status);
   const checks = readiness?.checks || [];
@@ -157,9 +159,11 @@ function ReadinessChecklist({ readiness, onRunFullDryTest, dryTestDisabled }: { 
             <h2 className="text-2xl font-bold text-white">Live Engine Status</h2>
           </div>
           <p className="text-sm text-purple-100">{readiness?.summary || theme.title}</p>
+          {engine.attention.map((reason) => <p key={reason} className="mt-1 text-xs text-yellow-100">{reason}</p>)}
           <p className="mt-1 text-xs text-purple-200">Checklist is collapsed to keep this page clean. Open it only when you need readiness details.</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Badge className={`${engine.label === "RUNNING" ? "border-emerald-400/30 bg-emerald-400/20 text-emerald-100" : "border-yellow-400/30 bg-yellow-400/20 text-yellow-100"} text-sm`}>{engine.label}</Badge>
           <Badge className={`${theme.badge} text-sm`}>{theme.title}</Badge>
           <Badge className="border-white/10 bg-white/10 text-purple-100">{failingCount} needs attention</Badge>
           <Button disabled={dryTestDisabled} onClick={onRunFullDryTest} className="gap-2 bg-cyan-500 text-slate-950 hover:bg-cyan-400"><RefreshCw className="h-4 w-4" />Run Full Dry Test</Button>
@@ -239,7 +243,6 @@ export default function LiveDeploymentDetailPage() {
   const recentSignals = summary?.recent_signals || [];
   const recentOrders = summary?.recent_orders || [];
   const copyOrders = summary?.copy_orders || [];
-  const fundedCopyDispatches = summary?.funded_copy_dispatches || [];
   const copyOpenPositions = summary?.copy_open_positions || [];
   const openPositions = summary?.open_positions || [];
   const recentLogs = summary?.recent_logs || [];
@@ -369,39 +372,6 @@ export default function LiveDeploymentDetailPage() {
     }
   };
 
-  const refreshBroker = async (silent = false) => {
-    if (!deploymentId || !deployment?.broker_account_id) return;
-    try {
-      setBrokerBusy(true);
-      const result = await liveTradingApi.getDeploymentBrokerStatus(deploymentId);
-      if (!silent) showToast(result.message || "Broker status refreshed", result.connected ? "success" : "error");
-      const refreshedSummary = await liveTradingApi.getDeploymentSummary(deploymentId, { refreshBroker: true }).catch(() => null);
-      if (refreshedSummary) setSummary(refreshedSummary);
-      await loadSummary(true);
-    } catch (error: any) {
-      if (!silent) showToast(error.message || "Failed to refresh broker status", "error");
-    } finally {
-      setBrokerBusy(false);
-    }
-  };
-
-  const syncBroker = async () => {
-    if (!deploymentId || !deployment?.broker_account_id) return;
-    try {
-      setBrokerBusy(true);
-      await liveTradingApi.syncDeploymentBroker(deploymentId);
-      const refreshedSummary = await liveTradingApi.getDeploymentSummary(deploymentId, { refreshBroker: true }).catch(() => null);
-      if (refreshedSummary) setSummary(refreshedSummary);
-      showToast("Broker orders/positions synced", "success");
-      await loadSummary(true);
-    } catch (error: any) {
-      showToast(error.message || "Failed to sync broker", "error");
-    } finally {
-      setBrokerBusy(false);
-    }
-  };
-
-
   const attachConnectedBroker = async () => {
     if (!deploymentId || !connectedMt5Broker) {
       showToast("No connected broker found. Go to Brokers and click Test Connection first.", "error");
@@ -412,7 +382,6 @@ export default function LiveDeploymentDetailPage() {
       await liveTradingApi.updateDeployment(deploymentId, { mode: "DEMO", broker_account_id: connectedMt5Broker.id });
       showToast("Broker linked to this deployment", "success");
       await loadSummary(true);
-      await refreshBroker(true);
     } catch (error: any) {
       showToast(error.message || "Failed to link broker", "error");
     } finally {
@@ -457,9 +426,8 @@ export default function LiveDeploymentDetailPage() {
     return () => clearInterval(timer);
   }, [deploymentId]);
 
-  // Do not auto-open a broker network refresh merely because this page mounted.
-  // Persistent market/reconcile workers own broker connectivity. The user can
-  // still use the explicit Refresh/Sync broker actions when needed.
+  // Broker connectivity and funded financial synchronization are maintained by
+  // the background reconcile services; this page only reads their status.
 
   // Apply a deployment patch to both views at once (optimistic or confirmed).
   const applyDeploymentPatch = (patch: Partial<StrategyDeployment>) => {
@@ -639,7 +607,7 @@ export default function LiveDeploymentDetailPage() {
         }
       />
 
-      <ReadinessChecklist readiness={readiness} onRunFullDryTest={runFullDryTest} dryTestDisabled={runnerBusy || !isRunning || isPaperDeprecated || isBrokerBlocked} />
+      <ReadinessChecklist readiness={readiness} engine={engineStatusOf(summary.deployment?.status || deployment.status, summary.funded)} onRunFullDryTest={runFullDryTest} dryTestDisabled={runnerBusy || !isRunning || isPaperDeprecated || isBrokerBlocked} />
 
       {summary.funded && (
         <GlassCard className="mb-6 p-6" hoverEffect={false}>
@@ -669,8 +637,8 @@ export default function LiveDeploymentDetailPage() {
             <MetricCard label="Target Progress" value={fmtPct(fundedTarget.progressPct)} />
             <MetricCard label="Account Return" value={fmtSignedPct(fundedTarget.accountReturnPct)} />
             <MetricCard label="Profit Required to Target" value={fundedTarget.profitRequired === null ? "—" : formatOptionalMoney(fundedTarget.profitRequired, summary.funded.broker?.currency || summary.funded.profile?.account_currency)} />
-            <MetricCard label="Trading Days" value={String(summary.funded.guard?.trading_days ?? 0)} />
-            <MetricCard label="Qualifying Days" value={String(summary.funded.guard?.qualifying_days ?? 0)} />
+            <MetricCard label="Trading Days" value={tradingDaysLabel(summary.funded)} />
+            <MetricCard label="Qualifying Days" value={qualifyingDaysLabel(summary.funded)} />
             <MetricCard label="Daily Floor" value={formatOptionalMoney(summary.funded.guard?.daily_floor, summary.funded.broker?.currency || summary.funded.profile?.account_currency)} />
             <MetricCard label="Max DD Floor" value={formatOptionalMoney(summary.funded.guard?.max_floor, summary.funded.broker?.currency || summary.funded.profile?.account_currency)} />
           </div>
@@ -678,12 +646,12 @@ export default function LiveDeploymentDetailPage() {
           {summary.funded.account && (
             <FundedAssignmentPanel deploymentId={deploymentId} account={summary.funded.account}
               currency={summary.funded.broker?.currency || summary.funded.profile?.account_currency}
-              deploymentRunning={isRunning} onUpdated={() => { void refreshBroker(true); }} />
+              deploymentRunning={isRunning} onUpdated={() => { void loadSummary(true); }} />
           )}
           {summary.funded.account && (
             <FundedAccountProtectionPanel deploymentId={deploymentId} account={summary.funded.account}
               currency={summary.funded.broker?.currency || summary.funded.profile?.account_currency}
-              onUpdated={() => { void refreshBroker(true); }} />
+              onUpdated={() => { void loadSummary(true); }} />
           )}
         </GlassCard>
       )}
@@ -699,7 +667,7 @@ export default function LiveDeploymentDetailPage() {
             <ControlToggle label="Pause" active={(summary.deployment?.status || deployment.status) === "PAUSED"} disabled={busy} onClick={() => action("pause")} tone="yellow" />
             <ControlToggle label="Stop" active={(summary.deployment?.status || deployment.status) === "STOPPED"} disabled={busy} onClick={() => action("stop")} tone="red" />
             <ControlToggle label="Auto Trade" active={Boolean(summary.deployment?.auto_trade_enabled)} disabled={busy} onClick={() => toggleAutoTrade(!summary.deployment?.auto_trade_enabled)} tone="fuchsia" />
-            <ControlToggle label="Auto Runner" active={Boolean(summary.deployment?.auto_runner_enabled)} disabled={runnerBusy || !isRunning || !summary.deployment?.auto_trade_enabled} onClick={() => autoRunnerAction(summary.deployment?.auto_runner_enabled ? "disable" : "enable")} tone="lime" />
+            <ControlToggle label="Auto Runner" active={Boolean(summary.deployment?.auto_runner_enabled)} disabled={runnerBusy || !isRunning || (!summary.funded && !summary.deployment?.auto_trade_enabled)} onClick={() => autoRunnerAction(summary.deployment?.auto_runner_enabled ? "disable" : "enable")} tone="lime" />
             <button
               type="button"
               disabled={Boolean(runOnceJobId) || !isRunning || !summary.deployment?.auto_trade_enabled}
@@ -748,11 +716,9 @@ export default function LiveDeploymentDetailPage() {
 
       <GlassCard className="mb-6 p-6" hoverEffect={false}>
         <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-center">
-          <div><h2 className="text-xl font-bold text-white">Broker Summary</h2><p className="mt-1 text-sm text-purple-200">DEMO and approved LIVE deployments use a connected broker account. Broker Sync reads positions/orders; it does not place new orders.</p><p className="mt-1 text-xs text-emerald-200">Broker Auto-Sync: {(summary?.deployment?.live_sync_enabled || summary?.deployment?.auto_runner_enabled) ? "ON" : "OFF"} · every {summary?.deployment?.live_sync_interval_seconds ?? 10}s · last sync {date(summary?.deployment?.last_broker_sync_at)}</p><p className="mt-1 text-xs text-purple-300">{pnlSourceLabel}</p></div>
+          <div><h2 className="text-xl font-bold text-white">Broker Summary</h2><p className="mt-1 text-sm text-purple-200">Broker account data is reconciled automatically by the background services. This page displays the latest verified snapshot.</p><p className="mt-1 text-xs text-purple-300">{pnlSourceLabel}</p></div>
           <div className="flex flex-wrap gap-2">
             {!broker && connectedMt5Broker && <Button disabled={brokerBusy} onClick={attachConnectedBroker} className="gap-2 bg-emerald-500 text-slate-950 hover:bg-emerald-400"><Link2 className="h-4 w-4" />Attach Broker</Button>}
-            <Button disabled={brokerBusy || !deployment.broker_account_id} onClick={() => refreshBroker()} className="gap-2 bg-blue-500 text-white hover:bg-blue-400"><RefreshCw className="h-4 w-4" />Refresh Broker</Button>
-            <Button disabled={brokerBusy || !deployment.broker_account_id} onClick={syncBroker} className="gap-2 bg-emerald-500 text-slate-950 hover:bg-emerald-400"><RefreshCw className="h-4 w-4" />Sync Broker</Button>
           </div>
         </div>
         {!broker ? (
@@ -787,7 +753,6 @@ export default function LiveDeploymentDetailPage() {
             <h2 className="text-xl font-bold text-white">Open Positions</h2>
             <p className="mt-1 text-sm text-purple-200">Broker positions are monitored through broker SL/TP and AlgoAgentX syncs updates for visibility.</p>
           </div>
-          <Badge className="border-emerald-400/30 bg-emerald-400/20 text-emerald-100">{metrics?.broker_synced ? `${brokerProviderLabel} synced` : "DB view"}</Badge>
         </div>
         {openPositions.length === 0 ? <NoRows label="No open positions" /> : <div className="responsive-table-wrapper overflow-x-auto"><table className="w-full min-w-[860px] text-left text-sm"><thead className="text-purple-200"><tr><th>Symbol</th><th>Side</th><th>Qty</th><th>Avg Entry</th><th>Current</th><th>SL</th><th>Target</th><th>Partial At</th><th>Partial %</th><th>Partial Status</th><th>Runner</th><th>Unrealized PnL</th><th>Status</th><th>Managed By</th><th>Opened At</th></tr></thead><tbody className="divide-y divide-white/10">{openPositions.map((p) => <tr key={p.id} className="text-purple-50"><td className="py-3">{p.symbol}</td><td>{p.side}</td><td>{num(p.qty)}</td><td>{num(p.avg_entry_price)}</td><td>{num(p.current_price)}</td><td>{num(p.stop_loss)}</td><td>{num(p.target)}</td><td>{p.partial_exit_enabled ? `${num(p.partial_exit_at_r)}R` : "—"}</td><td>{p.partial_exit_enabled ? `${(Number(p.partial_exit_percent || 0) * 100).toFixed(0)}%` : "—"}</td><td>{p.partial_status || "DISABLED"}</td><td>{num(p.planned_runner_size)}</td><td>{formatMoney(p.unrealized_pnl, currency)}</td><td>{p.status}</td><td>{p.managed_by || "Broker SL/TP Sync"}</td><td>{openedAtDisplay(p)}</td></tr>)}</tbody></table></div>}
       </GlassCard>
@@ -894,7 +859,9 @@ export default function LiveDeploymentDetailPage() {
             </GlassCard>
           </div>
 
-          {(summary?.deployment?.copy_trading_enabled || copyOrders.length > 0 || copyOpenPositions.length > 0 || fundedCopyDispatches.length > 0) && (
+          <FundedFollowerActivity followers={summary?.funded_followers || []} dispatches={summary?.funded_copy_dispatches || []} />
+
+          {(summary?.deployment?.copy_trading_enabled || copyOrders.length > 0 || copyOpenPositions.length > 0) && (
             <>
               <GlassCard className="mb-6 p-6" hoverEffect={false}>
                 <div className="mb-4">
@@ -953,31 +920,6 @@ export default function LiveDeploymentDetailPage() {
                         ))}
                       </tbody>
                     </table>
-                  </div>
-                )}
-                {showCopyOrderHistory && fundedCopyDispatches.length > 0 && (
-                  <div className="mt-4">
-                    <h3 className="mb-2 text-sm font-bold uppercase tracking-wide text-purple-200">Funded follower outcomes</h3>
-                    <p className="mb-2 text-xs text-purple-200">Each funded follower executes the signal independently on its own account; one follower&apos;s result never affects another. UNKNOWN means the broker request may have been sent and is held for reconciliation (never resent).</p>
-                    <div className="responsive-table-wrapper max-h-[360px] overflow-auto">
-                      <table className="w-full min-w-[1080px] text-left text-sm">
-                        <thead className="sticky top-0 bg-purple-950 text-purple-200">
-                          <tr><th className="p-3">Time</th><th>Source</th><th>Follower</th><th>Account</th><th>Signal</th><th>Status</th><th>Attempts</th><th>Broker Order ID</th><th>Reason</th></tr>
-                        </thead>
-                        <tbody className="divide-y divide-white/10">
-                          {fundedCopyDispatches.map((d) => (
-                            <tr key={d.id} className="text-purple-50">
-                              <td className="p-3">{date(d.created_at)}</td>
-                              <td>{d.source_deployment_name || "Source"}</td>
-                              <td>{d.target_deployment_name || "Follower"}</td>
-                              <td>{[d.target_provider, d.target_broker_label, d.target_mode].filter(Boolean).join(" · ") || "-"}</td>
-                              <td>{d.signal_type}</td><td>{d.status}</td><td>{d.attempts}</td><td>{d.broker_order_id || "-"}</td>
-                              <td className="max-w-[320px] truncate" title={d.reason || "-"}>{d.reason || "-"}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
                   </div>
                 )}
               </GlassCard>

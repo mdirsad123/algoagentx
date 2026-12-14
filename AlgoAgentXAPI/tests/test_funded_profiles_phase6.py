@@ -52,7 +52,8 @@ def test_alembic_parent_and_single_head():
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory.from_config(Config(str(API_ROOT / "alembic.ini")))
-    assert script.get_heads() == [REVISION]
+    heads = script.get_heads()
+    assert len(heads) == 1 and REVISION in {r.revision for r in script.iterate_revisions(heads[0], "base")}
     assert script.get_revision(REVISION).down_revision == PARENT
 
 
@@ -191,10 +192,8 @@ def test_follower_must_match_account_profile_version():
                              mode="DEMO", instrument="EURUSD", timeframe="5m")
 
     def target(version):
-        return SimpleNamespace(id=uuid.uuid4(), user_id=user, account_policy_type="FUNDED", broker_account_id=uuid.uuid4(),
-                               mode="DEMO", instrument="EURUSD", timeframe="5m", funded_risk_mode="FIXED",
-                               funded_fixed_risk_pct=Decimal("0.005"), auto_runner_enabled=False, status="RUNNING",
-                               auto_trade_enabled=True, funded_profile_id=profile, funded_phase_number=1,
+        return SimpleNamespace(id=uuid.uuid4(), broker_account_id=uuid.uuid4(), enabled=True, funded_risk_mode="FIXED",
+                               funded_fixed_risk_pct=Decimal("0.005"), funded_profile_id=profile, funded_phase_number=1,
                                funded_profile_snapshot={"profile": {"version": version}})
 
     class Db:
@@ -213,8 +212,8 @@ def test_follower_must_match_account_profile_version():
             return SimpleNamespace(scalar_one_or_none=lambda: None)
 
     same, older = target(2), target(1)
-    assert asyncio.run(fcs.follower_block_reasons(Db(same), source, same, at_dispatch=True)) == []
-    reasons = asyncio.run(fcs.follower_block_reasons(Db(older), source, older, at_dispatch=True))
+    assert asyncio.run(fcs.follower_block_reasons(Db(same), source, same)) == []
+    reasons = asyncio.run(fcs.follower_block_reasons(Db(older), source, older))
     assert any("profile version" in r for r in reasons)
 
 

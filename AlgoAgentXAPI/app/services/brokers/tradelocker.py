@@ -13,6 +13,7 @@ import hashlib
 import math
 import json
 import random
+import re
 from email.utils import parsedate_to_datetime
 from weakref import WeakKeyDictionary
 from datetime import datetime, timezone
@@ -22,8 +23,8 @@ import httpx
 
 from ...utils.credential_crypto import decrypt_credential
 from .base import BrokerAdapter, BrokerConnectionResult, BrokerOrderRequest, BrokerOrderResult
-from .request_context import order_request_context, broker_read_context, check_order_deadline, mark_order_submission
-from .shared_cache import cached as shared_cached, invalidate_secret
+from .request_context import order_request_context, broker_read_context, sync_read_memo, check_order_deadline, mark_order_submission
+from .shared_cache import cached as shared_cached, invalidate_secret, invalidate_cache
 from ...core.redis_manager import redis_manager
 
 logger = logging.getLogger(__name__)
@@ -37,11 +38,17 @@ _SESSION_LOCKS: dict[str, asyncio.Lock] = {}
 _RATE_LIMIT_UNTIL: dict[str, float] = {}
 _HTTP_CLIENTS: WeakKeyDictionary = WeakKeyDictionary()
 _METADATA_LOCKS: dict[str, asyncio.Lock] = {}
+_CONFIG_LOCKS: dict[str, asyncio.Lock] = {}
 _LOCAL_REQUEST_SLOTS: dict[str, float] = {}
 _LOCAL_REQUEST_LOCKS: dict[str, asyncio.Lock] = {}
 # In-flight closed-trade history walks (same account + window) shared by concurrent callers in one
 # process. Never a cache: the entry is removed as soon as the walk finishes or fails.
 _HISTORY_INFLIGHT: dict[tuple, asyncio.Future] = {}
+
+
+class TradeLockerSchemaMismatch(RuntimeError):
+    """Broker row layout no longer matches cached /trade/config metadata."""
+
 
 
 def _account_key(environment: str, email: str, server: str, account_id: str, password: str) -> str:
@@ -236,11 +243,17 @@ class TradeLockerAdapter(BrokerAdapter):
                     raise RuntimeError('TradeLocker API rate limit cooldown exceeds request budget')
                 await asyncio.sleep(wait)
             check_order_deadline()
-            await self._pace_request(deadline, defer_background=safe_read)
-            await self._pace_route(method, path, deadline)
-            # Another worker may have received 429 while this task was queued.
-            if await self._cooldown():
-                raise RuntimeError('TradeLocker API rate limit cooldown exceeds request budget')
+            while True:
+                await self._pace_request(deadline, defer_background=safe_read)
+                await self._pace_route(method, path, deadline)
+                # Another worker may have received 429 while this task was queued. Order-critical work
+                # waits the cooldown out (nothing was sent yet); background work gives way.
+                wait = await self._cooldown()
+                if not wait:
+                    break
+                if not context or time.time() + wait >= deadline:
+                    raise RuntimeError('TradeLocker API rate limit cooldown exceeds request budget')
+                await asyncio.sleep(wait)
             check_order_deadline()
             if method == 'POST' and path.endswith('/orders'):
                 mark_order_submission()
@@ -391,7 +404,10 @@ class TradeLockerAdapter(BrokerAdapter):
                 await self._yield_background()
             cooldown = await self._cooldown()
             if cooldown:
-                raise RuntimeError('TradeLocker API rate limit cooldown exceeds request budget')
+                if order_request_context.get() is None or time.time() + cooldown >= deadline:
+                    raise RuntimeError('TradeLocker API rate limit cooldown exceeds request budget')
+                await asyncio.sleep(cooldown)
+                continue
             if await redis.set(key, '1', nx=True, px=spacing):
                 return
             wait = max(0.01, (await redis.pttl(key)) / 1000)
@@ -440,14 +456,22 @@ class TradeLockerAdapter(BrokerAdapter):
                  'name': str(x.get('name') or x['id'])}
                 for x in accounts if isinstance(x, dict) and x.get('id') is not None and x.get('accNum') is not None]
 
-    @staticmethod
-    def _mapped_details(config, state):
+    def _mapped_details(self, config, state):
         field_config = config.get('accountDetailsConfig') or {}
         columns = field_config.get('columns') or []
         names = [(col.get('id') or col.get('name')) if isinstance(col, dict) else str(col) for col in columns]
         values = state.get('accountDetailsData') or []
         if not names or len(names) != len(values):
-            raise RuntimeError('TradeLocker account-details configuration does not match state fields')
+            logger.error(
+                'TRADELOCKER_ACCOUNT_STATE_SCHEMA_MISMATCH account_suffix=%s config_columns=%s state_values=%s state_keys=%s',
+                str(self.account_id)[-4:],
+                len(names), len(values) if isinstance(values, list) else 'not-list',
+                sorted(str(key) for key in state.keys())[:20] if isinstance(state, dict) else [],
+            )
+            raise TradeLockerSchemaMismatch(
+                f'TradeLocker account-details configuration mismatch: {len(names)} columns vs '
+                f'{len(values) if isinstance(values, list) else "non-list"} state values'
+            )
         return dict(zip(names, values))
 
     @staticmethod
@@ -498,12 +522,71 @@ class TradeLockerAdapter(BrokerAdapter):
             self._config_expires = time.monotonic() + 1800
         return self._config_cache
 
+    async def _refresh_config_metadata(self):
+        """Force one fresh /trade/config read after the broker row layout disagrees with cache."""
+        key = getattr(self, '_session_key', None)
+        if not key:
+            raise RuntimeError('TradeLocker selected-account cache key is unavailable')
+        lock = _CONFIG_LOCKS.setdefault(key, asyncio.Lock())
+        async with lock:
+            self._config_cache = None
+            self._config_expires = 0.0
+            cached_session = _SESSION_CACHE.get(key)
+            if cached_session is not None:
+                cached_session.pop('config', None)
+                cached_session.pop('config_expiry', None)
+            client = redis_manager.client
+            redis_metadata_key = f'tradelocker:metadata:{key}:config'
+            shared_cache_key = f'tradelocker:config:v2:{key}'
+            if client is not None:
+                await client.delete(redis_metadata_key)
+            await invalidate_cache(shared_cache_key)
+            raw = await self._request('GET', '/trade/config')
+            config = raw.get('d') if isinstance(raw, dict) else None
+            if not isinstance(config, dict) or not config:
+                raise RuntimeError('TradeLocker refreshed /trade/config response is missing a valid schema object')
+            self._config_cache = config
+            self._config_expires = time.monotonic() + 1800
+            _SESSION_CACHE.setdefault(key, {}).update(config=config, config_expiry=time.monotonic() + 1800)
+            if client is not None:
+                await client.set(redis_metadata_key, json.dumps(config), ex=1800)
+            logger.info('TRADELOCKER_CONFIG_METADATA_REFRESHED account_suffix=%s tables=%s account_columns=%s',
+                        str(self.account_id)[-4:],
+                        sorted(k for k in config if k.endswith('Config'))[:20],
+                        len(((config.get('accountDetailsConfig') or {}).get('columns') or [])))
+            return config
+
     async def get_account_info(self):
         self._require_selected()
+        memo = sync_read_memo.get() if order_request_context.get() is None else None
+        if memo is None:
+            return await self._read_account_info()
+        slot = (str(self.account_id), 'state')  # first read after positions/orders, like every sync
+        if slot not in memo:
+            memo[slot] = await self._read_account_info()
+        return dict(memo[slot])
+
+    async def _read_account_info(self):
         selected = await self._selected_account_metadata()
-        config = await self._config()
-        state = (await self._request('GET', f'/trade/accounts/{self.account_id}/state')).get('d') or {}
-        details = self._mapped_details(config, state)
+        last_mismatch = None
+        for attempt in range(2):
+            config = await self._config() if attempt == 0 else await self._refresh_config_metadata()
+            state_response = await self._request('GET', f'/trade/accounts/{self.account_id}/state')
+            state = state_response.get('d') if isinstance(state_response, dict) else None
+            if not isinstance(state, dict):
+                raise RuntimeError('TradeLocker account state response is not an object; refusing financial snapshot')
+            try:
+                details = self._mapped_details(config, state)
+            except TradeLockerSchemaMismatch as exc:
+                last_mismatch = exc
+                logger.warning('TRADELOCKER_ACCOUNT_DETAILS_SCHEMA_RETRY account_suffix=%s attempt=%s error=%s',
+                               str(self.account_id)[-4:], attempt + 1, str(exc))
+                if attempt == 0:
+                    continue
+                raise
+            break
+        else:
+            raise last_mismatch or RuntimeError('TradeLocker account state could not be mapped')
         return {
             'connected': True,
             'message': 'TradeLocker account state refreshed.',
@@ -668,6 +751,13 @@ class TradeLockerAdapter(BrokerAdapter):
             return matches[0]
         if len(matches) > 1:
             raise ValueError(f'TradeLocker symbol {symbol!r} maps to multiple broker instruments; select an exact symbol.')
+        # Canonical symbol plus this broker's suffix: NAS100 -> NAS100.X, US30 -> US30.X (never US300.X).
+        suffixed = [x for x in await self._instruments()
+                    if re.split(r'[^A-Z0-9]', str(x.get('name') or x.get('symbol') or '').upper(), maxsplit=1)[0] == target]
+        if target and len(suffixed) == 1:
+            return suffixed[0]
+        if target and len(suffixed) > 1:
+            raise ValueError(f'TradeLocker symbol {symbol!r} has multiple suffixed matches; select exact broker symbol.')
         # Allow a canonical six-letter FX/metal symbol to resolve to a single
         # account-specific suffix (XAUUSD -> XAUUSD.X). Never guess if ambiguous.
         if len(target) == 6 and target.isalpha():
@@ -682,8 +772,8 @@ class TradeLockerAdapter(BrokerAdapter):
 
     async def get_instrument_details(self, symbol):
         """Read-only GET /trade/instruments/{id}?routeId=<TRADE> for ONE account (specs differ per
-        account/broker). Stable metadata: cached 30 minutes like the instrument list. Used only by
-        the funded contract-specification check; no existing path calls it."""
+        account/broker). Stable metadata: cached 6 hours and warmed by the funded background sync, so the
+        funded contract-specification check does not need a broker request while an order waits."""
         self._require_selected()
         inst = await self._instrument(symbol)
         iid, route = inst['tradableInstrumentId'], self._route(inst, 'TRADE')
@@ -694,7 +784,7 @@ class TradeLockerAdapter(BrokerAdapter):
             if not isinstance(data, dict):
                 raise RuntimeError('TradeLocker instrument details response invalid')
             return data
-        details = await shared_cached(f'tradelocker:instrument-details:v1:{key}:{iid}:{route}', 1800, load) if key else await load()
+        details = await shared_cached(f'tradelocker:instrument-details:v1:{key}:{iid}:{route}', 21600, load) if key else await load()
         return {**details, 'name': inst.get('name') or inst.get('symbol'), 'tradableInstrumentId': iid}
 
     @staticmethod
@@ -768,8 +858,9 @@ class TradeLockerAdapter(BrokerAdapter):
             # permit automatic duplicate sending for this same signal.
             return BrokerOrderResult(False, 'UNCERTAIN', f'TradeLocker entry outcome unknown; reconcile manually before retry: {exc}',
                                      raw_response={'requires_reconciliation': True, 'order_outcome_unknown': True})
-        except TimeoutError:
-            return BrokerOrderResult(False, 'SKIPPED', 'Signal expired before TradeLocker submission')
+        except TimeoutError as exc:
+            # Raised only before the request is sent: an expiry after the send is a TransportError above.
+            return BrokerOrderResult(False, 'SKIPPED', f'Signal expired before TradeLocker submission: {exc}')
         except Exception as exc:
             return BrokerOrderResult(False, 'ERROR', str(exc))
 
@@ -814,30 +905,71 @@ class TradeLockerAdapter(BrokerAdapter):
             # DELETE. Never retry a partial close blindly; reconcile first.
             return BrokerOrderResult(False, 'UNCERTAIN', f'TradeLocker close outcome unknown: {exc}')
 
-    async def _table(self, key, config_key, *, params=None):
-        self._require_selected()
-        config = await self._config()
-        payload = (await self._request('GET', f'/trade/accounts/{self.account_id}/{key}', params=params)).get('d')
-        if not isinstance(payload, dict) or not isinstance(payload.get(key), list):
-            raise RuntimeError(f'TradeLocker {key} response missing valid {key} list; cannot infer zero open positions')
-        rows = payload[key]
+    @staticmethod
+    def _map_table_rows(key, config_key, rows, config):
         fields = config.get(config_key) or []
         if isinstance(fields, dict):
             fields = fields.get('columns') or fields.get('fields') or []
         columns = [str(c.get('name') or c.get('id')) if isinstance(c, dict) else str(c) for c in fields]
         if not columns:
-            raise RuntimeError(f'TradeLocker {config_key} column metadata unavailable; refusing unsafe positional mapping')
+            raise TradeLockerSchemaMismatch(f'TradeLocker {config_key} column metadata unavailable')
         mapped = []
-        for row in rows:
+        for index, row in enumerate(rows):
             if isinstance(row, list):
                 if len(row) != len(columns):
-                    raise RuntimeError(f'TradeLocker {key} row/schema length mismatch; position state cannot be trusted')
+                    raise TradeLockerSchemaMismatch(
+                        f'TradeLocker {key} row/schema length mismatch at row {index}: '
+                        f'{len(columns)} columns vs {len(row)} values'
+                    )
                 mapped.append(dict(zip(columns, row)))
             elif isinstance(row, dict):
                 mapped.append(row)
             else:
-                raise RuntimeError(f'TradeLocker {key} returned an unexpected row shape')
+                raise RuntimeError(f'TradeLocker {key} returned an unexpected row shape at row {index} ({type(row).__name__})')
         return mapped
+
+    async def _table(self, key, config_key, *, params=None):
+        self._require_selected()
+        memo = sync_read_memo.get() if order_request_context.get() is None else None
+        if memo is None:
+            return await self._read_table(key, config_key, params=params)
+        slot = (str(self.account_id), key)
+        if slot not in memo:
+            memo[slot] = await self._read_table(key, config_key, params=params)
+        return [dict(row) for row in memo[slot]]
+
+    async def _read_table(self, key, config_key, *, params=None):
+        last_mismatch = None
+        for attempt in range(2):
+            config = await self._config() if attempt == 0 else await self._refresh_config_metadata()
+            response = await self._request('GET', f'/trade/accounts/{self.account_id}/{key}', params=params)
+            payload = response.get('d') if isinstance(response, dict) else None
+            if not isinstance(payload, dict) or not isinstance(payload.get(key), list):
+                response_keys = sorted(str(name) for name in payload.keys())[:20] if isinstance(payload, dict) else []
+                logger.error(
+                    'TRADELOCKER_TABLE_SCHEMA_MISMATCH account_suffix=%s table=%s payload_type=%s payload_keys=%s rows_type=%s',
+                    str(self.account_id)[-4:], key, type(payload).__name__, response_keys,
+                    type(payload.get(key)).__name__ if isinstance(payload, dict) else 'unavailable',
+                )
+                raise RuntimeError(
+                    f'TradeLocker {key} response schema mismatch: payload={type(payload).__name__}, '
+                    f'keys={response_keys}, rows={type(payload.get(key)).__name__ if isinstance(payload, dict) else "unavailable"}; '
+                    'cannot infer zero open positions'
+                )
+            try:
+                mapped = self._map_table_rows(key, config_key, payload[key], config)
+                if attempt:
+                    logger.info('TRADELOCKER_TABLE_SCHEMA_RECOVERED account_suffix=%s table=%s retry=1 rows=%s',
+                                str(self.account_id)[-4:], key, len(mapped))
+                return mapped
+            except TradeLockerSchemaMismatch as exc:
+                last_mismatch = exc
+                logger.warning('TRADELOCKER_TABLE_SCHEMA_RETRY account_suffix=%s table=%s attempt=%s error=%s',
+                               str(self.account_id)[-4:], key, attempt + 1, str(exc))
+                if attempt == 0:
+                    continue
+                raise
+        raise last_mismatch or RuntimeError(f'TradeLocker {key} schema cannot be verified')
 
     async def get_positions(self, symbol=None):
         positions = await self._table('positions', 'positionsConfig')
@@ -882,16 +1014,18 @@ class TradeLockerAdapter(BrokerAdapter):
         # DB still has a PLACED/UNCONFIRMED entry.
         return await self._table('orders', 'ordersConfig')
 
-    async def get_order_history(self, broker_order_ids, *, strategy_ids=()):
+    async def get_order_history(self, broker_order_ids, *, strategy_ids=(), position_ids=()):
         ids = {str(x) for x in broker_order_ids if x is not None}
         strategies = {str(x) for x in strategy_ids if x}
-        if not ids and not strategies:
+        position_set = {str(x) for x in position_ids if x}
+        if not ids and not strategies and not position_set:
             return []
         now_ms = int(time.time() * 1000)
         final = await self._table('ordersHistory', 'ordersHistoryConfig',
                                   params={'from': now_ms - 2 * 86400000, 'to': now_ms})
         return [order for order in final if str(order.get('id') or '') in ids
-                or str(order.get('strategyId') or '') in strategies]
+                or str(order.get('strategyId') or '') in strategies
+                or str(order.get('positionId') or '') in position_set]
 
     async def get_open_positions_raw(self):
         """Read-only open positions exactly as configured by positionsConfig (includes openDate)."""
@@ -952,10 +1086,26 @@ class TradeLockerAdapter(BrokerAdapter):
             data = await self._close_history_page(params, budget_until)
             page = data.get('data') if isinstance(data, dict) else None
             if not isinstance(page, list):
-                raise RuntimeError('TradeLocker close-trades-history response missing data list; history cannot be trusted')
-            for row in page:
+                response_keys = sorted(str(name) for name in data.keys())[:20] if isinstance(data, dict) else []
+                logger.error(
+                    'TRADELOCKER_CLOSE_HISTORY_SCHEMA_MISMATCH account_suffix=%s page=%s response_type=%s response_keys=%s data_type=%s',
+                    str(self.account_id)[-4:], page_no, type(data).__name__, response_keys, type(page).__name__,
+                )
+                raise RuntimeError(
+                    f'TradeLocker close-trades-history response schema mismatch on page {page_no}: '
+                    f'response={type(data).__name__}, keys={response_keys}, data={type(page).__name__}'
+                )
+            for row_index, row in enumerate(page):
                 if not isinstance(row, dict) or not row.get('closeTradeId'):
-                    raise RuntimeError('TradeLocker close-trades-history row has no closeTradeId; history cannot be trusted')
+                    row_keys = sorted(str(name) for name in row.keys())[:20] if isinstance(row, dict) else []
+                    logger.error(
+                        'TRADELOCKER_CLOSE_HISTORY_ROW_INVALID account_suffix=%s page=%s row_index=%s row_type=%s row_keys=%s',
+                        str(self.account_id)[-4:], page_no, row_index, type(row).__name__, row_keys,
+                    )
+                    raise RuntimeError(
+                        f'TradeLocker close-trades-history row {row_index} on page {page_no} is missing closeTradeId '
+                        f'(row={type(row).__name__}, keys={row_keys})'
+                    )
                 key = str(row['closeTradeId'])
                 if key not in seen:
                     seen.add(key)
@@ -963,8 +1113,16 @@ class TradeLockerAdapter(BrokerAdapter):
             if since_ms is not None and page and any(int(r.get('closeMilliseconds') or 0) < int(since_ms) for r in page):
                 return {'rows': rows, 'complete': True, 'pages': page_no}
             cursor = (((data.get('links') or {}).get('next') or {}).get('params') or {}).get('lastTradeId')
-            if not page or not cursor or str(cursor) == str(params.get('lastTradeId')):
+            if not page or not cursor:
                 return {'rows': rows, 'complete': True, 'pages': page_no}
+            if str(cursor) == str(params.get('lastTradeId')):
+                logger.error(
+                    'TRADELOCKER_CLOSE_HISTORY_CURSOR_STALLED account_suffix=%s page=%s cursor_present=%s',
+                    str(self.account_id)[-4:], page_no, bool(cursor),
+                )
+                raise RuntimeError(
+                    f'TradeLocker close-trades-history pagination cursor stalled on page {page_no}; history is incomplete'
+                )
             params = {'lastTradeId': str(cursor)}
         return {'rows': rows, 'complete': False, 'pages': cap}
 

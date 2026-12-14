@@ -17,7 +17,6 @@ POSITION_STATUSES = {"OPEN", "CLOSED", "ERROR"}
 LOG_LEVELS = {"INFO", "WARNING", "ERROR"}
 ACCOUNT_POLICY_TYPES = {"STANDARD", "FUNDED"}
 FUNDED_RISK_MODES = {"DYNAMIC", "FIXED"}
-FUNDED_ATTACH_MODES = {"NEW_OR_RESET_ACCOUNT", "EXISTING_IN_PROGRESS"}
 
 
 def _upper(value: Optional[str]) -> Optional[str]:
@@ -237,8 +236,6 @@ class StrategyDeploymentCreate(LiveBaseModel):
     funded_fixed_risk_pct: Optional[Decimal] = None
     funded_safety_buffer_pct: Decimal = Decimal("0.05")
     funded_configured_max_risk_pct: Optional[Decimal] = None
-    funded_attach_mode: Optional[str] = None
-    funded_initialization_json: Optional[dict[str, Any]] = None
     capital: Optional[Decimal] = None
     risk_per_trade: Decimal = Decimal("0.01")
     rr_ratio: Decimal = Decimal("2")
@@ -288,13 +285,13 @@ class StrategyDeploymentCreate(LiveBaseModel):
             raise ValueError(f"Invalid account_policy_type. Allowed: {sorted(ACCOUNT_POLICY_TYPES)}")
         return value
 
-    @field_validator("funded_risk_mode", "funded_attach_mode")
+    @field_validator("funded_risk_mode")
     @classmethod
     def validate_funded_enums(cls, value: Optional[str], info):
         if value is None:
             return value
         value = _upper(value)
-        allowed = FUNDED_RISK_MODES if info.field_name == "funded_risk_mode" else FUNDED_ATTACH_MODES
+        allowed = FUNDED_RISK_MODES
         if value not in allowed:
             raise ValueError(f"Invalid {info.field_name}. Allowed: {sorted(allowed)}")
         return value
@@ -313,10 +310,16 @@ class StrategyDeploymentCreate(LiveBaseModel):
             raise ValueError("funded_fixed_risk_pct must be greater than 0 for FIXED funded risk")
         if self.funded_safety_buffer_pct < 0 or self.funded_safety_buffer_pct >= 1:
             raise ValueError("funded_safety_buffer_pct must be >= 0 and < 1")
-        if self.funded_configured_max_risk_pct is not None and (self.funded_configured_max_risk_pct <= 0 or self.funded_configured_max_risk_pct > Decimal("0.10")):
-            raise ValueError("funded_configured_max_risk_pct must be > 0 and <= 10% when provided")
-        if self.funded_fixed_risk_pct is not None and self.funded_fixed_risk_pct > Decimal("0.10"):
-            raise ValueError("funded_fixed_risk_pct must be <= 10%")
+        if self.funded_configured_max_risk_pct is not None and (
+            not self.funded_configured_max_risk_pct.is_finite()
+            or self.funded_configured_max_risk_pct <= 0
+            or self.funded_configured_max_risk_pct > Decimal("0.02")
+        ):
+            raise ValueError("funded_configured_max_risk_pct must be > 0 and <= 2.00% when provided")
+        if self.funded_fixed_risk_pct is not None and (
+            not self.funded_fixed_risk_pct.is_finite() or self.funded_fixed_risk_pct > Decimal("0.02")
+        ):
+            raise ValueError("funded_fixed_risk_pct must be <= 2.00%")
         return self
 
     @model_validator(mode="after")
@@ -347,8 +350,6 @@ class StrategyDeploymentUpdate(LiveBaseModel):
     funded_fixed_risk_pct: Optional[Decimal] = None
     funded_safety_buffer_pct: Optional[Decimal] = None
     funded_configured_max_risk_pct: Optional[Decimal] = None
-    funded_attach_mode: Optional[str] = None
-    funded_initialization_json: Optional[dict[str, Any]] = None
     capital: Optional[Decimal] = None
     risk_per_trade: Optional[Decimal] = None
     rr_ratio: Optional[Decimal] = None
@@ -375,7 +376,7 @@ class StrategyDeploymentUpdate(LiveBaseModel):
     upstox_order_confirmed: Optional[bool] = None
     tradingview_secret: Optional[str] = None
 
-    @field_validator("mode", "status", "account_policy_type", "funded_risk_mode", "funded_attach_mode")
+    @field_validator("mode", "status", "account_policy_type", "funded_risk_mode")
     @classmethod
     def normalize_enums(cls, value: Optional[str], info):
         if value is None:
@@ -389,8 +390,6 @@ class StrategyDeploymentUpdate(LiveBaseModel):
             allowed = ACCOUNT_POLICY_TYPES
         elif info.field_name == "funded_risk_mode":
             allowed = FUNDED_RISK_MODES
-        else:
-            allowed = FUNDED_ATTACH_MODES
         if value not in allowed:
             raise ValueError(f"Invalid {info.field_name}. Allowed: {sorted(allowed)}")
         return value
@@ -410,7 +409,7 @@ class FundedRiskTierPlanInput(LiveBaseModel):
     sort_order: int = Field(..., ge=1)
     min_account_return_pct: Optional[Decimal] = None
     max_account_return_pct: Optional[Decimal] = None
-    risk_percent: Decimal = Field(..., gt=0, le=Decimal("0.10"))
+    risk_percent: Decimal = Field(..., gt=0, le=Decimal("0.02"))
     is_active: bool = True
 
     @model_validator(mode="after")
@@ -443,10 +442,16 @@ class FundedRiskPlanUpdate(LiveBaseModel):
             raise ValueError("fixed_risk_pct must be greater than 0 for FIXED mode")
         if self.risk_mode == "DYNAMIC" and not [x for x in self.risk_tiers if x.is_active]:
             raise ValueError("At least one active risk tier is required for DYNAMIC mode")
-        if self.fixed_risk_pct is not None and self.fixed_risk_pct > Decimal("0.10"):
-            raise ValueError("fixed_risk_pct must be <= 10%")
-        if self.configured_max_risk_pct is not None and (self.configured_max_risk_pct <= 0 or self.configured_max_risk_pct > Decimal("0.10")):
-            raise ValueError("configured_max_risk_pct must be > 0 and <= 10% when provided")
+        if self.fixed_risk_pct is not None and (
+            not self.fixed_risk_pct.is_finite() or self.fixed_risk_pct > Decimal("0.02")
+        ):
+            raise ValueError("fixed_risk_pct must be <= 2.00%")
+        if self.configured_max_risk_pct is not None and (
+            not self.configured_max_risk_pct.is_finite()
+            or self.configured_max_risk_pct <= 0
+            or self.configured_max_risk_pct > Decimal("0.02")
+        ):
+            raise ValueError("configured_max_risk_pct must be > 0 and <= 2.00% when provided")
         return self
 
 
@@ -486,7 +491,7 @@ class StrategyDeploymentOut(LiveBaseModel):
     funded_safety_buffer_pct: Optional[Decimal] = None
     funded_configured_max_risk_pct: Optional[Decimal] = None
     funded_phase_number: Optional[int] = None
-    funded_attach_mode: Optional[str] = None
+    # Server-owned async broker reconciliation lifecycle; never accepted on create/update.
     funded_initialization_json: Optional[dict[str, Any]] = None
     status: str
     capital: Decimal
@@ -776,13 +781,8 @@ class RunStrategyOnceOut(LiveBaseModel):
     symbol: Optional[str] = None
 
 
-class FundedCopyFollowersUpdate(LiveBaseModel):
-    """Funded V1 Phase 5: the complete list of FUNDED follower deployments for a FUNDED source."""
-    target_deployment_ids: list[UUID] = Field(default_factory=list, max_length=20)
-
-
 class FundedFollowerSpec(LiveBaseModel):
-    """One new FUNDED follower configured from Settings (its own account, profile, phase and risk).
+    """One follower account of a FUNDED primary deployment (its own account, profile, phase and risk).
 
     DYNAMIC (default) uses the follower's own selected profile risk tiers on its own balance; FIXED
     uses funded_fixed_risk_pct, which is required only for FIXED (ignored for DYNAMIC).
@@ -790,19 +790,10 @@ class FundedFollowerSpec(LiveBaseModel):
     broker_account_id: UUID
     funded_profile_id: UUID
     funded_phase_number: Optional[int] = None
-    funded_attach_mode: str = "NEW_OR_RESET_ACCOUNT"
     funded_risk_mode: str = "DYNAMIC"
     funded_fixed_risk_pct: Optional[Decimal] = None
     funded_safety_buffer_pct: Decimal = Decimal("0.05")
     funded_configured_max_risk_pct: Optional[Decimal] = None
-
-    @field_validator("funded_attach_mode")
-    @classmethod
-    def validate_attach_mode(cls, value: str):
-        value = _upper(value)
-        if value not in FUNDED_ATTACH_MODES:
-            raise ValueError(f"Invalid funded_attach_mode. Allowed: {sorted(FUNDED_ATTACH_MODES)}")
-        return value
 
     @field_validator("funded_risk_mode", mode="before")
     @classmethod
@@ -820,7 +811,6 @@ class FundedFollowerSpec(LiveBaseModel):
         return self
 
 
-class FundedFollowersApply(LiveBaseModel):
-    """Kept existing follower deployments plus new followers to create through the normal workflow."""
-    keep_deployment_ids: list[UUID] = Field(default_factory=list, max_length=20)
-    new_followers: list[FundedFollowerSpec] = Field(default_factory=list, max_length=10)
+class FundedFollowersUpdate(LiveBaseModel):
+    """The complete follower list of a FUNDED primary deployment, saved as one unit ([] removes all)."""
+    followers: list[FundedFollowerSpec] = Field(default_factory=list, max_length=20)

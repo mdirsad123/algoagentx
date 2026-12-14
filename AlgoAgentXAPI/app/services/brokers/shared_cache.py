@@ -91,3 +91,14 @@ async def invalidate_secret(key, rejected_token):
             decoded = json.loads(_cipher().decrypt(raw.encode() if isinstance(raw, str) else raw))
             if decoded.get('token') == rejected_token:
                 await redis.eval("if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) end return 0", 1, key, raw)
+
+async def invalidate_cache(key: str) -> None:
+    """Invalidate one non-secret shared cache entry in local memory and Redis.
+
+    Used when a broker explicitly reports that cached schema metadata no longer
+    describes the response. Does not touch its lease key or unrelated account data.
+    """
+    _VALUES.pop(key, None)
+    redis = redis_manager.client
+    if redis is not None:
+        await redis.delete(key)

@@ -12,7 +12,8 @@ DAILY_DD_MODES = {"STATIC_INITIAL_BALANCE", "START_OF_DAY_BALANCE", "START_OF_DA
 MAX_DD_MODES = {"STATIC_INITIAL_BALANCE", "TRAILING_BALANCE", "TRAILING_EQUITY", "HIGH_WATER_MARK"}
 QUALIFYING_MODES = {"ANY_TRADE_DAY", "MIN_PROFIT_DAY"}
 KNOWN_CHALLENGE_TYPES = {"ONE_STEP", "TWO_STEP", "INSTANT", "CUSTOM"}
-SYSTEM_MAX_RISK = Decimal("0.10")
+SYSTEM_MAX_RISK = Decimal("0.10")  # Backtest execution limit; live profile risk is separately capped below.
+PROFILE_MAX_RISK = Decimal("0.02")
 
 
 class FundedPayoutConfig(BaseModel):
@@ -89,7 +90,7 @@ class FundedRiskTierInput(BaseModel):
     sort_order: int = Field(..., ge=1)
     min_account_return_pct: Optional[Decimal] = None
     max_account_return_pct: Optional[Decimal] = None
-    risk_percent: Decimal = Field(..., gt=0, le=SYSTEM_MAX_RISK)
+    risk_percent: Decimal = Field(..., gt=0, le=PROFILE_MAX_RISK)
     is_active: bool = True
 
     @model_validator(mode="after")
@@ -103,7 +104,7 @@ class FundedRiskTierInput(BaseModel):
 class FundedRiskDefaults(BaseModel):
     """User risk defaults saved with a profile (pre-fill runs/deployments). Not firm rules."""
     risk_mode: str = "FIXED"
-    fixed_risk_pct: Optional[Decimal] = Field(default=None, gt=0, le=SYSTEM_MAX_RISK)
+    fixed_risk_pct: Optional[Decimal] = Field(default=None, gt=0, le=PROFILE_MAX_RISK)
     safety_buffer_pct: Decimal = Field(default=Decimal("0"), ge=0, lt=1)
 
     @field_validator("risk_mode")

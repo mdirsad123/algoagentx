@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Eye, Pause, Play, Plus, ShieldAlert, ShieldCheck, Square, Trash2, Zap } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -79,6 +79,9 @@ export default function LiveTradingPage() {
   const router = useRouter();
   const [deployments, setDeployments] = useState<StrategyDeployment[]>([]);
   const [summaries, setSummaries] = useState<Record<string, LiveDeploymentSummary>>({});
+  const [summaryErrors, setSummaryErrors] = useState<Record<string, string>>({});
+  const [summariesLoading, setSummariesLoading] = useState(true);
+  const loadGenerationRef = useRef(0);
   const [strategies, setStrategies] = useState<StrategyCatalogItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -90,30 +93,66 @@ export default function LiveTradingPage() {
   const strategyName = (id: string) => strategies.find((s) => s.id === id)?.name || summaries[id]?.deployment?.strategy_name || id;
 
   const load = async () => {
+    const generation = ++loadGenerationRef.current;
     try {
       setLoading(true);
+      setSummariesLoading(true);
+      setSummaryErrors({});
       const [deploymentRows, strategyRows, access] = await Promise.all([
         liveTradingApi.listDeployments(),
         liveTradingApi.listStrategies(),
         liveTradingApi.getLiveAccessStatus().catch(() => null),
       ]);
+      if (generation !== loadGenerationRef.current) return;
       if (access) setAccessStatus(access);
       setDeployments(deploymentRows);
       setStrategies(strategyRows);
-      const pairs = await Promise.all(
-        deploymentRows.map(async (d) => {
-          try {
-            return [d.id, await liveTradingApi.getDeploymentSummary(d.id, { refreshBroker: false })] as const;
-          } catch {
-            return [d.id, null] as const;
-          }
-        }),
-      );
-      setSummaries(Object.fromEntries(pairs.filter(([, value]) => value)) as Record<string, LiveDeploymentSummary>);
-    } catch (error: any) {
-      showToast(errorMessage(error, "Failed to load live trading dashboard"), "error");
-    } finally {
+      const validIds = new Set(deploymentRows.map((row) => row.id));
+      setSummaries((current) => Object.fromEntries(Object.entries(current).filter(([id]) => validIds.has(id))));
       setLoading(false);
+      if (deploymentRows.length === 0) {
+        setSummaries({});
+        setSummariesLoading(false);
+        return;
+      }
+
+      // Summary endpoints are intentionally non-blocking for the deployment list.
+      // Limit fan-out to three requests so a large account does not stampede the API/DB.
+      void (async () => {
+        const failures: Record<string, string> = {};
+        for (let index = 0; index < deploymentRows.length; index += 3) {
+          if (generation !== loadGenerationRef.current) return;
+          const batch = deploymentRows.slice(index, index + 3);
+          const pairs = await Promise.all(batch.map(async (deployment) => {
+            try {
+              const value = await liveTradingApi.getDeploymentSummary(deployment.id, { refreshBroker: false });
+              return [deployment.id, value, null] as const;
+            } catch (error: any) {
+              return [deployment.id, null, errorMessage(error, "Summary unavailable")] as const;
+            }
+          }));
+          if (generation !== loadGenerationRef.current) return;
+          setSummaries((current) => {
+            const next = { ...current };
+            for (const [id, value] of pairs) {
+              if (value) next[id] = value;
+            }
+            return next;
+          });
+          for (const [id, value, error] of pairs) {
+            if (value) delete failures[id];
+            else failures[id] = error || "Summary unavailable";
+          }
+          setSummaryErrors({ ...failures });
+        }
+        if (generation === loadGenerationRef.current) setSummariesLoading(false);
+      })();
+    } catch (error: any) {
+      if (generation === loadGenerationRef.current) {
+        showToast(errorMessage(error, "Failed to load live trading dashboard"), "error");
+        setLoading(false);
+        setSummariesLoading(false);
+      }
     }
   };
 
@@ -171,15 +210,17 @@ export default function LiveTradingPage() {
 
   const summary = useMemo(() => {
     const rows = Object.values(summaries);
+    const complete = !summariesLoading && rows.length === deployments.length && Object.keys(summaryErrors).length === 0;
     return {
+      complete,
       running: deployments.filter((d) => d.status === "RUNNING").length,
-      openPositions: rows.reduce((sum, s) => sum + Number(s.metrics?.open_positions || 0), 0),
-      todayPnl: rows.reduce((sum, s) => sum + Number(s.metrics?.today_pnl || 0), 0),
+      openPositions: complete ? rows.reduce((sum, s) => sum + Number(s.metrics?.open_positions ?? 0), 0) : null,
+      todayPnl: complete && rows.every((s) => todayPnlAvailable(s.metrics as any)) ? rows.reduce((sum, s) => sum + Number(s.metrics?.today_pnl ?? 0), 0) : null,
       currency: rows.find((s) => s.metrics?.currency)?.metrics?.currency || "USD",
-      todaySignals: rows.reduce((sum, s) => sum + Number(s.metrics?.signals_today || 0), 0),
-      todayOrders: rows.reduce((sum, s) => sum + Number(s.metrics?.orders_today || 0), 0),
+      todaySignals: complete ? rows.reduce((sum, s) => sum + Number(s.metrics?.signals_today ?? 0), 0) : null,
+      todayOrders: complete ? rows.reduce((sum, s) => sum + Number(s.metrics?.orders_today ?? 0), 0) : null,
     };
-  }, [deployments, summaries]);
+  }, [deployments, summaries, summariesLoading, summaryErrors]);
 
   return (
     <PageShell>
@@ -212,12 +253,13 @@ export default function LiveTradingPage() {
 
       <div className="mb-6 grid grid-cols-1 gap-4 md:grid-cols-5">
         <GlassCard className="p-5"><p className="text-sm text-purple-200">Running deployments</p><p className="mt-2 text-3xl font-bold text-emerald-300">{summary.running}</p></GlassCard>
-        <GlassCard className="p-5"><p className="text-sm text-purple-200">Open positions</p><p className="mt-2 text-3xl font-bold text-white">{summary.openPositions}</p></GlassCard>
-        <GlassCard className="p-5"><p className="text-sm text-purple-200">Today PnL</p><p className="mt-2 text-3xl font-bold text-white">{formatMoney(summary.todayPnl, summary.currency)}</p></GlassCard>
-        <GlassCard className="p-5"><p className="text-sm text-purple-200">Signals today</p><p className="mt-2 text-3xl font-bold text-white">{summary.todaySignals}</p></GlassCard>
-        <GlassCard className="p-5"><p className="text-sm text-purple-200">Orders today</p><p className="mt-2 text-3xl font-bold text-white">{summary.todayOrders}</p></GlassCard>
+        <GlassCard className="p-5"><p className="text-sm text-purple-200">Open positions</p><p className="mt-2 text-3xl font-bold text-white">{summary.openPositions === null ? (summariesLoading ? "Loading…" : "Unavailable") : summary.openPositions}</p></GlassCard>
+        <GlassCard className="p-5"><p className="text-sm text-purple-200">Today PnL</p><p className="mt-2 text-3xl font-bold text-white">{summary.todayPnl === null ? (summariesLoading ? "Loading…" : "Unavailable") : formatMoney(summary.todayPnl, summary.currency)}</p></GlassCard>
+        <GlassCard className="p-5"><p className="text-sm text-purple-200">Signals today</p><p className="mt-2 text-3xl font-bold text-white">{summary.todaySignals === null ? (summariesLoading ? "Loading…" : "Unavailable") : summary.todaySignals}</p></GlassCard>
+        <GlassCard className="p-5"><p className="text-sm text-purple-200">Orders today</p><p className="mt-2 text-3xl font-bold text-white">{summary.todayOrders === null ? (summariesLoading ? "Loading…" : "Unavailable") : summary.todayOrders}</p></GlassCard>
       </div>
 
+      {!loading && Object.keys(summaryErrors).length > 0 && <GlassCard className="mb-4 border border-amber-300/20 p-4 text-sm text-amber-100" hoverEffect={false}>{Object.keys(summaryErrors).length} deployment summary request(s) are unavailable. Detail pages and broker reconciliation remain available; dashboard totals are not treated as zero while data is incomplete.</GlassCard>}
       {loading ? <GlassCard className="p-6 text-purple-100">Loading live deployments...</GlassCard> : deployments.length === 0 ? <EmptyState title="No deployments yet" description="Create your first DEMO or approved LIVE broker deployment from a published strategy." action={accessStatus?.allowed === false ? <Button onClick={() => setShowSubscribeModal(true)} className="gap-2"><Zap className="h-4 w-4" />Create Deployment</Button> : <Link href="/live-trading/new"><Button className="gap-2"><Zap className="h-4 w-4" />Create Deployment</Button></Link>} /> : (
         <div className="space-y-4">
           <div className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-white/10 bg-white/5 p-1.5" aria-label="Deployment account policy filters">

@@ -9,7 +9,7 @@ TradeLocker /state reports the broker's own day P&L: todayNet == todayGross - to
 fees already included once; the balance moves by todayNet). For the current rule day:
 
     broker_day_start_balance = verified balance - todayNet
-    broker floor            = calculate_daily_floor(mode, start = broker_day_start_balance)
+    broker floor            = live_daily_floor(mode, start = broker_day_start_balance)
     entry floor             = max(observed rule-day floor, broker floor)      # stricter only
     remaining (for entry)   = verified equity - entry floor                    # floating P&L inside equity
 
@@ -17,6 +17,8 @@ This is used ONLY to size/authorize new risk. Breach detection and protection ke
 rule-day floor: the broker's day boundary is not proven to equal the profile's reset time, and a
 stricter floor there could force-close positions on a false breach. If the broker day starts before
 the rule reset, entry capacity can only be smaller (never larger) until the broker day rolls.
+A rule with one fixed reference per day (HIGHER_OF_BALANCE_EQUITY) uses only that reference: it was
+verified against broker history for the firm's own reset, and the broker's day P&L never replaces it.
 Nothing here writes; nothing here is used by STANDARD deployments.
 """
 from __future__ import annotations
@@ -27,8 +29,8 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ...core.config import settings
-from ..funded_backtest.rule_engine import calculate_daily_floor
 from .account_snapshot_service import snapshot_from_metadata
+from .funded_daily_rule import HIGHER_OF_BALANCE_EQUITY, live_daily_floor
 
 BROKER_DAY_SOURCE = "BROKER_DAY_NET_PNL"
 
@@ -114,11 +116,11 @@ def entry_daily_floor(*, mode: Any, initial_balance: Any, drawdown_pct: Any, obs
     """(floor used for NEW entries, source). Never lower than the observed rule-day floor."""
     if observed_floor is None:
         return None, "UNINITIALIZED"
-    if not broker_baseline or mode is None or drawdown_pct is None:
+    if not broker_baseline or mode is None or drawdown_pct is None or str(mode).upper() == HIGHER_OF_BALANCE_EQUITY:
         return observed_floor, "OBSERVED_RULE_DAY_BASELINE"
     start = broker_baseline["start_balance"]
-    broker_floor = calculate_daily_floor(mode, initial_balance=initial_balance, start_balance=start,
-                                         start_equity=start, drawdown_pct=drawdown_pct)
+    broker_floor = live_daily_floor(mode, initial_balance=initial_balance, start_balance=start,
+                                    start_equity=start, drawdown_pct=drawdown_pct)
     if broker_floor > observed_floor:
         return broker_floor, BROKER_DAY_SOURCE
     return observed_floor, "OBSERVED_RULE_DAY_BASELINE"
@@ -133,6 +135,8 @@ def daily_capacity_breakdown(*, mode: Any, initial_balance: Any, drawdown_pct: A
     eq = _dec(equity)
     initial, pct = _dec(initial_balance), _dec(drawdown_pct)
     allowance = initial * pct if initial is not None and pct is not None and str(mode).upper() == "STATIC_INITIAL_BALANCE" else None
+    if floor is not None and pct is not None and str(mode).upper() == HIGHER_OF_BALANCE_EQUITY:
+        allowance = floor / (Decimal("1") - pct) - floor   # % of the day's reference
     start = None if floor is None or allowance is None else floor + allowance
     remaining = None if floor is None or eq is None else max(Decimal("0"), eq - floor)
     buffer = _dec(safety_buffer_pct) or Decimal("0")
@@ -150,7 +154,7 @@ async def funded_daily_views(db, rows, *, now: datetime | None = None) -> dict[s
     """Read-only funded rule-day view per broker account that has a funded account state."""
     from sqlalchemy import select
     from ...db.models import FundedBrokerAccountState
-    from .funded_account_state_service import daily_floor_of
+    from .funded_account_state_service import daily_floor_of, daily_mode_of
     now = now or datetime.now(timezone.utc)
     by_id = {str(r.id): r for r in rows}
     if not by_id:
@@ -178,11 +182,10 @@ async def funded_daily_views(db, rows, *, now: datetime | None = None) -> dict[s
         equity = (baseline or {}).get("equity") or _dec(st.last_verified_equity)
         if observed is None and baseline:
             # Observed baseline not captured yet for this rule day: show the broker-anchored floor only.
-            from ..funded_backtest.rule_engine import calculate_daily_floor
-            observed = calculate_daily_floor(rules.get("daily_drawdown_mode"), initial_balance=st.initial_account_size,
-                                             start_balance=baseline["start_balance"], start_equity=baseline["start_balance"],
-                                             drawdown_pct=rules.get("daily_drawdown_pct"))
-        view = daily_capacity_breakdown(mode=rules.get("daily_drawdown_mode"), initial_balance=st.initial_account_size,
+            observed = live_daily_floor(daily_mode_of(st), initial_balance=st.initial_account_size,
+                                        start_balance=baseline["start_balance"], start_equity=baseline["start_balance"],
+                                        drawdown_pct=rules.get("daily_drawdown_pct"))
+        view = daily_capacity_breakdown(mode=daily_mode_of(st), initial_balance=st.initial_account_size,
                                         drawdown_pct=rules.get("daily_drawdown_pct"), equity=equity,
                                         observed_floor=observed, broker_baseline=baseline)
         view.update({

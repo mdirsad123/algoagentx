@@ -20,7 +20,8 @@ def test_phase6_migration_is_single_head_and_follows_phase5():
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory.from_config(Config(str(API_ROOT / "alembic.ini")))
-    assert script.get_heads() == [REVISION]
+    heads = script.get_heads()
+    assert len(heads) == 1 and REVISION in {r.revision for r in script.iterate_revisions(heads[0], "base")}
     assert script.get_revision(REVISION).down_revision == PARENT
 
 

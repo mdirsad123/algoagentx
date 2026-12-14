@@ -15,8 +15,8 @@ from sqlalchemy import select, or_, update, func
 
 from ...core.config import settings
 from ...core.redis_manager import redis_manager
-from ...db.models import BrokerAccount, StrategyDeployment, LiveOrder, LivePosition, LiveSignal, LiveTradeLog
-from ..brokers.request_context import broker_read_context
+from ...db.models import BrokerAccount, FundedCopyFollower, FundedRiskReservation, StrategyDeployment, LiveOrder, LivePosition, LiveSignal, LiveTradeLog
+from ..brokers.request_context import broker_read_context, sync_read_memo
 from ...db.session import async_session
 from ..brokers.factory import get_broker_code
 from .broker_sync_service import (
@@ -70,7 +70,9 @@ class LiveReconcileWorker:
             return False
         return True
 
-    async def _tradelocker_poll_due(self, account_id, *, urgent: bool = False) -> bool:
+    async def _tradelocker_poll_due(self, account_id, *, urgent: bool = False, role: str = '') -> bool:
+        # `role` gives the follower sync its own slot. An account can be one deployment's primary and another's
+        # follower; with one shared slot the primary sync took it every time and the follower never synced.
         # Pending orders / open positions require more frequent reconciliation.
         # Idle accounts should not repeatedly use broker reads every minute.
         env_name = 'TRADELOCKER_BACKGROUND_ACTIVE_SYNC_SECONDS' if urgent else 'TRADELOCKER_BACKGROUND_IDLE_SYNC_SECONDS'
@@ -79,7 +81,7 @@ class LiveReconcileWorker:
             cadence = max(30, min(600, int(__import__('os').getenv(env_name, str(default)))))
         except (ValueError, TypeError):
             cadence = default
-        key = f'tradelocker:background-sync:{account_id}'
+        key = f'tradelocker:background-sync:{account_id}' + (f':{role}' if role else '')
         redis = redis_manager.client
         if redis is not None:
             # Shared broker cooldowns must block background polling, otherwise
@@ -97,6 +99,14 @@ class LiveReconcileWorker:
 
     async def _tradelocker_sync_failed(self, account_id, exc: Exception) -> None:
         key = str(account_id)
+        text = str(exc).lower()
+        if '429' in text or 'cooldown' in text or 'request pacing' in text or 'deferred' in text:
+            # The shared cooldown already paused everyone. Growing this account's own pause to 10 minutes
+            # only left its closed positions and fills unrecorded.
+            if redis_manager.client is not None:
+                await redis_manager.client.delete(f'tradelocker:background-sync:{key}',
+                                                  f'tradelocker:background-sync:{key}:follower')
+            return
         failures = min(5, self._tl_error_count.get(key, 0) + 1)
         self._tl_error_count[key] = failures
         backoff = min(600, 30 * (2 ** failures))
@@ -161,6 +171,7 @@ class LiveReconcileWorker:
         funded_protection_task = asyncio.create_task(self._funded_protection_loop())
         # Funded copy follower dispatch retry/recovery (each follower independent; never blind resend).
         funded_copy_task = asyncio.create_task(self._funded_copy_loop())
+        funded_initialization_task = asyncio.create_task(self._funded_initialization_loop())
         try:
             while not self._stop.is_set():
                 try:
@@ -189,9 +200,10 @@ class LiveReconcileWorker:
             funded_state_task.cancel()
             funded_protection_task.cancel()
             funded_copy_task.cancel()
+            funded_initialization_task.cancel()
             health_task.cancel()
             await asyncio.gather(health_task, snapshot_task, funded_state_task, funded_protection_task,
-                                 funded_copy_task, return_exceptions=True)
+                                 funded_copy_task, funded_initialization_task, return_exceptions=True)
 
     async def _funded_account_state_loop(self) -> None:
         if not bool(getattr(settings, 'funded_account_state_events_enabled', True)):
@@ -212,15 +224,21 @@ class LiveReconcileWorker:
         from .funded_copy_service import dispatch_loop
         await dispatch_loop(async_session, self._stop, owner=str(self.worker_id))
 
+    async def _funded_initialization_loop(self) -> None:
+        # Account/profile initialization is deliberately isolated from the candle,
+        # strategy and order workers. A broker-history outage cannot interrupt them.
+        from .funded_initialization_worker import initialization_loop
+        await initialization_loop(self._stop, interval_seconds=15)
+
     async def _account_snapshot_loop(self) -> None:
         """Timestamped TradeLocker balance/equity/PnL snapshot (MT5 uses its agent heartbeat)."""
-        from .account_snapshot_service import refresh_tradelocker_snapshots
+        from .account_snapshot_service import refresh_account_snapshots
         while not self._stop.is_set():
             interval = max(15, int(getattr(settings, 'live_account_snapshot_interval_seconds', 60)))
             if bool(getattr(settings, 'live_account_snapshot_enabled', True)):
                 try:
                     started = time.monotonic()
-                    stats = await refresh_tradelocker_snapshots(
+                    stats = await refresh_account_snapshots(
                         async_session, redis_manager.client, interval_seconds=interval)
                     self._last_result = {**self._last_result, 'account_snapshot': {
                         **stats, 'duration_s': round(time.monotonic() - started, 3),
@@ -318,6 +336,7 @@ class LiveReconcileWorker:
             asyncio.create_task(self._sync_one(deployment_id, get_broker_code(broker), broker.id))
             for deployment_id, broker in rows
         ]
+        tasks.append(asyncio.create_task(self._sync_funded_followers()))
         results = await asyncio.gather(*tasks, return_exceptions=True)
         errors = [str(result) for result in results if isinstance(result, Exception)]
         self._last_error = errors[-1] if errors else None
@@ -327,8 +346,81 @@ class LiveReconcileWorker:
             "errors": errors[:20],
         }
 
+    async def _sync_funded_followers(self) -> int:
+        """Keep every funded follower account with an open position or working order reconciled.
+
+        Independent of the primary: a stopped or breached primary must not freeze the followers' broker
+        truth. Idle followers are skipped; every entry refreshes its account first. One account's
+        failure never affects another.
+        """
+        from .funded_copy_service import WORKING_ORDER_STATUSES, copy_schema_ready
+        async with async_session() as db:
+            if not await copy_schema_ready(db):
+                return 0
+            def exposed(model, statuses):
+                return select(model.id).where(
+                    model.deployment_id == FundedCopyFollower.source_deployment_id,
+                    model.broker_account_id == FundedCopyFollower.broker_account_id,
+                    model.status.in_(statuses)).exists()
+            rows = (await db.execute(
+                select(FundedCopyFollower.id, FundedCopyFollower.broker_account_id)
+                .join(BrokerAccount, BrokerAccount.id == FundedCopyFollower.broker_account_id)
+                .where(BrokerAccount.status == 'CONNECTED',
+                       or_(exposed(LivePosition, ('OPEN',)), exposed(LiveOrder, WORKING_ORDER_STATUSES),
+                           exposed(FundedRiskReservation, ('RESERVED', 'UNKNOWN')))))).all()
+        # One account can follow two primaries; its syncs run one after the other.
+        by_account: dict[str, list] = {}
+        for follower_id, account_id in rows:
+            by_account.setdefault(str(account_id), []).append(follower_id)
+        results = await asyncio.gather(*(self._sync_funded_follower_account(a, ids) for a, ids in by_account.items()))
+        return sum(results)
+
+    async def _sync_funded_follower_account(self, account_id: str, follower_ids: list) -> int:
+        from .broker_sync_service import sync_funded_follower_broker_state
+        from .deployment_lock import account_execution_lock
+        from .funded_follower_setup import follower_target
+        synced = 0
+        async with self._semaphore:
+            try:
+                if not await self._tradelocker_poll_due(account_id, urgent=True, role='follower'):
+                    return 0
+                async with async_session() as db:
+                    # An execution on this account refreshes it anyway: never compete with it.
+                    async with account_execution_lock(db, account_id, wait_seconds=0) as held:
+                        if not held:
+                            return 0
+                        memo = sync_read_memo.set({})  # the same account: read the broker once for all its roles
+                        try:
+                            for follower_id in follower_ids:
+                                follower = await db.get(FundedCopyFollower, follower_id)
+                                source = await db.get(StrategyDeployment, follower.source_deployment_id) if follower else None
+                                if source is None:
+                                    continue
+                                await sync_funded_follower_broker_state(db, follower_target(source, follower))
+                                synced += 1
+                        finally:
+                            sync_read_memo.reset(memo)
+                await self._tradelocker_sync_succeeded(account_id)
+            except Exception as exc:
+                await self._tradelocker_sync_failed(account_id, exc)
+                logger.warning('Funded follower reconcile failed account_suffix=%s type=%s', account_id[-4:], type(exc).__name__)
+        return synced
+
     async def _sync_one(self, deployment_id: Any, broker_code: str, primary_account_id: Any = None) -> dict[str, Any]:
         async with self._semaphore:
+            # 0) A new funded rule day is reconciled before the sync evaluates the guard, so the
+            # daily reset does not pause a healthy deployment. No lock is held here. Any failure
+            # falls through to the normal sync, where the unchanged guard still blocks entries.
+            if broker_code == 'TRADELOCKER' and primary_account_id is not None:
+                try:
+                    from .funded_initialization_worker import reconcile_daily_before_sync
+                    if await reconcile_daily_before_sync(primary_account_id) == 'IN_PROGRESS':
+                        return {'success': True, 'deployment_id': str(deployment_id), 'synced': False,
+                                'skipped': 'FUNDED_DAILY_RECONCILIATION_IN_PROGRESS'}
+                except Exception as exc:
+                    logger.warning('FUNDED_DAILY_BEFORE_SYNC_FAILED deployment=%s type=%s',
+                                   deployment_id, type(exc).__name__)
+
             # 1) Primary account keeps the existing reconciliation path.
             async with async_session() as db:
                 if not await try_deployment_xact_lock(db, deployment_id):
@@ -401,9 +493,13 @@ class LiveReconcileWorker:
                 )
                 raw_ids = list(getattr(deployment, "copy_broker_account_ids", None) or []) if copy_enabled else []
                 # Disabling/deselecting future copies must not abandon existing
-                # copy exposure or uncertain acknowledgements.
-                for model, statuses in ((LivePosition, ('OPEN',)),
-                                        (LiveOrder, ('PENDING', 'SUBMITTED', 'PLACED', 'ACCEPTED', 'PENDING_DEMO'))):
+                # copy exposure or uncertain acknowledgements. Funded follower accounts
+                # need their own funded refresh: see _sync_funded_followers.
+                funded = str(getattr(deployment, "account_policy_type", "STANDARD") or "STANDARD").upper() == "FUNDED"
+                exposure = () if funded else (
+                    (LivePosition, ('OPEN',)),
+                    (LiveOrder, ('PENDING', 'SUBMITTED', 'PLACED', 'ACCEPTED', 'PENDING_DEMO')))
+                for model, statuses in exposure:
                     active_ids = (await db.execute(select(model.broker_account_id).where(
                         model.deployment_id == deployment.id, model.status.in_(statuses),
                         model.broker_account_id.is_not(None)).distinct())).scalars().all()

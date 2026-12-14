@@ -610,7 +610,7 @@ export default function LiveDeploymentSettingsPage() {
   const saveFundedRiskPlan = async () => {
     if (!isFunded) return;
     if (fundedRiskLocked) { showToast("Pause/stop the deployment and close all positions before changing funded risk policy.", "error"); return; }
-    if (fundedRiskMode === "FIXED" && (fundedFixedRiskPct <= 0 || fundedFixedRiskPct > 0.10)) { showToast("Fixed funded risk must be greater than 0% and not more than 10%.", "error"); return; }
+    if (fundedRiskMode === "FIXED" && (fundedFixedRiskPct <= 0 || fundedFixedRiskPct > 0.02)) { showToast("Fixed funded risk must be greater than 0% and not more than 2.00%.", "error"); return; }
     try {
       setFundedSaving(true);
       const updated = await liveTradingApi.updateFundedRiskPlan(deploymentId, {
@@ -656,9 +656,9 @@ export default function LiveDeploymentSettingsPage() {
               <div><h3 className="font-black text-white">Funded Risk Settings</h3>{fundedRiskLocked && <p className="mt-2 text-xs text-amber-100">Risk plan locked: stop/pause the deployment and close all positions before editing.</p>}</div>
               <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-3">
                 <FieldShell label="Funded Risk Mode"><SelectBox disabled={fundedRiskLocked} value={fundedRiskMode} onChange={(e) => setFundedRiskMode(e.target.value === "FIXED" ? "FIXED" : "DYNAMIC")}><option value="DYNAMIC">Dynamic Risk Ladder</option><option value="FIXED">Fixed Risk</option></SelectBox></FieldShell>
-                {fundedRiskMode === "FIXED" && <FieldShell label="Fixed Risk %"><InputBox disabled={fundedRiskLocked} type="number" min="0.01" max="10" step="0.01" value={fundedFixedRiskPct * 100} onChange={(e) => setFundedFixedRiskPct(Number(e.target.value || 0) / 100)} /></FieldShell>}
+                {fundedRiskMode === "FIXED" && <FieldShell label="Fixed Risk %"><InputBox disabled={fundedRiskLocked} type="number" min="0.01" max="2" step="0.01" value={fundedFixedRiskPct * 100} onChange={(e) => setFundedFixedRiskPct(Number(e.target.value || 0) / 100)} /></FieldShell>}
                 <FieldShell label="Safety Buffer %"><InputBox disabled={fundedRiskLocked} type="number" min="0" max="99" step="0.1" value={fundedSafetyBufferPct * 100} onChange={(e) => setFundedSafetyBufferPct(Number(e.target.value || 0) / 100)} /></FieldShell>
-                <FieldShell label="Configured Max Risk %"><InputBox disabled={fundedRiskLocked} type="number" min="0" max="10" step="0.01" value={fundedConfiguredMaxRiskPct == null ? "" : fundedConfiguredMaxRiskPct * 100} onChange={(e) => setFundedConfiguredMaxRiskPct(e.target.value === "" ? null : Number(e.target.value) / 100)} /></FieldShell>
+                <FieldShell label="Configured Max Risk %"><InputBox disabled={fundedRiskLocked} type="number" min="0" max="2" step="0.01" value={fundedConfiguredMaxRiskPct == null ? "" : fundedConfiguredMaxRiskPct * 100} onChange={(e) => setFundedConfiguredMaxRiskPct(e.target.value === "" ? null : Number(e.target.value) / 100)} /></FieldShell>
               </div>
               {fundedRiskMode === "DYNAMIC" && <div className="mt-5 space-y-3">
                 <p className="text-xs font-bold uppercase tracking-wide text-emerald-100">Deployment Risk Ladder</p>
@@ -666,7 +666,7 @@ export default function LiveDeploymentSettingsPage() {
                   <InputBox disabled={fundedRiskLocked} value={tier.name} onChange={(e) => setFundedTiers((rows) => rows.map((row, i) => i === index ? { ...row, name: e.target.value } : row))} />
                   <InputBox disabled={fundedRiskLocked} type="number" step="0.01" placeholder="Min return % / blank" value={tier.min_account_return_pct == null ? "" : Number(tier.min_account_return_pct) * 100} onChange={(e) => setFundedTiers((rows) => rows.map((row, i) => i === index ? { ...row, min_account_return_pct: e.target.value === "" ? null : Number(e.target.value) / 100 } : row))} />
                   <InputBox disabled={fundedRiskLocked} type="number" step="0.01" placeholder="Max return % / blank" value={tier.max_account_return_pct == null ? "" : Number(tier.max_account_return_pct) * 100} onChange={(e) => setFundedTiers((rows) => rows.map((row, i) => i === index ? { ...row, max_account_return_pct: e.target.value === "" ? null : Number(e.target.value) / 100 } : row))} />
-                  <InputBox disabled={fundedRiskLocked} type="number" step="0.01" min="0.01" max="10" value={Number(tier.risk_percent) * 100} onChange={(e) => setFundedTiers((rows) => rows.map((row, i) => i === index ? { ...row, risk_percent: Number(e.target.value || 0) / 100 } : row))} />
+                  <InputBox disabled={fundedRiskLocked} type="number" step="0.01" min="0.01" max="2" value={Number(tier.risk_percent) * 100} onChange={(e) => setFundedTiers((rows) => rows.map((row, i) => i === index ? { ...row, risk_percent: Number(e.target.value || 0) / 100 } : row))} />
                   <label className="flex items-center gap-2 text-xs text-purple-100"><input disabled={fundedRiskLocked} type="checkbox" checked={tier.is_active} onChange={(e) => setFundedTiers((rows) => rows.map((row, i) => i === index ? { ...row, is_active: e.target.checked } : row))} />Active · Tier {index + 1}</label>
                 </div>)}
                 <p className="text-xs text-purple-200">Columns: name · min account return % · max account return % · risk % · active. Blank first min and blank last max are preserved as open bounds.</p>

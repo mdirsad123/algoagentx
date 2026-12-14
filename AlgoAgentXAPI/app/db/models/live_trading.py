@@ -705,33 +705,50 @@ FUNDED_COPY_OPEN_DISPATCH = ("PENDING", "RUNNING", "RETRY")
 
 
 class FundedCopyFollower(Base):
-    """Explicit source FUNDED deployment -> follower FUNDED deployment mapping.
+    """One follower broker account of a FUNDED primary deployment, with its own funded risk setup.
 
+    A follower is configuration only: it never has a StrategyDeployment, runner or signal engine of
+    its own. Column names match StrategyDeployment's funded_* columns on purpose, so the same funded
+    guard/account-state code reads either. Account money state lives only in FundedBrokerAccountState.
     Separate from StrategyDeployment.copy_broker_account_ids (Standard copy trading, unchanged).
-    A follower executes with its OWN deployment, broker account, profile/phase, risk and budget.
-    One leader per follower (no ambiguous double copying) and no chains (a follower is never a source).
     """
     __tablename__ = "funded_copy_followers"
     __table_args__ = (
+        UniqueConstraint("source_deployment_id", "broker_account_id", name="uq_funded_copy_followers_source_account"),
         UniqueConstraint("source_deployment_id", "target_deployment_id", name="uq_funded_copy_followers_pair"),
         UniqueConstraint("target_deployment_id", name="uq_funded_copy_followers_target"),
         Index("idx_funded_copy_followers_source", "source_deployment_id", "enabled"),
+        Index("idx_funded_copy_followers_account", "broker_account_id", "enabled"),
+        CheckConstraint("funded_risk_mode IN ('DYNAMIC', 'FIXED')", name="ck_funded_copy_followers_risk_mode"),
         CheckConstraint("source_deployment_id <> target_deployment_id", name="ck_funded_copy_followers_not_self"),
     )
 
     id = Column(PG_UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
     user_id = Column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     source_deployment_id = Column(PG_UUID(as_uuid=True), ForeignKey("strategy_deployments.id", ondelete="CASCADE"), nullable=False)
-    target_deployment_id = Column(PG_UUID(as_uuid=True), ForeignKey("strategy_deployments.id", ondelete="CASCADE"), nullable=False)
+    broker_account_id = Column(PG_UUID(as_uuid=True), ForeignKey("broker_accounts.id", ondelete="CASCADE"), nullable=False)
+    funded_profile_id = Column(PG_UUID(as_uuid=True), ForeignKey("funded_account_profiles.id", ondelete="RESTRICT"), nullable=False)
+    funded_phase_number = Column(Integer, nullable=True)
+    funded_profile_snapshot = Column(JSONB, nullable=True)
+    funded_risk_plan_snapshot = Column(JSONB, nullable=True)
+    funded_risk_mode = Column(String(20), nullable=False, server_default="DYNAMIC")
+    funded_fixed_risk_pct = Column(Numeric(18, 10), nullable=True)
+    funded_safety_buffer_pct = Column(Numeric(18, 10), nullable=False, server_default="0.05")
+    funded_configured_max_risk_pct = Column(Numeric(18, 10), nullable=True)
+    funded_initialization_json = Column(JSONB, nullable=True)
+    # Follower deployment created by the retired cloning workflow (reference only, never executed).
+    target_deployment_id = Column(PG_UUID(as_uuid=True), ForeignKey("strategy_deployments.id", ondelete="SET NULL"), nullable=True)
     enabled = Column(Boolean, nullable=False, server_default="true")
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
 
 class FundedCopyDispatch(Base):
-    """Durable per-signal / per-follower dispatch record (survives worker restarts)."""
+    """Durable per-signal / per-follower-account dispatch record (survives worker restarts)."""
     __tablename__ = "funded_copy_dispatches"
     __table_args__ = (
+        UniqueConstraint("source_deployment_id", "signal_id", "target_broker_account_id",
+                         name="uq_funded_copy_dispatches_source_signal_account"),
         UniqueConstraint("signal_id", "target_deployment_id", name="uq_funded_copy_dispatches_signal_target"),
         Index("idx_funded_copy_dispatches_due", "status", "next_attempt_at"),
         Index("idx_funded_copy_dispatches_target", "target_deployment_id", "created_at"),
@@ -746,7 +763,7 @@ class FundedCopyDispatch(Base):
     user_id = Column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     signal_id = Column(PG_UUID(as_uuid=True), ForeignKey("live_signals.id", ondelete="CASCADE"), nullable=False)
     source_deployment_id = Column(PG_UUID(as_uuid=True), ForeignKey("strategy_deployments.id", ondelete="CASCADE"), nullable=False)
-    target_deployment_id = Column(PG_UUID(as_uuid=True), ForeignKey("strategy_deployments.id", ondelete="CASCADE"), nullable=False)
+    target_deployment_id = Column(PG_UUID(as_uuid=True), ForeignKey("strategy_deployments.id", ondelete="SET NULL"), nullable=True)  # legacy rows only
     target_broker_account_id = Column(PG_UUID(as_uuid=True), nullable=True)
     signal_type = Column(String(10), nullable=False)
     status = Column(String(20), nullable=False, server_default="PENDING")

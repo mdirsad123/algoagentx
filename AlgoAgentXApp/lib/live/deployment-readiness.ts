@@ -27,8 +27,9 @@ export function brokerFinancialsOf(broker?: BrokerAccount | null) {
 export function readinessKeyOf(form: Record<string, any>): string {
   return JSON.stringify({
     b: form.broker_account_id, m: form.mode, p: form.account_policy_type, s: form.strategy_id, i: form.instrument,
-    fp: form.funded_profile_id, ph: form.funded_phase_number, am: form.funded_attach_mode, ij: form.funded_initialization_json,
+    fp: form.funded_profile_id, ph: form.funded_phase_number,
     rm: form.funded_risk_mode, fr: form.funded_fixed_risk_pct, sb: form.funded_safety_buffer_pct, mr: form.funded_configured_max_risk_pct,
+    rt: form.funded_risk_tiers || [],
   });
 }
 

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import logging
 import os
 import time
 import hashlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 from types import SimpleNamespace
@@ -25,7 +26,10 @@ from ...db.models import (
     StrategyDeployment,
 )
 from ..brokers.factory import get_broker_adapter, get_broker_code
+from ..brokers.request_context import order_request_context, sync_read_memo
 from .trading_safety import get_platform_trading_settings
+
+logger = logging.getLogger(__name__)
 
 
 def _dec(value: Any, default: str = "0") -> Decimal:
@@ -86,9 +90,9 @@ def _normalize_order_status(value: object) -> str:
     v = str(value or "").strip().lower()
     if v in {"complete", "completed", "filled", "fill", "executed"}:
         return "FILLED"
-    if v in {"cancelled", "canceled"}:
+    if v in {"cancelled", "canceled", "expired", "removed"}:
         return "CANCELLED"
-    if v in {"rejected", "failed", "error"}:
+    if v in {"rejected", "failed", "error", "refused", "unplaced"}:
         return "REJECTED"
     if v in {"open", "trigger pending", "validation pending", "put order req received", "placed", "pending", "new"}:
         return "PLACED"
@@ -605,20 +609,27 @@ async def reconcile_tradelocker_pending_full_exits(
 
     The broker account must be an explicit field of *deployment*. Never infer
     an exit's completion just because positions are empty or the deployment
-    is stopped. Only exact order IDs with terminal TradeLocker history can
-    transition to terminal DB statuses. No commit: caller owns transaction.
+    is stopped. Only terminal TradeLocker history can transition to terminal DB
+    statuses. No commit: caller owns transaction.
+
+    TradeLocker's close call returns no order id, so FULL_EXIT orders carry the POSITION id. The
+    confirmation is the filled closing order of exactly that position (positionId, isOpen=false, our
+    side) at or after our request. Matching it as an order id never succeeded: exits stayed PLACED and
+    every sync asked for the history again.
     """
     account_id = getattr(deployment, "broker_account_id", None)
     if not account_id:
         return {"full_exit_unconfirmed": 0, "full_exit_orders_updated": 0}
-    pending_ids = (await db.execute(select(LiveOrder.broker_order_id).where(
+    exits = (await db.execute(select(LiveOrder).where(
         LiveOrder.deployment_id == deployment.id,
         LiveOrder.broker_account_id == account_id,
         LiveOrder.action == "FULL_EXIT",
         LiveOrder.status.in_(("PENDING", "PENDING_DEMO", "SUBMITTED", "PLACED", "ACCEPTED")),
         LiveOrder.broker_order_id.is_not(None),
+        # The broker's history covers two days; an older exit cannot be confirmed by asking again.
+        LiveOrder.created_at > datetime.now(timezone.utc) - timedelta(hours=46),
     ))).scalars().all()
-    ids = list(dict.fromkeys(str(value) for value in pending_ids if value))
+    ids = list(dict.fromkeys(str(item.broker_order_id) for item in exits if item.broker_order_id))
     if not ids:
         return {"full_exit_unconfirmed": 0, "full_exit_orders_updated": 0}
 
@@ -635,7 +646,7 @@ async def reconcile_tradelocker_pending_full_exits(
         if broker is None or get_broker_code(broker) != "TRADELOCKER":
             raise ValueError("TradeLocker exit reconciliation requires its exact broker account")
         adapter = get_broker_adapter(broker, db)
-    history = await adapter.get_order_history(ids)
+    history = await adapter.get_order_history(ids, position_ids=ids)
     if not isinstance(history, list):
         raise RuntimeError("TradeLocker final order history unavailable; exit remains unconfirmed")
     terminal = {"FILLED", "CANCELLED", "REJECTED"}
@@ -645,9 +656,47 @@ async def reconcile_tradelocker_pending_full_exits(
                 and _extract_order_id(record) in wanted
                 and _extract_order_status(record) in terminal]
     result = (await reconcile_orders(db, deployment, verified, "TRADELOCKER")) if verified else {}
-    return {"full_exit_unconfirmed": len(ids),
-            "full_exit_orders_updated": int(result.get("orders_updated", 0)),
-            "full_exit_history_matched": len(verified)}
+    by_position = 0
+    for item in exits:
+        requested_ms = (item.created_at.timestamp() - 5) * 1000
+        fills = [row for row in history if isinstance(row, dict)
+                 and str(row.get("positionId") or "") == str(item.broker_order_id)
+                 and str(row.get("isOpen")).lower() == "false" and _extract_order_status(row) == "FILLED"
+                 and str(row.get("side") or "").upper() == str(item.side or "").upper()
+                 and float(row.get("lastModified") or 0) >= requested_ms]
+        if not fills:
+            continue
+        fill = max(fills, key=lambda row: float(row.get("lastModified") or 0))
+        item.status = "FILLED"
+        price = _extract_order_price(fill)
+        if price is not None and price > 0:
+            item.executed_price = price
+        item.raw_response = {**(item.raw_response or {}), "requires_reconciliation": False,
+                             "closing_order_id": str(fill.get("id") or ""), "broker_sync": _safe_payload(fill)}
+        by_position += 1
+    return {"full_exit_unconfirmed": len(ids) - by_position,
+            "full_exit_orders_updated": int(result.get("orders_updated", 0)) + by_position,
+            "full_exit_history_matched": len(verified) + by_position}
+
+
+# One execution reads an account's positions first and runs the full funded verification moments later. The
+# account lock is held throughout, so that verification reuses the read instead of requesting it again.
+_PRETRADE_POSITIONS_REUSE_SECONDS = 10
+
+
+def _remember_pretrade_positions(db: Any, account_id: Any, positions: list[dict[str, Any]]) -> None:
+    info = getattr(db, 'info', None)
+    if isinstance(info, dict) and order_request_context.get() is not None:
+        info.setdefault('tradelocker_pretrade_positions', {})[str(account_id)] = (time.monotonic(), positions)
+
+
+def take_pretrade_positions(db: Any, account_id: Any) -> list[dict[str, Any]] | None:
+    """This execution's own recent positions read, usable once. Callers drop it after closing a position."""
+    info = getattr(db, 'info', None)
+    stored = info.get('tradelocker_pretrade_positions', {}).pop(str(account_id), None) if isinstance(info, dict) else None
+    if stored is None or order_request_context.get() is None:
+        return None
+    return stored[1] if time.monotonic() - stored[0] <= _PRETRADE_POSITIONS_REUSE_SECONDS else None
 
 
 async def sync_tradelocker_pretrade_positions(db: AsyncSession, deployment: StrategyDeployment, *, refresh_financials: bool = True) -> dict[str, Any]:
@@ -671,6 +720,7 @@ async def sync_tradelocker_pretrade_positions(db: AsyncSession, deployment: Stra
     positions = await adapter.get_positions()
     if not isinstance(positions, list):
         raise RuntimeError('TradeLocker position snapshot unavailable; entry blocked')
+    _remember_pretrade_positions(db, broker.id, positions)
     position_result = await reconcile_positions(db, deployment, positions, 'TRADELOCKER')
 
     # A broker ACK is not proof of fill. Before clearing the pending-entry guard,
@@ -864,9 +914,36 @@ async def _record_funded_account_snapshot(db: AsyncSession, deployment: Strategy
 
 
 async def sync_deployment_broker_state(db: AsyncSession, deployment_id: UUID | str) -> dict[str, Any]:
+    """Full verified refresh of the deployment's own (primary) broker account."""
     deployment = (await db.execute(select(StrategyDeployment).where(StrategyDeployment.id == deployment_id))).scalar_one_or_none()
     if deployment is None:
         raise ValueError("Deployment not found")
+    return await _sync_account_broker_state(db, deployment)
+
+
+async def sync_funded_follower_broker_state(db: AsyncSession, target: Any) -> dict[str, Any]:
+    """The same refresh for a follower account (funded_follower_setup.follower_target).
+
+    Orders and positions are reconciled under the primary deployment id and the follower's account id,
+    and the follower's own funded account state and exposure are updated. The detached target means the
+    primary deployment row is never read or changed here.
+    """
+    if not getattr(target, "_funded_follower_id", None):
+        raise ValueError("A funded follower target is required")
+    return await _sync_account_broker_state(db, target)
+
+
+async def _sync_account_broker_state(db: AsyncSession, deployment: Any) -> dict[str, Any]:
+    if order_request_context.get() is not None or sync_read_memo.get() is not None:
+        return await _sync_account_broker_state_once(db, deployment)
+    token = sync_read_memo.set({})  # one order-history read serves every check of this sync
+    try:
+        return await _sync_account_broker_state_once(db, deployment)
+    finally:
+        sync_read_memo.reset(token)
+
+
+async def _sync_account_broker_state_once(db: AsyncSession, deployment: Any) -> dict[str, Any]:
     if not deployment.broker_account_id:
         raise ValueError("No broker account connected to this deployment")
     broker = (await db.execute(select(BrokerAccount).where(BrokerAccount.id == deployment.broker_account_id))).scalar_one_or_none()
@@ -888,7 +965,11 @@ async def sync_deployment_broker_state(db: AsyncSession, deployment_id: UUID | s
     # Always refresh account financial state as part of broker sync. Funded live
     # trading requires fresh balance + equity and must never rely on deployment
     # fallback capital.
-    if hasattr(adapter, "get_account_info"):
+    async def refresh_financials() -> None:
+        nonlocal account_info
+        now = datetime.now(timezone.utc)
+        if not hasattr(adapter, "get_account_info"):
+            return
         try:
             account_info = await adapter.get_account_info() or {}
             if isinstance(account_info, dict) and account_info.get("connected"):
@@ -923,6 +1004,39 @@ async def sync_deployment_broker_state(db: AsyncSession, deployment_id: UUID | s
                     selected["financial_synced_at"] = now.isoformat()
                     meta["ctrader_selected_account"] = selected
                 broker.metadata_json = meta
+                session_info = getattr(db, "info", None)
+                if provider_code == "TRADELOCKER" and isinstance(session_info, dict):
+                    # Order sizing in this session uses the newest verified financials.
+                    session_info.setdefault("tradelocker_pretrade_financial_snapshots", {})[str(broker.id)] = dict(meta["last_test"])
+                # Publish the exact financial pair and adapter observation timestamp to the
+                # same account_snapshot consumed by the Brokers UI and funded guard. For
+                # TradeLocker, equity is account_equity (projectedBalance), not the legacy
+                # `equity` field which is intentionally None.
+                try:
+                    from .account_snapshot_service import build_account_snapshot, persist_account_snapshot
+                    snapshot = build_account_snapshot(account_info, provider=provider_code, now=now)
+                    if snapshot is not None:
+                        await db.flush()
+                        await persist_account_snapshot(db, broker.id, snapshot)
+                        await db.refresh(broker, attribute_names=["metadata_json"])
+                        logger.info(
+                            "BROKER_FINANCIAL_SNAPSHOT_STORED account_suffix=%s provider=%s has_balance=%s has_equity=%s snapshot_at=%s",
+                            str(broker.id)[-4:], provider_code,
+                            snapshot.get("balance") not in (None, ""),
+                            snapshot.get("account_equity") not in (None, ""),
+                            snapshot.get("snapshot_at"),
+                        )
+                    else:
+                        logger.warning(
+                            "BROKER_FINANCIAL_SNAPSHOT_REJECTED account_suffix=%s provider=%s reason=missing_or_invalid_observation",
+                            str(broker.id)[-4:], provider_code,
+                        )
+                except Exception:
+                    # Do not mark financials fresh merely because the /state endpoint
+                    # returned 200. The funded account-state service below remains
+                    # authoritative and will fail closed if no verified snapshot is stored.
+                    logger.exception("BROKER_FINANCIAL_SNAPSHOT_STORE_FAILED account_suffix=%s provider=%s",
+                                     str(broker.id)[-4:], provider_code)
                 if hasattr(broker, "last_connection_result"):
                     broker.last_connection_result = {
                         "connected": True,
@@ -941,10 +1055,19 @@ async def sync_deployment_broker_state(db: AsyncSession, deployment_id: UUID | s
         except Exception as exc:
             warnings.append(f"Broker account-info refresh failed: {exc}")
 
+    # FUNDED TradeLocker: equity must be read AFTER positions/orders (see _refresh_equity_after_positions).
+    # One /state read there serves the whole sync instead of a second one before it.
+    equity_last = (provider_code == "TRADELOCKER"
+                   and str(getattr(deployment, "account_policy_type", "STANDARD") or "STANDARD").upper() == "FUNDED")
+    if not equity_last:
+        await refresh_financials()
+
     if provider_code == 'TRADELOCKER':
         # Position truth must not be starved by a throttled order-history read.
         # Other brokers keep their original sync ordering.
-        positions = await adapter.get_positions()
+        positions = take_pretrade_positions(db, broker.id)
+        if positions is None:
+            positions = await adapter.get_positions()
         if not isinstance(positions, list):
             raise RuntimeError('TradeLocker broker position snapshot unavailable')
 
@@ -981,6 +1104,17 @@ async def sync_deployment_broker_state(db: AsyncSession, deployment_id: UUID | s
                     orders.extend(history_rows)
                 except Exception as exc:
                     warnings.append(f"TradeLocker order history not available; outstanding orders remain unconfirmed: {exc}")
+            if active_orders_ok and order_request_context.get() is None:
+                from .unsent_order_recovery import recover_unsent_entries
+                try:
+                    async with db.begin_nested():
+                        found = await recover_unsent_entries(
+                            db, deployment_id=deployment.id, broker_account_id=broker.id, adapter=adapter,
+                            positions=positions, active_orders=active_orders)
+                    history_rows.extend(found)
+                    orders.extend(found)
+                except Exception as exc:
+                    warnings.append(f"Unconfirmed entry orders could not be verified: {type(exc).__name__}")
     if provider_code != 'TRADELOCKER' and hasattr(adapter, "get_positions"):
         if provider_code == "MT5":
             try:
@@ -993,6 +1127,8 @@ async def sync_deployment_broker_state(db: AsyncSession, deployment_id: UUID | s
             warnings.append(str(positions[0].get("message") or "Broker positions fetch failed"))
             positions = []
 
+    if equity_last:
+        await refresh_financials()
     order_result = await reconcile_orders(db, deployment, orders, provider_code)
     position_result = await reconcile_positions(db, deployment, positions, provider_code)
     if provider_code == "TRADELOCKER":
@@ -1009,15 +1145,22 @@ async def sync_deployment_broker_state(db: AsyncSession, deployment_id: UUID | s
     deployment.live_sync_error_count = 0
     deployment.live_sync_last_error = None
     deployment.last_heartbeat_at = now
-    funded_account_state = await _record_funded_account_snapshot(
-        db, deployment, broker.id, account_info, now, "DEPLOYMENT_SYNC")
+
+    async def record_snapshot() -> dict[str, Any] | None:
+        return await _record_funded_account_snapshot(
+            db, deployment, broker.id, account_info, datetime.now(timezone.utc) if equity_last else now, "DEPLOYMENT_SYNC")
+
+    funded_account_state = None if equity_last else await record_snapshot()
     funded_exposure = None
     if str(getattr(deployment, "account_policy_type", "STANDARD") or "STANDARD").upper() == "FUNDED":
         from .funded_broker_exposure import sync_funded_exposure_safely
         funded_exposure = await sync_funded_exposure_safely(
             db, deployment=deployment, provider_code=provider_code, positions=positions, orders=active_orders,
             orders_ok=active_orders_ok, observed_at=now, adapter=adapter, source="DEPLOYMENT_SYNC",
-            history_rows=history_rows)
+            history_rows=history_rows, account_info=account_info if equity_last else None)
+        if equity_last and "equity_after_positions" not in (funded_exposure or {}):
+            # The exposure read was incomplete: still record the verified balance/equity.
+            funded_account_state = await record_snapshot()
     funded_guard = None
     if str(getattr(deployment, "account_policy_type", "STANDARD") or "STANDARD").upper() == "FUNDED":
         try:

@@ -92,7 +92,9 @@ def detect_breach(state, equity: Decimal, daily_floor: Decimal | None) -> Breach
         mode = str(state.max_drawdown_mode or rules.get("max_drawdown_mode") or "").upper()
         return Breach("TRAILING_DRAWDOWN" if mode in TRAILING_MODES else "MAX_DRAWDOWN", mode, max_floor, equity)
     if daily_floor is not None and equity <= daily_floor:
-        return Breach("DAILY_DRAWDOWN", str(rules.get("daily_drawdown_mode") or "").upper(), daily_floor, equity)
+        from .funded_daily_rule import daily_mode
+        return Breach("DAILY_DRAWDOWN", daily_mode(getattr(state, "profile_snapshot", None), rules.get("daily_drawdown_mode")),
+                      daily_floor, equity)
     return None
 
 
@@ -163,9 +165,17 @@ def note_trading_day(state, day: date) -> bool:
         return False
     state.last_trading_day = day
     state.trading_days = int(state.trading_days or 0) + 1
+    qualification = dict(state.qualification_json or {})
+    traded = set(str(x) for x in (qualification.get("traded_rule_dates") or []) if x)
+    traded.add(day.isoformat())
+    qualification["traded_rule_dates"] = sorted(traded)
     q = qualification_rules(state)
     if q["mode"] != "MIN_PROFIT_DAY":
         state.qualifying_days = state.trading_days
+        qualified = set(str(x) for x in (qualification.get("qualifying_rule_dates") or []) if x)
+        qualified.add(day.isoformat())
+        qualification["qualifying_rule_dates"] = sorted(qualified)
+    state.qualification_json = qualification
     return True
 
 
@@ -175,17 +185,22 @@ def close_funded_day(state, closing_day: date | None, closing_balance: Decimal |
     if closing_day is None or q["mode"] != "MIN_PROFIT_DAY" or not q["evaluable"]:
         return None
     start = _dec(state.daily_baseline_balance)
-    traded = state.last_trading_day == closing_day
+    qualification = dict(state.qualification_json or {})
+    known_traded = set(str(x) for x in (qualification.get("traded_rule_dates") or []) if x)
+    traded = state.last_trading_day == closing_day or closing_day.isoformat() in known_traded
+    known_qualified = set(str(x) for x in (qualification.get("qualifying_rule_dates") or []) if x)
     if start is None or closing_balance is None:
         return None
     profit = closing_balance - start
     threshold = Decimal(str(state.initial_account_size)) * q["minimum_qualifying_day_profit_pct"]
     qualifies = traded and profit >= threshold
-    if qualifies:
+    if qualifies and closing_day.isoformat() not in known_qualified:
         state.qualifying_days = int(state.qualifying_days or 0) + 1
+        known_qualified.add(closing_day.isoformat())
+    qualification["qualifying_rule_dates"] = sorted(known_qualified)
     record = {"day": closing_day.isoformat(), "traded": traded, "closed_profit": _s(profit),
               "threshold": _s(threshold), "qualified": qualifies}
-    state.qualification_json = {**(state.qualification_json or {}), "last_closed_day": record}
+    state.qualification_json = {**qualification, "last_closed_day": record}
     return record
 
 

@@ -2,8 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "fs";
 import path from "path";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { FundedFollowerActivity } from "@/components/live/FundedFollowerActivity";
 import {
-  activeProfiles, draftIssues, draftToSpec, fmtPctFraction, followerAccountChoices, followerRiskLabel, newDraft,
+  activeProfiles, draftFromFollower, draftIssues, draftToSpec, fmtPctFraction, followerAccountChoices, followerRiskLabel, followersChanged, newDraft,
   preflightSignature, preflightSpec, riskIssues, selectionIssues,
 } from "@/lib/live/follower-drafts";
 
@@ -27,17 +30,19 @@ test("settings page keeps editable config and drops read-only cards", () => {
   }
 });
 
-test("follower panel uses the server check/apply workflow, not direct deployment creation", () => {
+test("followers are saved together as account configuration, never as deployments", () => {
   const src = read("components/live/FundedFollowersPanel.tsx");
-  assert.ok(src.includes("checkFundedFollower") && src.includes("applyFundedFollowers"));
-  assert.ok(!src.includes("createDeployment"));
+  assert.ok(src.includes("checkFundedFollower") && src.includes("saveFundedFollowers(deploymentId, enabled ? drafts.map(draftToSpec) : [])"));
+  for (const gone of ["createDeployment", "applyFundedFollowers", "Attach existing deployment", "deployment_id"]) assert.ok(!src.includes(gone), gone);
+  const api = read("lib/api/live-trading.ts");
+  assert.ok(!api.includes("followers/apply") && !api.includes("target_deployment_ids"));
   assert.ok(src.includes("Add Follower") && src.includes("Save Followers"));
 });
 
 test("draft percent inputs become server fractions with the follower's own risk (FIXED)", () => {
   const d = { ...newDraft(), risk_mode: "FIXED" as const, broker_account_id: "b1", funded_profile_id: "p1", funded_phase_number: 2, fixed_risk: "0.35", safety_buffer: "10", max_risk: "1" };
   assert.deepEqual(draftToSpec(d), {
-    broker_account_id: "b1", funded_profile_id: "p1", funded_phase_number: 2, funded_attach_mode: "NEW_OR_RESET_ACCOUNT",
+    broker_account_id: "b1", funded_profile_id: "p1", funded_phase_number: 2,
     funded_risk_mode: "FIXED", funded_fixed_risk_pct: 0.0035, funded_safety_buffer_pct: 0.1, funded_configured_max_risk_pct: 0.01,
   });
   assert.equal(draftToSpec({ ...d, max_risk: "" }).funded_configured_max_risk_pct, null);
@@ -70,7 +75,6 @@ test("preflight depends on selection only: risk keystrokes never change its sign
     assert.deepEqual(preflightSpec({ ...d, ...patch }), preflightSpec(d));
   }
   assert.notEqual(preflightSignature({ ...d, broker_account_id: "b2" }), sig);
-  assert.notEqual(preflightSignature({ ...d, funded_attach_mode: "EXISTING_IN_PROGRESS" }), sig);
   assert.notEqual(preflightSignature({ ...d, risk_mode: "FIXED" }), sig);
   // A half-typed risk input can never produce an invalid preflight body.
   const body = JSON.parse(JSON.stringify(preflightSpec({ ...d, safety_buffer: "x", risk_mode: "FIXED", fixed_risk: "" })));
@@ -85,7 +89,42 @@ test("follower panel: lightweight preflight, risk-mode dropdown, fixed input onl
   assert.ok(!src.includes("JSON.stringify(draftToSpec(draft))"), "preflight must not key on risk inputs");
   assert.ok(src.includes('<option value="DYNAMIC">') && src.includes('<option value="FIXED">'));
   assert.ok(/d\.risk_mode === "FIXED" && \(\s*<label[^>]*>\s*<span[^>]*>Fixed risk %/.test(src), "fixed input must be conditional");
-  assert.ok(src.includes("followerRiskLabel(o.risk_mode"));
+});
+
+test("saved followers are one line until View is clicked; problems stay visible", () => {
+  const src = read("components/live/FundedFollowersPanel.tsx");
+  assert.ok(src.includes("const open = !follower || !!opened[d.key]") && src.includes('{open ? "Hide" : "View"}'));
+  const details = src.slice(src.indexOf("{open && (<>"), src.indexOf("</>)}"));
+  for (const inside of ["Account status", "Risk mode", "Safety buffer %", "Balance"]) assert.ok(details.includes(inside), inside);
+  for (const outside of ["<ReadyBadge state", "Remove follower", "blockers.length > 0"]) assert.ok(!details.includes(outside), outside);
+});
+
+test("a saved follower is editable and round-trips to exactly what is stored", () => {
+  const saved = { id: "f1", broker_account_id: "b1", enabled: true, funded_profile_id: "p1", phase_number: 2, risk_mode: "FIXED",
+    fixed_risk_pct: "0.0035000000", safety_buffer_pct: "0.1000000000", configured_max_risk_pct: null, eligible: true, reasons: [] } as any;
+  const draft = draftFromFollower(saved);
+  assert.deepEqual(draftToSpec(draft), { broker_account_id: "b1", funded_profile_id: "p1", funded_phase_number: 2, funded_risk_mode: "FIXED",
+    funded_fixed_risk_pct: 0.0035, funded_safety_buffer_pct: 0.1, funded_configured_max_risk_pct: null });
+  assert.equal(followersChanged([draft], [saved]), false);
+  assert.equal(followersChanged([{ ...draft, fixed_risk: "0.5" }], [saved]), true);
+  assert.equal(followersChanged([], [saved]), true);
+  assert.equal(followersChanged([draft, newDraft()], [saved]), true);
+});
+
+test("deployment page shows each follower's account, risk, lot, ids, P&L and failure reason", () => {
+  const render = (props: any) => renderToStaticMarkup(createElement(FundedFollowerActivity, props));
+  assert.equal(render({ followers: [], dispatches: [] }), "");
+  const follower = { id: "f1", broker_account_id: "b1", enabled: true, broker_label: "X940", provider: "TRADELOCKER", mode: "DEMO", funded_profile_id: "p1",
+    profile_name: "2 Step 25k", phase_number: 1, risk_mode: "FIXED", fixed_risk_pct: "0.004", eligible: true, reasons: [], account_status: "ACTIVE", currency: "USD", open_pnl: "125.5" };
+  const html = render({ followers: [follower], dispatches: [
+    { id: "d1", signal_id: "s", source_deployment_id: "p", broker_account_id: "b1", broker_label: "X940", provider: "TRADELOCKER", mode: "DEMO", signal_type: "BUY", symbol: "EURUSD",
+      status: "SUBMITTED", attempts: 1, risk_mode: "FIXED", risk_pct: "0.004", risk_amount: "100", quantity: "0.20", order_status: "FILLED", broker_order_id: "ORD9", broker_position_id: "POS7", position_status: "OPEN", pnl: "12.5" },
+    { id: "d2", signal_id: "s", source_deployment_id: "p", broker_account_id: "b2", broker_label: "X941", signal_type: "BUY", status: "REJECTED", attempts: 1, reason: "Not enough margin" },
+  ] });
+  for (const text of ["X940", "TRADELOCKER · DEMO", "FIXED 0.4%", "0.4% · 100.00 USD", "0.2<", "ORD9", "POS7", "OPEN", "12.50 USD", "125.50 USD", "X941", "REJECTED", "Not enough margin"]) {
+    assert.ok(html.includes(text), `missing ${text}`);
+  }
+  assert.ok(read("app/(user)/live-trading/[deploymentId]/page.tsx").includes("<FundedFollowerActivity"));
 });
 
 test("existing follower risk display shows DYNAMIC/FIXED correctly", () => {
@@ -94,7 +133,7 @@ test("existing follower risk display shows DYNAMIC/FIXED correctly", () => {
   assert.equal(followerRiskLabel(null, null), "—");
 });
 
-test("draft issues: required fields, phase, risk bounds, duplicates, already mapped", () => {
+test("draft issues: required fields, phase, risk bounds, duplicates", () => {
   const blank = newDraft();
   assert.ok(draftIssues(blank, null).includes("Select a broker account"));
   assert.ok(draftIssues(blank, null).includes("Select a funded profile"));
@@ -106,7 +145,6 @@ test("draft issues: required fields, phase, risk bounds, duplicates, already map
   assert.ok(draftIssues({ ...d, funded_phase_number: 1, safety_buffer: "100" }, profile).some((i) => i.startsWith("Safety buffer")));
   const other = { ...d, key: "other" };
   assert.ok(draftIssues({ ...d, funded_phase_number: 1 }, profile, [d, other]).includes("Broker account selected twice"));
-  assert.ok(draftIssues({ ...d, funded_phase_number: 1 }, profile, [], ["b1"]).includes("This broker account is already a follower"));
   assert.equal(draftIssues({ ...d, funded_phase_number: 1 }, profile).length, 0);
 });
 
@@ -115,6 +153,12 @@ test("account and profile choices: connected non-source accounts, active profile
     { id: "src", status: "CONNECTED" }, { id: "a", status: "CONNECTED" }, { id: "b", status: "DISCONNECTED" },
   ] as any;
   assert.deepEqual(followerAccountChoices(accounts, "src").map((a) => a.id), ["a"]);
+  // An account another follower row already has is not offered again; the row's own account stays selectable.
+  const row = { ...newDraft(), broker_account_id: "a" };
+  const blank = newDraft();
+  assert.deepEqual(followerAccountChoices(accounts, "src", [row, blank], blank.key).map((a) => a.id), []);
+  assert.deepEqual(followerAccountChoices(accounts, "src", [row, blank], row.key).map((a) => a.id), ["a"]);
+  assert.ok(read("components/live/FundedFollowersPanel.tsx").includes("followerAccountChoices(accounts, sourceBrokerAccountId, drafts, d.key)"));
   assert.deepEqual(activeProfiles([profile, { ...instant, is_active: false }]).map((p) => p.id), ["p1"]);
   assert.equal(fmtPctFraction("0.005"), "0.5%");
   assert.equal(fmtPctFraction(null), "—");

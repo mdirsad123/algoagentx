@@ -19,10 +19,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from ...core.config import settings
 from ...core.redis_manager import redis_manager
 from ...db.session import async_session
-from ..brokers.request_context import OrderRequestContext, order_request_context, check_order_deadline, mark_order_submission
+from ..brokers.request_context import OrderRequestContext, order_request_context, check_order_deadline, confirm_account_state, mark_order_submission
 
 from ...db.models import BrokerAccount, Instrument, LiveOrder, LivePosition, LiveSignal, LiveTradeLog, StrategyDeployment
-from ..brokers.base import BrokerOrderRequest
+from ..brokers.base import BrokerOrderRequest, BrokerOrderResult
 from ..brokers.factory import get_broker_adapter, get_broker_code
 from .paper_broker import fill_market_order
 from .pnl_service import create_equity_point, to_decimal
@@ -31,8 +31,9 @@ from .risk_manager import RiskResult, validate_signal_for_execution, validate_up
 from .trading_safety import check_execution_safety, check_new_order_gate, mark_heartbeat
 from .capital_service import get_effective_trading_capital
 from .order_preview_service import build_live_order_preview
+from .funded_follower_setup import is_funded_follower
 from .funded_guard_service import current_funded_trades_count, evaluate_funded_guard, record_funded_trade_count
-from .broker_sync_service import sync_copy_target_positions, sync_ctrader_deployment_via_gateway, sync_deployment_broker_state, sync_tradelocker_pretrade_positions
+from .broker_sync_service import sync_copy_target_positions, sync_ctrader_deployment_via_gateway, sync_deployment_broker_state, sync_funded_follower_broker_state, sync_tradelocker_pretrade_positions, take_pretrade_positions
 from .live_latency_trace_service import LiveLatencyTraceService
 from .live_event_bus import LiveEventBus
 from ..brokers.ctrader_order_gateway import submit_close_position, submit_market_order
@@ -297,6 +298,72 @@ def _safe_to_reclaim_copy_pre_submit(order: LiveOrder | None) -> bool:
     return isinstance(raw, dict) and raw.get('safe_pre_submit_retry') is True
 
 
+_THROTTLE_MARKERS = ('429', 'cooldown', 'request pacing', 'rate limit', 'route allowance', 'request coordinator')
+
+
+async def _place_tradelocker_entry(adapter, request: BrokerOrderRequest, *, retry_pause: float = 1.0):
+    """Send one TradeLocker entry. Returns (result, never_sent).
+
+    never_sent is True only when the order provably did not reach the broker: either no request was made, or
+    the broker refused it with HTTP 429 AND its positions, active orders and history do not contain this
+    order's unique strategyId. Only then is it tried again (up to 3 times, inside the signal deadline).
+    Timeouts and gateway errors are never retried: the broker may have the order.
+    """
+    from .funded_broker_exposure import tradelocker_strategy_tag
+    context = order_request_context.get()
+    for attempt in range(3):
+        result = await adapter.place_market_order(request)
+        if result.success or context is None or str(result.status or '').upper() in {'UNCERTAIN', 'REJECTED'}:
+            return result, False
+        message = str(result.message or '').lower()
+        if context.metrics.get('submitted_at'):
+            if 'http 429' not in message or not request.idempotency_key:
+                return result, False
+            tag = tradelocker_strategy_tag(request.idempotency_key)
+            try:
+                rows = [*await adapter.get_positions(), *await adapter.get_orders(),
+                        *await adapter.get_order_history([], strategy_ids=[tag])]
+            except Exception:
+                # Not verifiable now: possibly sent. Reconciliation resolves it by strategyId either way.
+                return BrokerOrderResult(False, 'UNCERTAIN', f'TradeLocker rate limited the order and could not confirm it: {result.message}',
+                                         raw_response={'requires_reconciliation': True}), False
+            if any(str(row.get('strategyId') or '') == tag for row in rows):
+                return BrokerOrderResult(False, 'UNCERTAIN', 'TradeLocker received the order; awaiting fill confirmation',
+                                         raw_response={'requires_reconciliation': True}), False
+            context.metrics['throttled_submissions'] = context.metrics.get('throttled_submissions', 0) + 1
+            context.metrics.pop('submitted_at', None)
+        throttled = any(marker in message for marker in _THROTTLE_MARKERS)
+        if not throttled or attempt == 2 or time.time() + retry_pause + 2 >= context.deadline:
+            return result, True
+        await asyncio.sleep(retry_pause)
+
+
+async def _close_tradelocker_position(adapter, position_id: str, side: str, qty: Decimal, *, retry_pause: float = 1.0):
+    """Close one position. A rate-limited close is sent again, but only after a fresh broker read shows the
+    position still open with the same quantity; so an accepted close can never be repeated."""
+    result = await adapter.close_position(position_id, side, qty)
+    for _ in range(4):
+        message = str(result.message or '').lower()
+        if result.success or not any(marker in message for marker in _THROTTLE_MARKERS):
+            return result
+        context = order_request_context.get()
+        if context is not None and time.time() + retry_pause + 2 >= context.deadline:
+            return result
+        await asyncio.sleep(retry_pause)
+        try:
+            positions = await adapter.get_positions()
+        except Exception:
+            continue
+        current = next((p for p in positions if str(p.get('id') or p.get('broker_position_id') or '') == position_id), None)
+        if current is None:
+            return BrokerOrderResult(True, 'PLACED', 'Position is no longer open at the broker.', broker_order_id=position_id,
+                                     raw_response={'requires_reconciliation': True})
+        if to_decimal(current.get('qty')) != to_decimal(qty):
+            return result
+        result = await adapter.close_position(position_id, side, qty)
+    return result
+
+
 async def _reserve_entry(db, deployment, signal, client_order_id, idempotency_key, symbol, side, qty, price, stop_loss, target):
     """Commit intent BEFORE external I/O. A crash leaves a blocking PENDING row.
 
@@ -325,7 +392,8 @@ async def _reserve_entry(db, deployment, signal, client_order_id, idempotency_ke
             LiveOrder.status == 'SKIPPED',
             LiveOrder.broker_order_id.is_(None),
             LiveOrder.raw_response['safe_pre_submit_retry'].as_boolean().is_(True),
-        ).values(status='PENDING', error_message=None,
+        ).values(status='PENDING', error_message=None, signal_id=signal.id, symbol=symbol, side=side, qty=qty,
+                 entry_price=price, stop_loss=stop_loss, target=target,
                  raw_response={'submission_intent_at': datetime.now(timezone.utc).isoformat(),
                                'requires_reconciliation': True,
                                'pre_submit_reclaimed': True}).returning(LiveOrder.id))).scalar_one_or_none()
@@ -371,6 +439,8 @@ def calculate_entry_plan(deployment: StrategyDeployment, signal_type: str, price
 
 
 async def _log(db: AsyncSession, deployment: StrategyDeployment, event_type: str, message: str, level: str = "INFO", metadata: Optional[dict] = None) -> None:
+    if is_funded_follower(deployment):  # every account logs under the one primary deployment
+        metadata = {"follower_broker_account_id": str(deployment.broker_account_id), **(metadata or {})}
     db.add(LiveTradeLog(
         deployment_id=deployment.id,
         user_id=deployment.user_id,
@@ -554,7 +624,7 @@ async def _execute_demo_entry(
     if is_tradelocker:
         await _safe_tradelocker_trace(signal, "t11", status="BROKER_SEND_READY")
         await _safe_tradelocker_trace(signal, "t12", status="BROKER_REQUEST_SENT")
-    result = await adapter.place_market_order(BrokerOrderRequest(
+    order_request = BrokerOrderRequest(
         symbol=broker_symbol,
         side=order_side,
         qty=qty,
@@ -567,7 +637,12 @@ async def _execute_demo_entry(
         idempotency_key=client_order_id,
         is_copy_execution=bool(getattr(deployment, "_copy_execution_target", False)),
         source_broker_code=getattr(deployment, "_copy_source_broker_code", None),
-    ))
+    )
+    never_sent = False
+    if is_tradelocker:
+        result, never_sent = await _place_tradelocker_entry(adapter, order_request)
+    else:
+        result = await adapter.place_market_order(order_request)
     context = order_request_context.get()
     if context:
         context.metrics['broker_acknowledged_at'] = datetime.now(timezone.utc).isoformat()
@@ -591,7 +666,8 @@ async def _execute_demo_entry(
         submitted_at=context.metrics.get('submitted_at') if context is not None else None,
         success=bool(result.success),
         message=str(getattr(result, 'message', '') or ''),
-    )
+    ) or (never_sent and (str(result.status or '').upper() == 'SKIPPED'
+                          or any(m in str(result.message or '').lower() for m in _THROTTLE_MARKERS)))
     order_values = dict(
         trace_id=getattr(signal, 'trace_id', None),
         deployment_id=deployment.id,
@@ -689,7 +765,10 @@ async def _execute_demo_close(db: AsyncSession, deployment: StrategyDeployment, 
     adapter = get_broker_adapter(broker, db)
     await _log(db, deployment, "BROKER_CLOSE_STARTED", "MT5 demo close order send started", metadata={"signal_id": str(signal.id), "position_id": str(position.id), "symbol": position.symbol})
     close_ref = str(getattr(position, "broker_position_id", None) or position.symbol)
-    result = await adapter.close_position(close_ref, position.side, to_decimal(position.qty))
+    if get_broker_code(broker) == "TRADELOCKER":
+        result = await _close_tradelocker_position(adapter, close_ref, position.side, to_decimal(position.qty))
+    else:
+        result = await adapter.close_position(close_ref, position.side, to_decimal(position.qty))
     actual_qty = _result_volume(result, to_decimal(position.qty))
 
     order = LiveOrder(
@@ -1331,7 +1410,10 @@ async def _execute_signal_for_account_inner(db: AsyncSession, deployment: Strate
                 # the primary account. The copy helper is account-scoped and does
                 # not commit or overwrite the primary deployment configuration.
                 validation_started = time.monotonic()
-                copy_sync = await sync_copy_target_positions(db, deployment)
+                # A FUNDED entry reads balance/equity in its full verification below; reading them here too
+                # only spent the shared broker request quota.
+                copy_sync = await (sync_copy_target_positions(db, deployment, refresh_financials=False)
+                                   if is_funded_follower(deployment) else sync_copy_target_positions(db, deployment))
                 context = order_request_context.get()
                 if context:
                     context.metrics['account_validation_ms'] = round((time.monotonic() - validation_started) * 1000, 3)
@@ -1357,7 +1439,8 @@ async def _execute_signal_for_account_inner(db: AsyncSession, deployment: Strate
                     # Do not perform the heavy background finance+orders sync on
                     # every M5 entry. /positions is fresh; pending entries are
                     # independently confirmed before position/risk checks.
-                    await sync_tradelocker_pretrade_positions(db, deployment)
+                    funded_primary = str(getattr(deployment, "account_policy_type", "STANDARD") or "STANDARD").upper() == "FUNDED"
+                    await sync_tradelocker_pretrade_positions(db, deployment, refresh_financials=not funded_primary)
                 else:
                     await sync_deployment_broker_state(db, deployment.id)
                 deployment = (await db.execute(select(StrategyDeployment).where(StrategyDeployment.id == deployment.id))).scalar_one()
@@ -1532,6 +1615,8 @@ async def _execute_signal_for_account_inner(db: AsyncSession, deployment: Strate
         if str(getattr(deployment, "account_policy_type", "STANDARD") or "STANDARD").upper() == "FUNDED":
             # A reverse signal has already completed its close leg above. Refresh
             # broker truth and re-run funded rules before adding any new risk.
+            if latest_order is not None:
+                take_pretrade_positions(db, deployment.broker_account_id)  # read before the close: discard
             try:
                 if (
                     broker_for_sync is not None
@@ -1540,12 +1625,23 @@ async def _execute_signal_for_account_inner(db: AsyncSession, deployment: Strate
                     and settings.ctrader_persistent_connection_enabled
                 ):
                     await sync_ctrader_deployment_via_gateway(db, deployment.id, commit=False)
+                elif is_funded_follower(deployment):
+                    # Same verified refresh, on the follower's own account. Re-reading the deployment row
+                    # by id here would silently switch this execution to the primary account.
+                    await sync_funded_follower_broker_state(db, deployment)
                 else:
                     await sync_deployment_broker_state(db, deployment.id)
-                deployment = (await db.execute(select(StrategyDeployment).where(StrategyDeployment.id == deployment.id))).scalar_one()
+                if is_funded_follower(deployment):
+                    confirm_account_state()
+                else:
+                    deployment = (await db.execute(select(StrategyDeployment).where(StrategyDeployment.id == deployment.id))).scalar_one()
                 funded_decision = await evaluate_funded_guard(
                     db, deployment, signal_id=signal.id, purpose="ENTRY", persist_decision=True, auto_pause_on_breach=True
                 )
+                if is_funded_follower(deployment) and order_request_context.get() is not None:
+                    order_request_context.get().metrics["funded_risk"] = {
+                        **funded_decision.to_dict(), "risk_mode": deployment.funded_risk_mode,
+                        "risk_tier": funded_decision.selected_risk_tier_name}
             except Exception as exc:
                 signal.status = "REJECTED"
                 signal.rejection_reason = f"Funded guard failed safely: {exc}"
@@ -1755,8 +1851,11 @@ async def _execute_signal_for_account_inner(db: AsyncSession, deployment: Strate
                     latest_order = await _execute_demo_entry(db, deployment, signal, order_side, position_side, qty, price, stop_loss, target, sizing_metadata=sizing_metadata)
             except Exception as exc:
                 if funded_reservation_id is not None:
-                    from .funded_execution_service import mark_unknown_safely
-                    await mark_unknown_safely(db, funded_reservation_id, f"Submission raised {type(exc).__name__}")
+                    from .funded_execution_service import record_failed_submission
+                    context = order_request_context.get()
+                    sent = context is None or bool(context.metrics.get("submitted_at"))
+                    await record_failed_submission(db, funded_reservation_id, f"Submission raised {type(exc).__name__}",
+                                                   sent=sent)
                 raise
             if funded_reservation_id is not None:
                 from .funded_execution_service import record_outcome_safely
@@ -1782,10 +1881,10 @@ async def _execute_signal_for_account_inner(db: AsyncSession, deployment: Strate
 async def execute_signal(db: AsyncSession, deployment: StrategyDeployment, signal: LiveSignal) -> Optional[LiveOrder]:
     """Entry point. STANDARD deployments go straight to the unchanged path below.
 
-    Funded V1 Phase 5: for a FUNDED source with explicit funded followers, durable per-follower
-    dispatch rows are committed BEFORE the source executes, then each follower runs concurrently
-    in its own session with its own real deployment. The source's own result (fill, failure, lock,
-    rejection) never gates followers, and follower failures never affect the source.
+    For a FUNDED primary with follower accounts, durable per-follower dispatch rows are committed
+    BEFORE the primary executes, then each follower runs concurrently in its own session on its own
+    broker account with its own funded risk. The primary's own result (fill, failure, lock, rejection)
+    never gates followers, and follower failures never affect the primary.
     """
     deployment_state = object.__getattribute__(deployment, "__dict__")
     if str(deployment_state.get("account_policy_type", "STANDARD") or "STANDARD").upper() != "FUNDED":
@@ -2305,8 +2404,13 @@ async def dispatch_confirmed_copy_orders(deployment_id) -> dict[str, int]:
 
 
 async def _dispatch_copy_account(*, account_id, deployment_snapshot, signal_snapshot, canonical_symbol,
-                                 primary_signal_symbol, primary_mode, primary_broker_code, primary_completed_at):
-    """One task, one session, one account. Never share mutable ORM state."""
+                                 primary_signal_symbol, primary_mode, primary_broker_code, primary_completed_at,
+                                 deadline=None, audit_out=None, session_factory=None, executor=None):
+    """One task, one session, one account. Never share mutable ORM state.
+
+    Shared by Standard copies and funded followers (funded_copy_service.run_dispatch), which pass the
+    signal's own deadline and read the result from audit_out to update their durable dispatch row.
+    """
     target = SimpleNamespace(**deployment_snapshot)
     target.broker_account_id = account_id
     target._copy_execution_target = True
@@ -2315,13 +2419,17 @@ async def _dispatch_copy_account(*, account_id, deployment_snapshot, signal_snap
     audit = {'signal_id': str(copy_signal.id), 'broker_account_id': str(account_id),
              'candle_time': str(signal_snapshot.get('candle_time')), 'enabled': True,
              'dispatch_started_at': datetime.now(timezone.utc).isoformat()}
+    if audit_out is not None:
+        audit_out.update(audit)
+        audit = audit_out
     context = None
     token = None
-    async with async_session() as copy_db:
+    async with (session_factory or async_session)() as copy_db:
         try:
             # Entry expiry must not disable risk-reducing EXIT operations.
-            deadline = (_copy_execution_deadline(primary_completed_at)
-                        if copy_signal.signal_type in {'BUY', 'SELL'} else float('inf'))
+            if deadline is None:
+                deadline = (_copy_execution_deadline(primary_completed_at)
+                            if copy_signal.signal_type in {'BUY', 'SELL'} else float('inf'))
             context = OrderRequestContext(deadline, str(copy_signal.id), str(account_id), primary_completed_at)
             context.metrics['deployment_id'] = str(target.id)
             token = order_request_context.set(context)
@@ -2369,7 +2477,7 @@ async def _dispatch_copy_account(*, account_id, deployment_snapshot, signal_snap
                 if not target.broker_symbol:
                     raise ValueError('TradeLocker copy instrument has no broker symbol')
             context.check()
-            order = await _execute_signal_for_account(copy_db, target, copy_signal)
+            order = await (executor or _execute_signal_for_account)(copy_db, target, copy_signal)
             audit.update(context.metrics)
             audit.update(order_id=str(order.id) if order else None,
                          broker_order_id=order.broker_order_id if order else None,

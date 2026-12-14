@@ -421,26 +421,43 @@ async def bridge_tradelocker(db, *, broker_account_id: Any, observed_at: datetim
 # --------------------------------------------------------------------------- broker-sync hook
 
 
-async def _refresh_equity_after_positions(db, adapter, account_id) -> str | None:
+async def _refresh_equity_after_positions(db, adapter, account_id, info: dict | None = None) -> str | None:
     """Re-read balance/equity AFTER positions/orders were fetched. The sync reads /state first, so a
     position that closed in between would leave older (higher) equity next to newer (smaller) exposure.
-    Equity read later already contains anything realized since: never under-counts. Never raises."""
-    from .funded_account_state_service import record_broker_snapshot_safely
+    Equity read later already contains anything realized since: never under-counts. Never raises.
+
+    This read is a new broker observation. It is published through the single account-level
+    path (metadata account_snapshot + funded state, same observation, same transaction).
+    Recording it into the funded state alone left the published account_snapshot one read
+    behind, so the funded guard evaluated right after every deployment sync compared two
+    different observations and blocked (and, for purpose=SYNC, auto-paused) the deployment.
+
+    `info` is a read the caller already made after the positions/orders; then nothing is requested here."""
+    from .account_snapshot_service import publish_verified_observation
 
     try:
-        info = await adapter.get_account_info()
+        if not (isinstance(info, dict) and info.get("connected")):
+            info = await adapter.get_account_info()
     except Exception as exc:
         logger.warning("FUNDED_TL_EQUITY_REFRESH_FAILED error_type=%s", type(exc).__name__)
         return "UNAVAILABLE"
-    result = await record_broker_snapshot_safely(db, broker_account_id=account_id, info=info,
-                                                 observed_at=datetime.now(timezone.utc), source="FUNDED_POST_EXPOSURE")
-    return result.outcome
+    try:
+        async with db.begin_nested():  # a failed write rolls back this observation only
+            published = await publish_verified_observation(
+                db, broker_account_id=account_id, info=info, provider="TRADELOCKER",
+                source="FUNDED_POST_EXPOSURE", now=datetime.now(timezone.utc))
+    except Exception as exc:
+        logger.warning("FUNDED_TL_EQUITY_PUBLISH_FAILED account_suffix=%s error_type=%s",
+                       str(account_id)[-4:], type(exc).__name__)
+        return "ERROR"
+    return published["funded_outcome"]
 
 
 async def sync_funded_exposure_safely(db, *, deployment, provider_code: str, positions: list[dict] | None,
                                       orders: list[dict] | None, orders_ok: bool, observed_at: datetime,
                                       adapter=None, source: str = "DEPLOYMENT_SYNC",
-                                      history_rows: list[dict] | None = None) -> dict[str, Any] | None:
+                                      history_rows: list[dict] | None = None,
+                                      account_info: dict | None = None) -> dict[str, Any] | None:
     """FUNDED only. Bridge LiveOrder outcomes, then reconcile the account-wide exposure snapshot.
 
     Never raises. On failure the account is marked incomplete (or, failing that, its exposure
@@ -479,7 +496,7 @@ async def sync_funded_exposure_safely(db, *, deployment, provider_code: str, pos
                 spec_cache=spec_cache)
         equity_after = None
         if is_tl and adapter is not None and snap["complete"]:
-            equity_after = await _refresh_equity_after_positions(db, adapter, account_id)
+            equity_after = await _refresh_equity_after_positions(db, adapter, account_id, account_info)
             if equity_after not in VERIFIED_SNAPSHOT_OUTCOMES:
                 async with db.begin_nested():  # equity not re-verified after this exposure read: block
                     await reconcile_broker_snapshot(

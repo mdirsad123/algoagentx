@@ -1,4 +1,4 @@
-"""Automatic EXISTING_IN_PROGRESS funded state from verified broker history (read-only).
+"""Automatic funded account state from verified broker history (read-only).
 
 The values an in-progress funded account needs (today's start balance/equity, historical
 high-water values, completed trading/qualifying days) are derived from the broker's own
@@ -77,6 +77,16 @@ def _utc_ms(ms: int) -> datetime:
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
 
 
+def _broker_snapshot_time(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
 def stage_rules(profile_snapshot: dict, phase_number: int | None) -> StageRules:
     """The same stage config the create-deployment validation uses (INSTANT: profile rules)."""
     profile = dict((profile_snapshot or {}).get("profile") or {})
@@ -92,10 +102,12 @@ def stage_rules(profile_snapshot: dict, phase_number: int | None) -> StageRules:
     initial = _dec(profile.get("account_size"))
     if initial is None or initial <= 0:
         raise ValueError("Funded profile account size must be greater than 0")
+    from .funded_daily_rule import daily_clock, daily_mode
+    tz_name, reset_text = daily_clock(profile_snapshot)
     return StageRules(
         initial=initial, currency=str(profile.get("account_currency") or "USD").upper(),
-        timezone=str(rules.get("rule_timezone") or "UTC"), reset=str(rules.get("daily_reset_time") or "00:00")[:5],
-        daily_mode=str(stage.get("daily_drawdown_mode") or "").upper(),
+        timezone=tz_name, reset=reset_text,
+        daily_mode=daily_mode(profile_snapshot, stage.get("daily_drawdown_mode")),
         max_mode=str(stage.get("max_drawdown_mode") or "").upper(),
         qualifying_mode=str(stage.get("qualifying_day_mode") or "ANY_TRADE_DAY").upper(),
         min_profit_pct=_dec(stage.get("minimum_qualifying_day_profit_pct")),
@@ -124,32 +136,68 @@ def _rule_day(moment: datetime, tz_name: str, reset_text: str) -> date:
 
 
 def _parse_closed(rows: list[dict]) -> list[dict]:
-    parsed = []
+    """Normalize closed rows and de-duplicate by broker closeTradeId.
+
+    Repeated pages/response rows must not double-count P&L or qualifying days. An
+    identical duplicate is ignored; conflicting values for the same broker ID make
+    the history untrusted rather than choosing one copy.
+    """
+    parsed_by_id: dict[str, dict[str, Any]] = {}
     for row in rows:
+        if not isinstance(row, dict):
+            raise InProgressHistoryError("closed-trade history contains a non-object row")
+        close_id = str(row.get("closeTradeId") or "").strip()
+        if not close_id:
+            raise InProgressHistoryError("closed trade row has no broker closeTradeId")
         try:
             open_ms, close_ms = int(row["openMilliseconds"]), int(row["closeMilliseconds"])
             net, profit = Decimal(str(row["netProfit"])), Decimal(str(row["profit"]))
-            commission, swap = Decimal(str(row.get("commission") or "0")), Decimal(str(row.get("swap") or "0"))
+            commission = Decimal(str(row.get("commission") or "0"))
+            swap = Decimal(str(row.get("swap") or "0"))
         except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
-            raise InProgressHistoryError(f"closed trade {row.get('closeTradeId')} has unparseable values") from exc
+            raise InProgressHistoryError(f"closed trade {close_id} has unparseable values") from exc
+        if not all(value.is_finite() for value in (net, profit, commission, swap)):
+            raise InProgressHistoryError(f"closed trade {close_id} contains a non-finite financial value")
+        if open_ms <= 0 or close_ms < open_ms:
+            raise InProgressHistoryError(f"closed trade {close_id} has invalid open/close timestamps")
         if profit + commission + swap != net:
-            raise InProgressHistoryError(f"closed trade {row.get('closeTradeId')}: netProfit != profit + commission + swap")
-        parsed.append({"id": str(row.get("closeTradeId")), "position_id": str(row.get("positionId") or row.get("closeTradeId")),
-                       "open_ms": open_ms, "close_ms": close_ms, "net": net, "commission": commission})
+            raise InProgressHistoryError(f"closed trade {close_id}: netProfit != profit + commission + swap")
+        position_id = str(row.get("positionId") or close_id).strip()
+        item = {"id": close_id, "position_id": position_id, "open_ms": open_ms,
+                "close_ms": close_ms, "net": net, "commission": commission}
+        previous = parsed_by_id.get(close_id)
+        if previous is not None:
+            if previous != item:
+                raise InProgressHistoryError(f"duplicate closeTradeId {close_id} has conflicting broker values")
+            continue
+        parsed_by_id[close_id] = item
+    parsed = list(parsed_by_id.values())
     parsed.sort(key=lambda r: (r["close_ms"], r["id"]))
     return parsed
 
 
 def _parse_open(rows: list[dict]) -> list[dict]:
-    parsed = []
+    """Normalize current open positions, deduplicating by broker position ID."""
+    parsed_by_id: dict[str, dict[str, Any]] = {}
     for row in rows:
+        if not isinstance(row, dict):
+            raise InProgressHistoryError("open-position snapshot contains a non-object row")
+        position_id = str(row.get("id") or "").strip()
+        if not position_id:
+            raise InProgressHistoryError("open position has no broker position ID")
         raw = row.get("openDate")
         try:
             open_ms = int(Decimal(str(raw)))
         except (TypeError, ValueError, InvalidOperation) as exc:
-            raise InProgressHistoryError(f"open position {row.get('id')} has no parseable openDate") from exc
-        parsed.append({"position_id": str(row.get("id")), "open_ms": open_ms})
-    return parsed
+            raise InProgressHistoryError(f"open position {position_id} has no parseable openDate") from exc
+        if open_ms <= 0:
+            raise InProgressHistoryError(f"open position {position_id} has an invalid openDate")
+        item = {"position_id": position_id, "open_ms": open_ms}
+        previous = parsed_by_id.get(position_id)
+        if previous is not None and previous != item:
+            raise InProgressHistoryError(f"duplicate open position {position_id} has conflicting broker values")
+        parsed_by_id[position_id] = item
+    return list(parsed_by_id.values())
 
 
 def _field(value: Any, status: str, source: str, *, required: bool, detail: str | None = None) -> dict:
@@ -220,14 +268,20 @@ def compute_in_progress_state(*, closed_rows: list[dict], open_rows: list[dict],
                         f"of {len(since)} close(s) since the reset at {start.isoformat()}"))
             across = sorted({r["position_id"] for r in closed if r["open_ms"] < start_ms <= r["close_ms"]}
                             | {p["position_id"] for p in opened if p["open_ms"] < start_ms})
+            equity_baseline_required = rules.daily_mode != "START_OF_DAY_BALANCE"
             if across:
-                unavailable("today_start_equity",
-                            f"{len(across)} position(s) were open across the daily reset at {start.isoformat()} "
-                            f"({', '.join(across[:5])}); their unrealized P&L at that instant is not in broker history "
-                            "and no reset-time equity snapshot is stored")
+                reason = (f"{len(across)} position(s) were open across the daily reset at {start.isoformat()} "
+                          f"({', '.join(across[:5])}); their unrealized P&L at that instant is not in broker history "
+                          "and no reset-time equity snapshot is stored")
+                if equity_baseline_required:
+                    unavailable("today_start_equity", reason)
+                else:
+                    fields["today_start_equity"] = _field(
+                        None, "NOT_REQUIRED", SOURCE, required=False,
+                        detail=reason + "; the selected START_OF_DAY_BALANCE rule does not use reset-time equity")
             else:
                 fields["today_start_equity"] = _field(
-                    _money(start_balance), "VERIFIED", SOURCE + "_FLAT_AT_RESET", required=True,
+                    _money(start_balance), "VERIFIED", SOURCE + "_FLAT_AT_RESET", required=equity_baseline_required,
                     detail=(f"No position was open at the reset instant {start.isoformat()} (checked {len(closed)} closed "
                             f"trade(s) and {len(opened)} open position(s)), so equity equalled the start balance"))
 
@@ -251,30 +305,47 @@ def compute_in_progress_state(*, closed_rows: list[dict], open_rows: list[dict],
                    + ("" if hwb_required else f"; not used by the {rules.max_mode} maximum-drawdown rule"))
     hwe_required = rules.max_mode in TRAILING_EQUITY_MODES
     if hwe_required:
-        unavailable("existing_high_water_equity",
-                    "Intratrade equity peaks are not in TradeLocker closed-trade history and AlgoAgentX stores only "
-                    "the latest equity snapshot, not a continuous equity history")
+        # A genuinely untouched account has no unobserved intratrade peak: complete
+        # empty history, no open positions and balance/equity still equal to the
+        # funded starting size prove the current equity is the historical high.
+        fresh_flat = (reconciled and not closed and not opened and bal is not None and eq is not None
+                      and abs(bal - rules.initial) <= RECONCILE_TOLERANCE
+                      and abs(eq - bal) <= RECONCILE_TOLERANCE)
+        if fresh_flat:
+            fields["existing_high_water_equity"] = _field(
+                _money(max(rules.initial, eq)), "VERIFIED", SOURCE + "_FRESH_FLAT_ACCOUNT", required=True,
+                detail="Complete broker history is empty, no positions are open, and balance equals equity at the funded starting size")
+        else:
+            unavailable("existing_high_water_equity",
+                        "Intratrade equity peaks are not in TradeLocker closed-trade history and AlgoAgentX stores only "
+                        "the latest equity snapshot, not a continuous equity history")
     else:
         fields["existing_high_water_equity"] = _field(None, "NOT_REQUIRED", SOURCE, required=False,
                                                       detail=f"Not used by the {rules.max_mode} maximum-drawdown rule")
 
     # ---- trading / qualifying days
     today_traded = None
-    if not reconciled or scope_issue:
+    values_traded_rule_dates: list[str] = []
+    values_qualifying_rule_dates: list[str] = []
+    closed_trade_days: dict | None = None
+    if not reconciled or (scope_issue and closed):
+        # Day counts are qualification reporting. When only they are unavailable (a later phase whose start
+        # is not in the history), the financial derivation stays usable and the days are UNVERIFIED.
         reason = history_issue or scope_issue
-        unavailable("completed_trading_days", reason)
-        unavailable("completed_qualifying_days", reason)
+        unavailable("completed_trading_days", reason, required=not reconciled)
+        unavailable("completed_qualifying_days", reason, required=not reconciled)
     else:
-        first_open: dict[str, int] = {}
-        for r in closed + opened:
-            first_open[r["position_id"]] = min(r["open_ms"], first_open.get(r["position_id"], r["open_ms"]))
-        traded_days = {_rule_day(_utc_ms(ms), rules.timezone, rules.reset) for ms in first_open.values()}
+        # A trading day is a funded rule date with a CLOSED trade (broker exit time); open positions never count.
+        traded_days = {_rule_day(_utc_ms(r["close_ms"]), rules.timezone, rules.reset) for r in closed}
+        from .funded_trading_days import build_cache
+        closed_trade_days = build_cache(closed, tz_name=rules.timezone, reset=rules.reset)
         past = sorted(d for d in traded_days if d < rule_day)
         today_traded = rule_day in traded_days
+        values_traded_rule_dates = sorted(d.isoformat() for d in traded_days)
         fields["completed_trading_days"] = _field(
             len(past), "VERIFIED", SOURCE, required=True,
-            detail=(f"Completed funded days before {rule_day.isoformat()} on which a new position opened "
-                    f"({len(first_open)} position(s)); today traded: {'yes' if today_traded else 'no'}"))
+            detail=(f"Completed funded days before {rule_day.isoformat()} on which a trade closed "
+                    f"({len(closed)} closed trade(s)); today traded: {'yes' if today_traded else 'no'}"))
         if rules.qualifying_mode == "MIN_PROFIT_DAY":
             if rules.min_profit_pct is None:
                 unavailable("completed_qualifying_days", "Profile MIN_PROFIT_DAY rule has no minimum_qualifying_day_profit_pct")
@@ -285,11 +356,13 @@ def compute_in_progress_state(*, closed_rows: list[dict], open_rows: list[dict],
                     d = _rule_day(_utc_ms(r["close_ms"]), rules.timezone, rules.reset)
                     day_net[d] = day_net.get(d, Decimal("0")) + r["net"]
                 qualifying = [d for d in past if day_net.get(d, Decimal("0")) >= threshold]
+                values_qualifying_rule_dates = sorted(d.isoformat() for d in qualifying)
                 fields["completed_qualifying_days"] = _field(
                     len(qualifying), "VERIFIED", SOURCE, required=True,
                     detail=(f"Traded days whose net realized result reached {_money(threshold)} "
                             f"({rules.min_profit_pct * 100:.2f}% of {_money(rules.initial)})"))
         else:
+            values_qualifying_rule_dates = sorted(d.isoformat() for d in past)
             fields["completed_qualifying_days"] = _field(len(past), "VERIFIED", SOURCE, required=True,
                                                          detail=f"{rules.qualifying_mode}: every traded day qualifies")
 
@@ -300,10 +373,15 @@ def compute_in_progress_state(*, closed_rows: list[dict], open_rows: list[dict],
             f = fields.get(key) or {}
             if f.get("status") == "VERIFIED" and f.get("required"):
                 values[key] = f["value"]
-        values["today_traded"] = bool(today_traded)
+        if closed_trade_days is not None:
+            values["today_traded"] = bool(today_traded)
+            values["traded_rule_dates"] = values_traded_rule_dates
+            values["qualifying_rule_dates"] = values_qualifying_rule_dates
+            values["closed_trade_days"] = closed_trade_days
     daily_baseline = {"STATIC_INITIAL_BALANCE": "today_start_equity minus a fixed allowance of initial size x daily %",
                       "START_OF_DAY_BALANCE": "today_start_balance x (1 - daily %)",
-                      "START_OF_DAY_EQUITY": "today_start_equity x (1 - daily %)"}.get(rules.daily_mode, "unsupported")
+                      "START_OF_DAY_EQUITY": "today_start_equity x (1 - daily %)",
+                      "START_OF_DAY_HIGHER_OF_BALANCE_OR_EQUITY": "the higher of today_start_balance and today_start_equity x (1 - daily %)"}.get(rules.daily_mode, "unsupported")
     return {
         "supported": True, "status": status, "values": values, "fields": fields, "missing": missing,
         "synced_at": synced_at.isoformat(),
@@ -362,12 +440,20 @@ async def derive_in_progress_state(db, broker, profile_snapshot: dict, phase_num
     synced_at = datetime.now(timezone.utc)
     try:
         adapter = get_broker_adapter(broker, db)
+        # Read complete history and positions first, then sample current financials last.
+        # A slow history walk must never make an earlier balance/equity read look current.
+        history = await _read(adapter.get_closed_trades_history, attempts=1)
+        open_rows = await _read(adapter.get_open_positions_raw)
         info = await _read(adapter.get_account_info)
         if not isinstance(info, dict) or not info.get("connected"):
             raise RuntimeError(str((info or {}).get("message") if isinstance(info, dict) else "") or "Broker is not connected")
-        # The adapter retries a rate-limited page itself (keeping progress); never restart the whole walk.
-        history = await _read(adapter.get_closed_trades_history, attempts=1)
-        open_rows = await _read(adapter.get_open_positions_raw)
+        broker_sample_at = _broker_snapshot_time(info.get("snapshot_at"))
+        wall_now = datetime.now(timezone.utc)
+        if broker_sample_at is None or (wall_now - broker_sample_at).total_seconds() > 300 or broker_sample_at > wall_now + timedelta(seconds=30):
+            raise RuntimeError("Broker did not provide a fresh, verifiable financial snapshot timestamp")
+        # Rule-date math and persisted snapshot provenance use the broker's own sample
+        # time, not the worker's earlier poll-start time.
+        synced_at = broker_sample_at
         if info_sink is not None:
             info_sink.clear()
             info_sink.update(info)
@@ -389,4 +475,4 @@ async def derive_in_progress_state(db, broker, profile_snapshot: dict, phase_num
     return compute_in_progress_state(
         closed_rows=history.get("rows") or [], open_rows=open_rows or [], history_complete=bool(history.get("complete")),
         balance=info.get("balance"), equity=equity, currency=info.get("currency"), rules=rules,
-        now=now or synced_at, synced_at=synced_at)
+        now=synced_at, synced_at=synced_at)

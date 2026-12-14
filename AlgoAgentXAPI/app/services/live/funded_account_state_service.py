@@ -29,8 +29,9 @@ from sqlalchemy.orm import noload
 
 from ...core.config import settings
 from ...db.models import BrokerAccount, FundedAccountStateEvent, FundedBrokerAccountState
-from ..funded_backtest.rule_engine import calculate_daily_floor, calculate_max_loss_floor
+from ..funded_backtest.rule_engine import calculate_max_loss_floor
 from ..funded_backtest.snapshots import build_profile_snapshot
+from .funded_daily_rule import HIGHER_OF_BALANCE_EQUITY, daily_clock, daily_mode, daily_reference, live_daily_floor
 from .funded_guard_service import validate_funded_profile_for_user
 
 logger = logging.getLogger(__name__)
@@ -151,10 +152,21 @@ def daily_floor_of(state: FundedBrokerAccountState) -> Decimal | None:
     rules = state.phase_rules_snapshot or {}
     if state.daily_rule_date is None:
         return None
-    return calculate_daily_floor(
-        rules.get("daily_drawdown_mode"), initial_balance=state.initial_account_size,
+    return live_daily_floor(
+        daily_mode_of(state), initial_balance=state.initial_account_size,
         start_balance=state.daily_baseline_balance, start_equity=state.daily_baseline_equity,
         drawdown_pct=rules.get("daily_drawdown_pct"))
+
+
+def daily_mode_of(state: FundedBrokerAccountState) -> str:
+    return daily_mode(getattr(state, "profile_snapshot", None), (state.phase_rules_snapshot or {}).get("daily_drawdown_mode"))
+
+
+def daily_reference_of(state: FundedBrokerAccountState) -> Decimal | None:
+    """The fixed reference of the current funded day, for rules that use one."""
+    if state.daily_rule_date is None or daily_mode_of(state) != HIGHER_OF_BALANCE_EQUITY:
+        return None
+    return daily_reference(state.daily_baseline_balance, state.daily_baseline_equity)
 
 
 def build_state_snapshot(state: FundedBrokerAccountState) -> dict[str, Any]:
@@ -180,8 +192,9 @@ def build_state_snapshot(state: FundedBrokerAccountState) -> dict[str, Any]:
             "baseline_balance": _money(state.daily_baseline_balance),
             "baseline_equity": _money(state.daily_baseline_equity),
             "baseline_at": _iso(state.daily_baseline_at),
-            "drawdown_mode": rules.get("daily_drawdown_mode"),
+            "drawdown_mode": daily_mode_of(state) or None,
             "drawdown_pct": _iso(rules.get("daily_drawdown_pct")),
+            "reference": _money(daily_reference_of(state)),
             "floor": _money(daily_floor_of(state)),
         },
         "max_drawdown": {
@@ -293,9 +306,7 @@ async def assign_funded_profile(
         snapshot = profile_snapshot
     rules = _phase_rules(snapshot, phase_number)
     _validate_drawdown_rules(rules)
-    rules_cfg = (snapshot.get("profile") or {}).get("rules_json") or {}
-    tz_name = str(rules_cfg.get("rule_timezone") or "UTC")
-    reset_text = str(rules_cfg.get("daily_reset_time") or "00:00")[:5]
+    tz_name, reset_text = daily_clock(snapshot)
     rule_date_for(datetime.now(timezone.utc), tz_name, reset_text)  # validates both
 
     frozen = dict(
@@ -320,7 +331,11 @@ async def assign_funded_profile(
                 raise FundedAccountStateError("Released funded account cannot be re-assigned yet: " + "; ".join(blockers))
             previous = {"previous_profile_id": str(state.profile_id), "previous_phase_number": int(state.phase_number),
                         "previous_profile_version": _snapshot_version(state.profile_snapshot)}
+            # Open risk belongs to the account, not to the assignment: it stays counted.
+            risk = {k: getattr(state, k) for k in ("reserved_risk", "open_exposure_risk", "unknown_exposure_count")}
             _reset_runtime_progress(state)
+            for key, value in risk.items():
+                setattr(state, key, value)
             state.status = "PENDING_VERIFICATION"
             for key, value in frozen.items():
                 setattr(state, key, value)
@@ -400,9 +415,75 @@ def _activation_block(state: FundedBrokerAccountState, equity: Decimal, at: date
     return None
 
 
+def _days_derived(initialization: dict[str, Any]) -> bool:
+    """The derivation verified both day counts (otherwise they are reported UNVERIFIED)."""
+    fields = (initialization.get("auto_derivation") or {}).get("fields") or {}
+    return all(str((fields.get(key) or {}).get("status") or "").upper() == "VERIFIED"
+               for key in ("completed_trading_days", "completed_qualifying_days"))
+
+
+def _verified_initialization(initialization: dict[str, Any] | None, state: FundedBrokerAccountState,
+                             current_rule_date: date) -> bool:
+    """Accept only server-derived, complete broker-history reconciliation for this rule date."""
+    if not isinstance(initialization, dict):
+        return False
+    derivation = initialization.get("auto_derivation")
+    if not isinstance(derivation, dict):
+        return False
+    reconciliation = derivation.get("reconciliation")
+    if not isinstance(reconciliation, dict) or not reconciliation.get("reconciled") or not reconciliation.get("history_complete"):
+        return False
+    if str(derivation.get("rule_date") or "") != current_rule_date.isoformat():
+        return False
+    fields = derivation.get("fields")
+    if not isinstance(fields, dict):
+        return False
+    daily_mode = str((state.phase_rules_snapshot or {}).get("daily_drawdown_mode") or "").upper()
+    # Trading/qualifying days are reporting: unavailable days activate as UNVERIFIED, never as zero-verified.
+    required = ["today_start_balance"]
+    if daily_mode != "START_OF_DAY_BALANCE":
+        required.append("today_start_equity")
+    if any(str((fields.get(key) or {}).get("status") or "").upper() != "VERIFIED" for key in required):
+        return False
+    if daily_mode == "START_OF_DAY_BALANCE" and str((fields.get("today_start_equity") or {}).get("status") or "").upper() not in {"VERIFIED", "NOT_REQUIRED"}:
+        return False
+    source = str(derivation.get("source") or "")
+    if source != "TRADELOCKER_BROKER_HISTORY":
+        return False
+    for key in ("traded_rule_dates", "qualifying_rule_dates") if _days_derived(initialization) else ():
+        raw_dates = initialization.get(key)
+        if not isinstance(raw_dates, list):
+            return False
+        try:
+            parsed = [date.fromisoformat(str(item)) for item in raw_dates]
+        except (TypeError, ValueError):
+            return False
+        if parsed != sorted(set(parsed)) or any(item > current_rule_date for item in parsed):
+            return False
+    if _days_derived(initialization):
+        traded_dates = [date.fromisoformat(str(item)) for item in initialization["traded_rule_dates"]]
+        qualifying_dates = [date.fromisoformat(str(item)) for item in initialization["qualifying_rule_dates"]]
+        if sum(1 for item in traded_dates if item < current_rule_date) != int(initialization.get("completed_trading_days", -1)):
+            return False
+        if len(qualifying_dates) != int(initialization.get("completed_qualifying_days", -1)):
+            return False
+        if bool(initialization.get("today_traded")) != (current_rule_date in traded_dates):
+            return False
+    rules = state.phase_rules_snapshot or {}
+    mode = str(state.max_drawdown_mode or rules.get("max_drawdown_mode") or "").upper()
+    if mode in {"TRAILING_BALANCE", "HIGH_WATER_MARK"} and str((fields.get("existing_high_water_balance") or {}).get("status") or "").upper() != "VERIFIED":
+        return False
+    if mode in {"TRAILING_EQUITY", "HIGH_WATER_MARK"} and str((fields.get("existing_high_water_equity") or {}).get("status") or "").upper() != "VERIFIED":
+        return False
+    return True
+
+
 async def record_verified_broker_snapshot(
     db: AsyncSession, *, broker_account_id: Any, balance: Any, equity: Any, snapshot_at: Any,
     currency: str | None = None, source: str = "BROKER_SYNC", now: datetime | None = None,
+    initialization: dict[str, Any] | None = None, balance_delta_verified: bool = False,
+    expected_prior_snapshot_at: Any = None, traded_rule_dates: list[str] | None = None,
+    closed_trades: list[dict[str, Any]] | None = None,
 ) -> SnapshotResult:
     """Apply one verified broker balance/equity snapshot to that account's funded state.
 
@@ -417,6 +498,11 @@ async def record_verified_broker_snapshot(
         return SnapshotResult("NO_FUNDED_STATE")
     if state.status == "CLOSED":
         return SnapshotResult("CLOSED", int(state.state_version), state.status)
+    if expected_prior_snapshot_at is not None:
+        expected_prior = _utc(expected_prior_snapshot_at)
+        if expected_prior is None or _utc(state.broker_snapshot_at) != expected_prior:
+            return SnapshotResult("STALE", int(state.state_version), state.status,
+                                  "Funded account snapshot changed while broker history was being reconciled; retry required")
     bal, eq, at = _dec(balance), _dec(equity), _utc(snapshot_at)
     if bal is None or eq is None or at is None or bal <= 0 or eq < 0 or at > now + MAX_FUTURE_SKEW:
         return SnapshotResult("INVALID", int(state.state_version), state.status,
@@ -425,31 +511,156 @@ async def record_verified_broker_snapshot(
         return SnapshotResult("STALE", int(state.state_version), state.status)
 
     from . import funded_account_lifecycle as lifecycle
-    previous_day, previous_balance = state.daily_rule_date, _dec(state.last_verified_balance)
-    state.last_verified_balance, state.last_verified_equity, state.broker_snapshot_at = bal, eq, at
-    if state.phase_started_at is None:
-        state.phase_started_at, state.phase_start_balance, state.phase_start_equity = at, bal, eq
-    day = rule_date_for(at, state.rule_timezone, state.daily_reset_time)
-    rolled = state.daily_rule_date != day
-    closed_day = None
-    if rolled:  # first verified snapshot of a funded trading day becomes its baseline
-        if previous_day is not None and previous_day < day:
-            closed_day = lifecycle.close_funded_day(state, previous_day, previous_balance)
-        state.daily_rule_date, state.daily_baseline_balance = day, bal
-        state.daily_baseline_equity, state.daily_baseline_at = eq, at
-    _apply_drawdown_reference(state, bal, eq, at)
+    day = rule_date_for(now, state.rule_timezone, state.daily_reset_time)
 
-    event_type, detail, outcome = "BROKER_SNAPSHOT_VERIFIED", {"source": source, "daily_rollover": rolled}, "UPDATED"
+    if currency and str(currency).upper() != str(state.account_currency or "").upper():
+        return SnapshotResult("INVALID", int(state.state_version), state.status,
+                              f"Broker currency {currency} does not match funded profile currency {state.account_currency}")
+
+    # A live balance/equity snapshot alone does not establish an account's daily
+    # baseline, high-water mark, completed days or phase history. Keep new
+    # assignments pending until the initialization worker supplies a complete,
+    # history-reconciled payload generated by funded_in_progress_state.
     if state.status == "PENDING_VERIFICATION":
+        if not _verified_initialization(initialization, state, day):
+            return SnapshotResult("PENDING_VERIFICATION", int(state.state_version), state.status,
+                                  "Complete broker history reconciliation is required before funded trading can be enabled")
+        init_values = dict(initialization or {})
+        try:
+            start_balance = _dec(init_values.get("today_start_balance"))
+            start_equity = _dec(init_values.get("today_start_equity"))
+            high_balance = _dec(init_values.get("existing_high_water_balance"))
+            high_equity = _dec(init_values.get("existing_high_water_equity"))
+            days_derived = _days_derived(init_values)
+            trading_days = int(init_values.get("completed_trading_days")) if days_derived else 0
+            qualifying_days = int(init_values.get("completed_qualifying_days")) if days_derived else 0
+        except (TypeError, ValueError):
+            return SnapshotResult("INVALID", int(state.state_version), state.status,
+                                  "Verified initialization contains invalid financial or trading-day values")
+        daily_mode = str((state.phase_rules_snapshot or {}).get("daily_drawdown_mode") or "").upper()
+        needs_start_equity = daily_mode != "START_OF_DAY_BALANCE"
+        if start_balance is None or start_balance <= 0 or (needs_start_equity and (start_equity is None or start_equity <= 0)):
+            return SnapshotResult("INVALID", int(state.state_version), state.status,
+                                  "Verified initialization is missing a required positive daily starting baseline")
+        if trading_days < 0 or qualifying_days < 0:
+            return SnapshotResult("INVALID", int(state.state_version), state.status,
+                                  "Verified initialization has negative completed-day counters")
+        rules = state.phase_rules_snapshot or {}
+        max_mode = str(state.max_drawdown_mode or rules.get("max_drawdown_mode") or "").upper()
+        if max_mode in {"TRAILING_BALANCE", "HIGH_WATER_MARK"} and (high_balance is None or high_balance < bal):
+            return SnapshotResult("INVALID", int(state.state_version), state.status,
+                                  "Verified initialization lacks a valid historical high-water balance")
+        if max_mode in {"TRAILING_EQUITY", "HIGH_WATER_MARK"} and (high_equity is None or high_equity < eq):
+            return SnapshotResult("INVALID", int(state.state_version), state.status,
+                                  "Verified initialization lacks a valid historical high-water equity")
+        state.daily_rule_date = day
+        init_window_start = _utc(((init_values.get("auto_derivation") or {}).get("window_start")))
+        state.daily_baseline_balance, state.daily_baseline_equity = start_balance, start_equity
+        state.daily_baseline_at = init_window_start or at
+        state.trading_days, state.qualifying_days = trading_days, qualifying_days
+        tracked_trades = sorted(set(str(x) for x in (init_values.get("traded_rule_dates") or []) if x))
+        tracked_qualifying = sorted(set(str(x) for x in (init_values.get("qualifying_rule_dates") or []) if x))
+        state.qualification_json = {
+            **(state.qualification_json or {}),
+            "traded_rule_dates": tracked_trades,
+            "qualifying_rule_dates": tracked_qualifying,
+            "history_verified": days_derived,
+            "history_verified_at": at.isoformat() if days_derived else None,
+            "history_verification_source": str(source),
+            **({"closed_trade_days": init_values["closed_trade_days"]} if init_values.get("closed_trade_days") else {}),
+        }
+        if tracked_trades:
+            state.last_trading_day = date.fromisoformat(tracked_trades[-1])
+        if bool(init_values.get("today_traded")):
+            from .funded_account_lifecycle import qualification_rules
+            state.last_trading_day = day
+            state.trading_days += 1
+            if qualification_rules(state)["mode"] != "MIN_PROFIT_DAY":
+                state.qualifying_days = state.trading_days
+                qualification = dict(state.qualification_json or {})
+                dates = set(str(x) for x in (qualification.get("qualifying_rule_dates") or []) if x)
+                dates.add(day.isoformat())
+                qualification["qualifying_rule_dates"] = sorted(dates)
+                state.qualification_json = qualification
+        if state.phase_started_at is None:
+            state.phase_started_at, state.phase_start_balance, state.phase_start_equity = at, state.initial_account_size, state.initial_account_size
+        if high_balance is not None:
+            state.high_water_balance = high_balance
+        if high_equity is not None:
+            state.high_water_equity = high_equity
+        state.last_verified_balance, state.last_verified_equity, state.broker_snapshot_at = bal, eq, at
+        _apply_drawdown_reference(state, bal, eq, at)
         blocked = _activation_block(state, eq, at, currency, now)
-        if blocked is None:
-            state.status, event_type, outcome = "ACTIVE", "ACCOUNT_ACTIVATED", "ACTIVATED"
+        if blocked is not None:
+            return SnapshotResult("PENDING_VERIFICATION", int(state.state_version), state.status, blocked)
+        state.status = "ACTIVE"
+        transition = lifecycle.evaluate_snapshot(state, balance=bal, equity=eq, at=at, rolled=False,
+                                                 daily_floor=daily_floor_of(state))
+        event_type, detail, outcome = "ACCOUNT_ACTIVATED", {
+            "source": source, "history_reconciled": True, "rule_date": day.isoformat(),
+            "daily_baseline_balance": _money(start_balance), "daily_baseline_equity": _money(start_equity),
+        }, "ACTIVATED"
+    else:
+        # Do not invent a new daily baseline from the first snapshot after worker
+        # downtime. A separate historical reconciliation must establish it. Until
+        # then the reservation guard sees a rule-date mismatch and blocks entries.
+        if state.daily_rule_date != day:
+            return SnapshotResult("SYNC_PENDING", int(state.state_version), state.status,
+                                  f"Daily baseline for funded rule date {day.isoformat()} requires broker-history reconciliation")
+        if currency and str(currency).upper() != str(state.account_currency or "").upper():
+            return SnapshotResult("INVALID", int(state.state_version), state.status,
+                                  f"Broker currency {currency} does not match funded profile currency {state.account_currency}")
+        prior_balance = _dec(state.last_verified_balance)
+        balance_changed = prior_balance is not None and bal != prior_balance
+        if balance_changed and not balance_delta_verified:
+            return SnapshotResult("SYNC_PENDING", int(state.state_version), state.status,
+                                  "Broker balance changed; complete delta trade-history reconciliation is required")
+        financial_changed = (balance_changed or eq != _dec(state.last_verified_equity))
+        if balance_delta_verified:
+            qualification = dict(state.qualification_json or {})
+            qualification.pop("broker_sync_pending", None)
+            qualification.pop("broker_sync_pending_at", None)
+            qualification.pop("broker_sync_attempts", None)
+            qualification.pop("broker_sync_last_attempt_at", None)
+            qualification.pop("broker_sync_retry_after", None)
+            state.qualification_json = qualification
+            from .funded_trading_days import merge_closed_trades
+            if closed_trades is not None:
+                merge_closed_trades(state, closed_trades, current_day=day, now=now, source=source)
+                qualification = dict(state.qualification_json or {})
+            known_traded = set(str(x) for x in (qualification.get("traded_rule_dates") or []) if x)
+            from .funded_account_lifecycle import note_trading_day
+            for raw_day in sorted(set(str(x) for x in (traded_rule_dates or []) if x)):
+                trade_day = date.fromisoformat(raw_day)
+                if trade_day == day and raw_day not in known_traded:
+                    note_trading_day(state, trade_day)
+                    known_traded.add(raw_day)
+                # An earlier, not yet counted day is left to funded_trading_days: day counting is
+                # reporting and must not hold back a reconciled balance.
+            qualification = dict(state.qualification_json or {})
+            qualification.pop("broker_sync_pending", None)
+            qualification.pop("broker_sync_pending_at", None)
+            qualification.pop("broker_sync_attempts", None)
+            qualification.pop("broker_sync_last_attempt_at", None)
+            qualification.pop("broker_sync_retry_after", None)
+            qualification["traded_rule_dates"] = sorted(known_traded)
+            state.qualification_json = qualification
+        state.last_verified_balance, state.last_verified_equity, state.broker_snapshot_at = bal, eq, at
+        if state.phase_started_at is None:
+            state.phase_started_at, state.phase_start_balance, state.phase_start_equity = at, bal, eq
+        if financial_changed:
+            _apply_drawdown_reference(state, bal, eq, at)
+            transition = lifecycle.evaluate_snapshot(state, balance=bal, equity=eq, at=at, rolled=False,
+                                                     daily_floor=daily_floor_of(state))
+            event_type, detail, outcome = "BROKER_SNAPSHOT_VERIFIED", {"source": source, "daily_rollover": False,
+                                                                         "risk_recalculated": True}, "UPDATED"
         else:
-            detail["activation_blocked_reason"] = blocked
-    if closed_day is not None:
-        detail["closed_day"] = closed_day
-    transition = lifecycle.evaluate_snapshot(state, balance=bal, equity=eq, at=at, rolled=rolled,
-                                             daily_floor=daily_floor_of(state))
+            # Keep the broker freshness clock current, but do not rerun drawdown,
+            # target or lifecycle calculations for an unchanged financial sample.
+            transition = lifecycle.Transition()
+            event_type, detail, outcome = "BROKER_SNAPSHOT_REFRESHED", {"source": source,
+                                                                          "daily_rollover": False,
+                                                                          "risk_recalculated": False}, "UPDATED"
     if transition.event_type is not None:
         if outcome == "ACTIVATED":
             detail["activated"] = True
@@ -481,6 +692,141 @@ async def record_verified_broker_snapshot(
     return SnapshotResult(outcome, int(state.state_version), state.status, detail.get("activation_blocked_reason"))
 
 
+async def record_daily_broker_reconciliation(
+    db: AsyncSession, *, broker_account_id: Any, expected_snapshot_at: Any, balance: Any, equity: Any,
+    currency: str | None, snapshot_at: Any, daily_rule_date: date, reset_at: datetime,
+    daily_baseline_balance: Any, daily_baseline_equity: Any, high_water_balance: Any,
+    high_water_equity: Any, day_closings: list[dict[str, Any]], traded_rule_dates: list[str],
+    source: str = "BROKER_HISTORY_DELTA", now: datetime | None = None,
+    closed_trades: list[dict[str, Any]] | None = None,
+) -> SnapshotResult:
+    """Atomically apply a delta-history daily reset reconciliation to the account state.
+
+    `day_closings` contains verified closing balances for each missed funded rule day.
+    The caller must have reconciled the balance delta to broker closed-trade net P&L.
+    """
+    now = now or datetime.now(timezone.utc)
+    state = await _lock_state(db, _uuid(broker_account_id))
+    if state is None:
+        return SnapshotResult("NO_FUNDED_STATE")
+    if state.status == "CLOSED":
+        return SnapshotResult("CLOSED", int(state.state_version), state.status)
+    if state.status not in {"ACTIVE", "DAY_PAUSED", "TARGET_PENDING_QUALIFICATION"}:
+        return SnapshotResult("INVALID", int(state.state_version), state.status,
+                              f"Account status {state.status} cannot be daily-reconciled")
+    expected = _utc(expected_snapshot_at)
+    if expected is None or state.broker_snapshot_at is None or expected != state.broker_snapshot_at:
+        return SnapshotResult("STALE", int(state.state_version), state.status,
+                              "Account snapshot changed while daily history was being reconciled; retry required")
+    bal, eq, at = _dec(balance), _dec(equity), _utc(snapshot_at)
+    start_b, start_e = _dec(daily_baseline_balance), _dec(daily_baseline_equity)
+    high_b, high_e = _dec(high_water_balance), _dec(high_water_equity)
+    daily_mode = str((state.phase_rules_snapshot or {}).get("daily_drawdown_mode") or "").upper()
+    needs_start_equity = daily_mode != "START_OF_DAY_BALANCE"
+    required_values = (bal, eq, at, start_b, high_b, high_e) + ((start_e,) if needs_start_equity else ())
+    if any(x is None for x in required_values) or bal <= 0 or eq < 0 or start_b <= 0 or (needs_start_equity and start_e <= 0):
+        return SnapshotResult("INVALID", int(state.state_version), state.status,
+                              "Daily reconciliation is missing a required broker snapshot, baseline or high-water reference")
+    if at > now + MAX_FUTURE_SKEW or (now - at).total_seconds() > int(getattr(settings, "live_account_snapshot_stale_seconds", 300) or 300):
+        return SnapshotResult("INVALID", int(state.state_version), state.status, "Broker snapshot is stale or has a future timestamp")
+    if at <= state.broker_snapshot_at:
+        return SnapshotResult("STALE", int(state.state_version), state.status)
+    if currency and str(currency).upper() != str(state.account_currency or "").upper():
+        return SnapshotResult("INVALID", int(state.state_version), state.status,
+                              f"Broker currency {currency} does not match funded profile currency {state.account_currency}")
+    current_day = rule_date_for(now, state.rule_timezone, state.daily_reset_time)
+    if daily_rule_date != current_day or daily_rule_date <= (state.daily_rule_date or date.min):
+        return SnapshotResult("INVALID", int(state.state_version), state.status,
+                              "Daily reconciliation rule date is not newer than the stored funded rule date")
+    if state.daily_rule_date is None or state.daily_baseline_balance is None:
+        return SnapshotResult("INVALID", int(state.state_version), state.status, "Previous daily baseline is missing")
+
+    from . import funded_account_lifecycle as lifecycle
+    prior_day = state.daily_rule_date
+    closings = {date.fromisoformat(str(item["rule_date"])): _dec(item.get("balance")) for item in day_closings}
+    if any(value is None or value <= 0 for value in closings.values()):
+        return SnapshotResult("INVALID", int(state.state_version), state.status, "A verified daily closing balance is invalid")
+    from .funded_trading_days import mark_unverified, merge_closed_trades
+    if closed_trades is None:
+        mark_unverified(state, "The broker close history was unavailable at the daily reset; trading days are being re-read.",
+                        now=now, retry_seconds=0)
+    else:
+        merge_closed_trades(state, closed_trades, current_day=daily_rule_date, now=now, source=source)
+    known_traded = set(str(x) for x in ((state.qualification_json or {}).get("traded_rule_dates") or []) if x)
+    supplied_traded = set(str(x) for x in traded_rule_dates if x)
+    # Process each closing day in order so MIN_PROFIT_DAY evaluates each day's own
+    # reconciled start/end balance and cannot accidentally qualify a later day.
+    cursor = prior_day
+    while cursor < daily_rule_date:
+        closing_balance = closings.get(cursor)
+        if closing_balance is None:
+            return SnapshotResult("INVALID", int(state.state_version), state.status,
+                                  f"Missing verified closing balance for funded rule date {cursor.isoformat()}")
+        if cursor.isoformat() in supplied_traded and cursor.isoformat() not in known_traded:
+            # note_trading_day is idempotent for already-counted days; the date cache
+            # also makes backfilled missed dates explicit and prevents duplicate events.
+            if state.last_trading_day is None or cursor > state.last_trading_day:
+                lifecycle.note_trading_day(state, cursor)
+            known_traded.add(cursor.isoformat())
+            qualification = dict(state.qualification_json or {})
+            qualification["traded_rule_dates"] = sorted(known_traded)
+            state.qualification_json = qualification
+        lifecycle.close_funded_day(state, cursor, closing_balance)
+        state.daily_baseline_balance = closing_balance
+        cursor += timedelta(days=1)
+
+    # The currently open funded day may already contain manual/externally opened trades.
+    if daily_rule_date.isoformat() in supplied_traded and daily_rule_date.isoformat() not in known_traded:
+        if state.last_trading_day is None or daily_rule_date > state.last_trading_day:
+            lifecycle.note_trading_day(state, daily_rule_date)
+        known_traded.add(daily_rule_date.isoformat())
+    known_traded.update(supplied_traded)
+    q = dict(state.qualification_json or {})
+    q.pop("broker_sync_pending", None)
+    q.pop("broker_sync_pending_at", None)
+    q.pop("broker_sync_attempts", None)
+    q.pop("broker_sync_last_attempt_at", None)
+    q.pop("broker_sync_retry_after", None)
+    q["traded_rule_dates"] = sorted(known_traded)
+    state.qualification_json = q
+
+    state.daily_rule_date = daily_rule_date
+    state.daily_baseline_balance, state.daily_baseline_equity = start_b, start_e
+    state.daily_baseline_at = reset_at
+    state.high_water_balance = max(_dec(state.high_water_balance) or high_b, high_b)
+    state.high_water_equity = max(_dec(state.high_water_equity) or high_e, high_e)
+    state.last_verified_balance, state.last_verified_equity, state.broker_snapshot_at = bal, eq, at
+    _apply_drawdown_reference(state, bal, eq, at)
+    transition = lifecycle.evaluate_snapshot(state, balance=bal, equity=eq, at=at, rolled=True,
+                                             daily_floor=daily_floor_of(state))
+    event_type = transition.event_type or "FUNDED_DAILY_RECONCILED"
+    detail = {"source": source, "previous_rule_date": prior_day.isoformat(),
+              "rule_date": daily_rule_date.isoformat(), "daily_baseline_balance": _money(start_b),
+              "daily_baseline_equity": _money(start_e), "missed_days_reconciled": len(closings),
+              "risk_recalculated": True}
+    detail.update(transition.detail)
+    run = None
+    if transition.protection_trigger is not None:
+        from .funded_protection_service import open_protection
+        with db.no_autoflush:
+            provider = await _provider_code(db, state.broker_account_id)
+            state.lock_state_version = int(state.state_version) + 1
+            run = await open_protection(db, state, trigger=transition.protection_trigger,
+                                        reason=transition.protection_reason,
+                                        trigger_state_version=state.lock_state_version, provider_code=provider, now=now)
+        detail["protection_id"], detail["protection_status"] = str(run.id), run.status
+    await _emit(db, state, event_type, detail)
+    if transition.notifications or run is not None:
+        from .funded_protection_service import notify, notify_started
+        for ntype, severity, title, message in transition.notifications:
+            await notify(db, user_id=state.user_id, broker_account_id=state.broker_account_id, ntype=ntype,
+                         severity=severity, title=title, message=message,
+                         extra={"status": state.status, "event_type": event_type})
+        if run is not None:
+            await notify_started(db, run)
+    return SnapshotResult(transition.outcome or "UPDATED", int(state.state_version), state.status)
+
+
 async def _provider_code(db: AsyncSession, broker_account_id: Any) -> str | None:
     from ..brokers.factory import get_broker_code
     broker = await db.get(BrokerAccount, broker_account_id)
@@ -488,12 +834,6 @@ async def _provider_code(db: AsyncSession, broker_account_id: Any) -> str | None
         return get_broker_code(broker).upper() if broker is not None else None
     except Exception:
         return None
-
-
-async def mark_trading_day(db: AsyncSession, state: FundedBrokerAccountState, opened_at: datetime) -> bool:
-    """A new broker position was observed (caller holds the state row lock and emits the event)."""
-    from .funded_account_lifecycle import note_trading_day
-    return note_trading_day(state, rule_date_for(opened_at, state.rule_timezone, state.daily_reset_time))
 
 
 # --------------------------------------------------------------------------- broker-sync integration
@@ -515,31 +855,191 @@ async def account_state_schema_ready(db: AsyncSession, *, ttl_seconds: float = 3
     return bool(row)
 
 
-async def record_broker_snapshot_safely(
-    db: AsyncSession, *, broker_account_id: Any, info: dict[str, Any] | None, observed_at: datetime,
-    source: str,
-) -> SnapshotResult:
-    """Broker-sync hook. Never raises and never breaks the caller's transaction.
+async def _mark_broker_history_sync_pending(db: AsyncSession, broker_account_id: Any, *,
+                                            expected_snapshot_at: Any, reason: str,
+                                            now: datetime) -> SnapshotResult:
+    """Persist an account-wide entry block when a broker balance change cannot be reconciled."""
+    state = await _lock_state(db, _uuid(broker_account_id))
+    if state is None:
+        return SnapshotResult("NO_FUNDED_STATE")
+    expected = _utc(expected_snapshot_at)
+    if expected is None or _utc(state.broker_snapshot_at) != expected:
+        return SnapshotResult("STALE", int(state.state_version), state.status,
+                              "Funded account snapshot changed while sync was being checked; retry required")
+    qualification = dict(state.qualification_json or {})
+    message = str(reason)[:2000]
+    is_new_reason = qualification.get("broker_sync_pending") != message
+    try:
+        attempts = max(0, int(qualification.get("broker_sync_attempts") or 0)) + 1
+    except (TypeError, ValueError):
+        attempts = 1
+    # Avoid hammering TradeLocker report routes after an allowance/deadline failure.
+    # The original prior snapshot is intentionally retained until reconciliation succeeds.
+    retry_delay = min(900, 60 * (2 ** min(attempts - 1, 4)))
+    qualification.update({
+        "broker_sync_pending": message,
+        "broker_sync_pending_at": qualification.get("broker_sync_pending_at") or now.isoformat(),
+        "broker_sync_attempts": attempts,
+        "broker_sync_last_attempt_at": now.isoformat(),
+        "broker_sync_retry_after": (now + timedelta(seconds=retry_delay)).isoformat(),
+    })
+    state.qualification_json = qualification
+    await _emit(db, state,
+                "BROKER_HISTORY_SYNC_PENDING" if is_new_reason else "BROKER_HISTORY_SYNC_RETRY_SCHEDULED",
+                {"reason": message, "attempt": attempts, "retry_after": qualification["broker_sync_retry_after"]})
+    return SnapshotResult("SYNC_PENDING", int(state.state_version), state.status, message)
 
-    Runs in a SAVEPOINT of the caller's transaction, so the state change + outbox event commit
-    atomically with the caller's own broker-account update, and any failure here rolls back
-    only this savepoint.
+
+def _mark_qualification_history_unverified(state: FundedBrokerAccountState, *, reason: str,
+                                            now: datetime) -> None:
+    """Mark optional funded-day reporting unavailable without poisoning financial sync state."""
+    qualification = dict(state.qualification_json or {})
+    qualification["history_verified"] = False
+    qualification["history_verification_issue"] = str(reason)[:1000]
+    qualification["history_verification_checked_at"] = now.isoformat()
+    state.qualification_json = qualification
+
+
+async def _verify_tradelocker_balance_delta(db: AsyncSession, state: FundedBrokerAccountState,
+                                            info: dict[str, Any], *, now: datetime,
+                                            closed_sink: list[dict[str, Any]] | None = None
+                                            ) -> tuple[bool, list[str], str | None]:
+    """Verify a balance movement against broker closed trades; return (verified, traded days, issue).
+
+    Closed-trade history is mandatory when the broker balance changed because it is needed
+    to reconcile the financial delta. The same rows (`closed_sink`) update the trading-day cache,
+    so counting days needs no further request. Open positions are not trading-day evidence.
+    """
+    previous_at = _utc(state.broker_snapshot_at)
+    previous_balance = _dec(state.last_verified_balance)
+    current_balance = _dec(info.get("balance"))
+    if previous_at is None or previous_balance is None or current_balance is None:
+        return False, [], "A verified prior snapshot is required to reconcile the broker balance change"
+    from ...db.models import BrokerAccount
+    from ..brokers.factory import get_broker_adapter, get_broker_code
+    import asyncio
+    broker = await db.get(BrokerAccount, state.broker_account_id)
+    if broker is None or str(broker.status or "").upper() != "CONNECTED":
+        return False, [], "Broker account is disconnected; balance reconciliation cannot be completed"
+    provider = get_broker_code(broker).upper()
+    if provider != "TRADELOCKER":
+        return False, [], f"{provider} does not expose a verified delta-history capability; changed balance is not authorized"
+    stage = "adapter_initialization"
+    try:
+        adapter = get_broker_adapter(broker, db)
+        since_ms = int(previous_at.timestamp() * 1000)
+        stage = "delta_closed_trade_history"
+        from .funded_trading_days import history_since_ms
+        history = await asyncio.wait_for(
+            adapter.get_closed_trades_history(since_ms=history_since_ms(state, since_ms)), timeout=180)
+        if not isinstance(history, dict) or not history.get("complete"):
+            return False, [], "TradeLocker delta close-history is incomplete; changed balance cannot be reconciled"
+        stage = "delta_history_normalization"
+        from .funded_in_progress_state import RECONCILE_TOLERANCE, _parse_closed, _rule_day, _utc_ms
+        rows = _parse_closed(history.get("rows") or [])
+        closed = [row for row in rows if row["close_ms"] > since_ms]
+        net = sum((row["net"] for row in closed), Decimal("0"))
+        difference = current_balance - (previous_balance + net)
+        if abs(difference) > RECONCILE_TOLERANCE:
+            return False, [], (
+                f"Broker balance change does not reconcile: previous balance {previous_balance} + closed-trade net P&L "
+                f"{net} != current balance {current_balance} (difference {difference}). A deposit, withdrawal, "
+                "adjustment or missing history cannot be excluded; funded entries remain blocked."
+            )
+
+        if closed_sink is not None:
+            closed_sink.extend(rows)
+        trade_days = {_rule_day(_utc_ms(row["close_ms"]), state.rule_timezone, state.daily_reset_time) for row in closed}
+        logger.info("FUNDED_DELTA_HISTORY_PARSED account_suffix=%s closed_rows=%s pages=%s since_ms=%s",
+                    str(state.broker_account_id)[-4:], len(closed), history.get("pages"), since_ms)
+        return True, sorted(day.isoformat() for day in trade_days), None
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        # Do not discard the actual financial-history/parser failure: the prior version
+        # reduced all exceptions to RuntimeError. Never log raw broker payloads/credentials.
+        error_text = " ".join(str(exc).split())[:400] or "no exception message"
+        logger.exception(
+            "FUNDED_DELTA_RECONCILIATION_FAILED account_suffix=%s stage=%s error_type=%s error=%s",
+            str(state.broker_account_id)[-4:], stage, type(exc).__name__, error_text,
+        )
+        return False, [], (
+            f"Broker delta-history reconciliation failed at {stage} ({type(exc).__name__}: {error_text}); "
+            "funded entries remain blocked. See FUNDED_DELTA_RECONCILIATION_FAILED for the traceback."
+        )
+
+
+async def record_broker_snapshot_safely(
+    db: AsyncSession, *, broker_account_id: Any, info: dict[str, Any] | None = None, observed_at: datetime | None = None,
+    source: str = "BROKER_SYNC", balance: Any = None, equity: Any = None, snapshot_at: Any = None,
+    currency: str | None = None, initialization: dict[str, Any] | None = None,
+) -> SnapshotResult:
+    """Apply a snapshot only after required intraday balance deltas have reconciled.
+
+    An unchanged balance needs no history read. A changed balance is checked against TradeLocker's
+    paginated *delta* history since the last verified snapshot; unsupported, partial or mismatched
+    data persists an account-wide entry block. The full close-history walk is used only once at
+    initialization.
     """
     info = info if isinstance(info, dict) else {}
     if not info.get("connected"):
         return SnapshotResult("INVALID", reason="Broker account info not connected")
-    equity = info.get("equity") if info.get("equity") is not None else info.get("account_equity")
+    balance = info.get("balance") if balance is None else balance
+    equity = (info.get("equity") if info.get("equity") is not None else info.get("account_equity")) if equity is None else equity
+    # Only a timestamp supplied by the broker adapter (or an explicit trusted
+    # caller argument) may advance the verified funded snapshot. Request time is
+    # not evidence of when the broker sampled these financial values.
+    snapshot_at = info.get("snapshot_at") or snapshot_at
+    currency = info.get("currency") if currency is None else currency
+    now = observed_at or datetime.now(timezone.utc)
     try:
         if not await account_state_schema_ready(db):
             return SnapshotResult("NO_FUNDED_STATE", reason="Funded account state schema not migrated")
         async with db.begin_nested():
+            from ...db.models import FundedBrokerAccountState as _State
+            state = (await db.execute(select(_State).where(_State.broker_account_id == _uuid(broker_account_id)))).scalar_one_or_none()
+            verified_delta = False
+            traded_days: list[str] = []
+            closed_trades: list[dict[str, Any]] = []
+            expected_prior = None
+            if (state is not None and state.status in {"ACTIVE", "DAY_PAUSED", "TARGET_PENDING_QUALIFICATION"}
+                    and state.daily_rule_date == rule_date_for(now, state.rule_timezone, state.daily_reset_time)
+                    and _dec(balance) is not None and _dec(state.last_verified_balance) is not None):
+                balance_changed = _dec(balance) != _dec(state.last_verified_balance)
+                qualification_meta = dict(state.qualification_json or {})
+                pending_reason = qualification_meta.get("broker_sync_pending")
+                retry_after = _utc(qualification_meta.get("broker_sync_retry_after"))
+                if pending_reason and retry_after and now < retry_after:
+                    # Do not advance the funded financial cursor while an earlier balance
+                    # delta remains unresolved. Keep the exact prior snapshot for retry.
+                    return SnapshotResult("SYNC_PENDING", int(state.state_version), state.status,
+                                          f"Broker balance delta reconciliation retry is scheduled for {retry_after.isoformat()}")
+
+                # A changed balance or an already-pending financial delta MUST be reconciled.
+                # An unchanged balance means no new closed trade to count: the cached trading-day
+                # result stays valid, so it is neither re-read nor marked UNVERIFIED.
+                must_verify_financial_delta = balance_changed or bool(pending_reason)
+                if must_verify_financial_delta:
+                    expected_prior = state.broker_snapshot_at
+                    verified_delta, traded_days, reason = await _verify_tradelocker_balance_delta(
+                        db, state, info, now=now, closed_sink=closed_trades)
+                    if not verified_delta:
+                        return await _mark_broker_history_sync_pending(
+                            db, broker_account_id, expected_snapshot_at=expected_prior,
+                            reason=reason or "Broker balance change is unverified", now=now)
+                    if reason:
+                        # Financial delta is verified; only the day count is not. Do not turn
+                        # this into broker_sync_pending.
+                        _mark_qualification_history_unverified(state, reason=reason, now=now)
             return await record_verified_broker_snapshot(
-                db, broker_account_id=broker_account_id, balance=info.get("balance"), equity=equity,
-                snapshot_at=info.get("snapshot_at") or observed_at, currency=info.get("currency"), source=source)
+                db, broker_account_id=broker_account_id, balance=balance, equity=equity, snapshot_at=snapshot_at,
+                currency=currency, source=source, now=now, initialization=initialization,
+                balance_delta_verified=verified_delta, expected_prior_snapshot_at=expected_prior,
+                traded_rule_dates=traded_days, closed_trades=closed_trades if verified_delta else None)
     except Exception as exc:
-        logger.warning("FUNDED_ACCOUNT_STATE_SNAPSHOT_FAILED account_suffix=%s error_type=%s",
-                       str(broker_account_id)[-4:], type(exc).__name__)
-        return SnapshotResult("ERROR", reason=type(exc).__name__)
+        logger.exception("FUNDED_ACCOUNT_STATE_SNAPSHOT_FAILED account_suffix=%s source=%s error_type=%s",
+                         str(broker_account_id)[-4:], source, type(exc).__name__)
+        return SnapshotResult("ERROR", reason=f"{type(exc).__name__}: {' '.join(str(exc).split())[:300]}")
 
 
 # --------------------------------------------------------------------------- Phase 4 manual actions / view
@@ -583,6 +1083,26 @@ async def start_phase_transition_for_account(db: AsyncSession, *, broker_account
     return state
 
 
+async def account_history_verified(db: AsyncSession, state: FundedBrokerAccountState) -> bool:
+    """Whether this assignment has auditable complete-history initialization evidence."""
+    qualification = dict(state.qualification_json or {})
+    if qualification.get("broker_sync_pending"):
+        return False
+    if "history_verified" in qualification:
+        return bool(qualification.get("history_verified"))
+    # Compatibility with accounts initialized by the first funded auto-sync patch.
+    # Only the audited activation event carries the explicit history_reconciled flag;
+    # balance snapshots or a non-zero day counter are not sufficient evidence.
+    payload = (await db.execute(
+        select(FundedAccountStateEvent.payload)
+        .where(FundedAccountStateEvent.account_state_id == state.id,
+               FundedAccountStateEvent.event_type == "ACCOUNT_ACTIVATED")
+        .order_by(FundedAccountStateEvent.created_at.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    return bool(isinstance(payload, dict) and payload.get("history_reconciled"))
+
+
 async def funded_account_status(db: AsyncSession, broker_account_id: Any) -> dict[str, Any] | None:
     """Read-only account lifecycle + protection view for the Funded Live UI (None if not assigned/migrated)."""
     from sqlalchemy import select as _select
@@ -603,6 +1123,21 @@ async def funded_account_status(db: AsyncSession, broker_account_id: Any) -> dic
     snap = build_state_snapshot(state)
     t = target_rules(state)
     profile_snap = dict((state.profile_snapshot or {}).get("profile") or {})
+    qualification = qualification_progress(state)
+    qmeta = dict(state.qualification_json or {})
+    history_verified = await account_history_verified(db, state)
+    qualification["history_verified"] = history_verified
+    qualification["status"] = "VERIFIED" if history_verified else "UNVERIFIED"
+    # The requirement is a frozen profile rule: it is known whether or not broker history is available.
+    qualification["required_days"] = qualification.get("minimum_trading_days")
+    qualification["trading_days"] = int(state.trading_days or 0) if history_verified else None
+    qualification["qualifying_days"] = int(state.qualifying_days or 0) if history_verified else None
+    if not history_verified:
+        qualification["days_completed"] = None
+        qualification["met"] = False
+        qualification["evaluable"] = False
+        qualification["issue"] = str(qmeta.get("broker_sync_pending") or qmeta.get("history_verification_issue") or
+            "Complete verified broker trade history is not available for trading-day qualification.")
     return {
         "assignment": {"profile_id": str(state.profile_id), "profile_name": profile_snap.get("name"),
                        "profile_version": _snapshot_version(state.profile_snapshot), "phase_number": int(state.phase_number),
@@ -621,7 +1156,7 @@ async def funded_account_status(db: AsyncSession, broker_account_id: Any) -> dic
         "target": {"required": t["required"], "evaluable": t["evaluable"], "metric": t["metric"],
                    "value": _money(t["value"]), "issue": t["issue"],
                    "progress_pct": _iso(state.target_progress_pct), "reached_at": _iso(state.target_reached_at)},
-        "qualification": qualification_progress(state),
+        "qualification": qualification,
         "official_pass": {"confirmed_at": _iso(state.official_pass_confirmed_at), "note": state.official_pass_note,
                           "phase_transition_pending_at": _iso(state.phase_transition_pending_at)},
         "can_confirm_official_pass": state.status in ("PASS_READY", "TARGET_REACHED") and getattr(run, "status", None) == "VERIFIED_FLAT",
@@ -669,52 +1204,36 @@ async def funded_policy_blocks_account(db: AsyncSession, broker_account_id: Any)
             "STANDARD deployments and Standard copy trading cannot trade it")
 
 
-def _seed_existing_in_progress(state: FundedBrokerAccountState, init_cfg: dict, now: datetime) -> dict:
-    """Provider-supplied in-progress values only; nothing is reconstructed or guessed."""
-    seeded: dict[str, Any] = {}
-    start_b, start_e = _dec(init_cfg.get("today_start_balance")), _dec(init_cfg.get("today_start_equity"))
-    if start_b is None or start_e is None or start_b <= 0 or start_e <= 0:
-        raise FundedAccountStateError("EXISTING_IN_PROGRESS requires today_start_balance and today_start_equity")
-    state.daily_rule_date = rule_date_for(now, state.rule_timezone, state.daily_reset_time)
-    derived_day = ((init_cfg.get("auto_derivation") or {}).get("rule_date"))
-    if derived_day and derived_day != state.daily_rule_date.isoformat():
-        raise FundedAccountStateError(f"In-progress state was derived for funded day {derived_day}, but the current funded day "
-                                      f"is {state.daily_rule_date.isoformat()}; sync the broker and validate again")
-    state.daily_baseline_balance, state.daily_baseline_equity, state.daily_baseline_at = start_b, start_e, now
-    seeded["daily_baseline"] = {"rule_date": state.daily_rule_date.isoformat(), "balance": _money(start_b), "equity": _money(start_e)}
-    mode = str(state.max_drawdown_mode or "").upper()
-    for key, column, needed in (("existing_high_water_balance", "high_water_balance", mode in ("TRAILING_BALANCE", "HIGH_WATER_MARK")),
-                                ("existing_high_water_equity", "high_water_equity", mode in ("TRAILING_EQUITY", "HIGH_WATER_MARK"))):
-        value = _dec(init_cfg.get(key))
-        if value is None:
-            if needed:
-                raise FundedAccountStateError(f"{key} is required for the {mode} maximum-drawdown rule")
-            continue
-        setattr(state, column, value)
-        seeded[column] = _money(value)
-    for key, column in (("completed_trading_days", "trading_days"), ("completed_qualifying_days", "qualifying_days")):
-        if init_cfg.get(key) not in (None, ""):
-            setattr(state, column, max(0, int(init_cfg.get(key))))
-            seeded[column] = getattr(state, column)
-    if init_cfg.get("today_traded") is True:
-        # Broker history shows a position already opened on the current funded day: count that day
-        # once, exactly as note_trading_day would; its qualification is decided at the day rollover.
-        from .funded_account_lifecycle import qualification_rules
-        state.last_trading_day = state.daily_rule_date
-        state.trading_days = int(state.trading_days or 0) + 1
-        if qualification_rules(state)["mode"] != "MIN_PROFIT_DAY":
-            state.qualifying_days = state.trading_days
-        seeded.update(last_trading_day=state.daily_rule_date.isoformat(), trading_days=state.trading_days,
-                      qualifying_days=state.qualifying_days)
-    if init_cfg.get("auto_derivation"):
-        seeded["source"] = (init_cfg["auto_derivation"] or {}).get("source")
-    return seeded
+def funded_initialization_for(state: FundedBrokerAccountState | None, now: datetime) -> dict[str, Any]:
+    """Initialization status of a newly assigned deployment or follower, from its account's one state."""
+    status = getattr(state, "status", None)
+    if status in {"ACTIVE", "TARGET_PENDING_QUALIFICATION", "DAY_PAUSED"}:
+        return {"status": "READY", "attempts": 0, "reason": None,
+                "initialized_at": (state.broker_snapshot_at or now).isoformat(),
+                "source": "REUSED_VERIFIED_FUNDED_ACCOUNT_STATE"}
+    if status is not None and status != "PENDING_VERIFICATION":
+        return {"status": "BLOCKED", "attempts": 0,
+                "reason": f"The assigned funded account lifecycle is {status}; new entries cannot trade on this state."}
+    return {"status": "INITIALIZING", "attempts": 0, "reason": None,
+            "message": "Broker history reconciliation is queued; funded entries remain disabled until verified."}
+
+
+async def funded_followers_of_account(db: AsyncSession, broker_account_id: Any, *, exclude_source_id: Any = None) -> list:
+    """Enabled follower configurations trading this broker account (they have no deployment of their own)."""
+    from ...db.models import FundedCopyFollower as FF
+    from .funded_copy_service import copy_schema_ready
+    if not await copy_schema_ready(db):
+        return []
+    cond = [FF.broker_account_id == _uuid(broker_account_id), FF.enabled.is_(True)]
+    if exclude_source_id is not None:
+        cond.append(FF.source_deployment_id != _uuid(exclude_source_id))
+    return list((await db.execute(select(FF).where(*cond).order_by(FF.created_at))).scalars().all())
 
 
 async def ensure_account_state_for_deployment(db: AsyncSession, deployment, *, now: datetime | None = None) -> FundedBrokerAccountState | None:
     """One account state per funded broker account, frozen to the deployment's validated profile/phase.
 
-    * no state yet: assign (and, for EXISTING_IN_PROGRESS, seed only the provider-supplied baselines);
+    * no state yet: assign in PENDING_VERIFICATION; only the broker-history worker may initialize it;
     * same profile/phase: reuse as-is (an ACTIVE account's frozen rules are never touched);
     * different profile/phase: rejected, unless the state is still PENDING_VERIFICATION and no other
       funded deployment uses the account (re-assignment before verification).
@@ -743,7 +1262,10 @@ async def ensure_account_state_for_deployment(db: AsyncSession, deployment, *, n
         rows = (await db.execute(select(SD.funded_profile_id, SD.funded_phase_number, SD.funded_profile_snapshot).where(
             SD.broker_account_id == account, SD.id != deployment.id, func_upper(SD.account_policy_type) == "FUNDED",
             SD.status.notin_(INACTIVE_DEPLOYMENT_STATUSES)))).all()
-        # Only deployments bound to a DIFFERENT profile/phase/version conflict; ones already on the
+        rows = [tuple(r) for r in rows] + [
+            (f.funded_profile_id, f.funded_phase_number, f.funded_profile_snapshot)
+            for f in await funded_followers_of_account(db, account, exclude_source_id=deployment.id)]
+        # Only deployments/followers bound to a DIFFERENT profile/phase/version conflict; ones already on the
         # wanted assignment will share the re-assigned state.
         others = [r for r in rows if (str(r[0]), int(r[1] or 1), _snapshot_version(r[2])) != wanted]
         if state.status not in ("PENDING_VERIFICATION", "CLOSED") or others:
@@ -755,10 +1277,6 @@ async def ensure_account_state_for_deployment(db: AsyncSession, deployment, *, n
     state = await assign_funded_profile(db, broker_account_id=account, user_id=deployment.user_id,
                                         profile_id=deployment.funded_profile_id, phase_number=phase,
                                         profile_snapshot=getattr(deployment, "funded_profile_snapshot", None) or None)
-    if str(getattr(deployment, "funded_attach_mode", "") or "").upper() == "EXISTING_IN_PROGRESS" \
-            and state.status == "PENDING_VERIFICATION" and state.broker_snapshot_at is None:
-        seeded = _seed_existing_in_progress(state, dict(getattr(deployment, "funded_initialization_json", None) or {}), now)
-        await _emit(db, state, "ACCOUNT_IN_PROGRESS_SEEDED", seeded)
     return state
 
 
@@ -794,11 +1312,13 @@ async def assignment_release_blockers(db: AsyncSession, state: FundedBrokerAccou
                                      deployments_except: tuple[Any, int] | None = None) -> list[str]:
     """Why this account's funded assignment cannot be released/re-assigned now ([] = it can).
 
-    Requires a flat, unused account: no non-archived deployment trading it or copying to it,
+    Release requires a flat, unused account: no non-archived deployment trading it or copying to it,
     no active reservation, no open exposure, no open protection, no open local position or
-    working order, zero held/open/unknown risk and no open position in the latest broker snapshot.
-    deployments_except=(profile_id, phase): for re-assignment, FUNDED deployments already bound to
-    exactly that new profile/phase do not block (they are the ones being assigned).
+    working order, zero held/open/unknown risk and no open position in a current broker snapshot.
+    deployments_except=(profile_id, phase): re-assignment of an already released account. Only a
+    conflicting user of the account or a running protection blocks it; FUNDED deployments already bound
+    to exactly that new profile/phase do not. Open positions never block saving an assignment: it starts
+    PENDING_VERIFICATION, and every entry re-reads the broker and counts the account's open risk first.
     """
     from sqlalchemy import and_, func, or_
     from ...db.models import FundedAccountExposure, FundedRiskReservation, LiveOrder, LivePosition
@@ -822,6 +1342,16 @@ async def assignment_release_blockers(db: AsyncSession, state: FundedBrokerAccou
     deployments = await count(select(func.count(SD.id)).where(*dep_cond))
     if deployments:
         blockers.append(f"{deployments} deployment(s) still use this account")
+    followers = [f for f in await funded_followers_of_account(db, account) if deployments_except is None
+                 or (str(f.funded_profile_id), int(f.funded_phase_number or 1)) != (str(deployments_except[0]), int(deployments_except[1]))]
+    if followers:
+        blockers.append(f"{len(followers)} funded copy follower configuration(s) still use this account")
+    protections = await count(select(func.count(FundedAccountProtection.id)).where(
+        FundedAccountProtection.broker_account_id == account, FundedAccountProtection.status.in_(OPEN_PROTECTION_STATUSES)))
+    if protections:
+        blockers.append(f"{protections} open protection run(s)")
+    if deployments_except is not None:
+        return blockers
     reservations = await count(select(func.count(FundedRiskReservation.id)).where(
         FundedRiskReservation.account_state_id == state.id, FundedRiskReservation.status.in_(ACTIVE_RESERVATION_STATUSES)))
     if reservations:
@@ -830,10 +1360,6 @@ async def assignment_release_blockers(db: AsyncSession, state: FundedBrokerAccou
         FundedAccountExposure.account_state_id == state.id, FundedAccountExposure.status == "OPEN"))
     if exposures:
         blockers.append(f"{exposures} open exposure(s)")
-    protections = await count(select(func.count(FundedAccountProtection.id)).where(
-        FundedAccountProtection.broker_account_id == account, FundedAccountProtection.status.in_(OPEN_PROTECTION_STATUSES)))
-    if protections:
-        blockers.append(f"{protections} open protection run(s)")
     positions = await count(select(func.count(LivePosition.id)).where(
         LivePosition.broker_account_id == account, func.upper(LivePosition.status) == "OPEN"))
     if positions:
@@ -845,7 +1371,10 @@ async def assignment_release_blockers(db: AsyncSession, state: FundedBrokerAccou
     if _dec(state.reserved_risk) or _dec(state.open_exposure_risk) or int(state.unknown_exposure_count or 0):
         blockers.append("account still holds reserved, open or unknown risk")
     meta = (await db.execute(select(BrokerAccount.metadata_json).where(BrokerAccount.id == account))).scalar_one_or_none() or {}
-    snap = meta.get("account_snapshot") if isinstance(meta, dict) else None
+    from .account_snapshot_service import snapshot_freshness, snapshot_from_metadata
+    snap = snapshot_from_metadata(meta)
+    if snapshot_freshness(snap)["snapshot_stale"]:
+        snap = None   # an old snapshot says nothing about what is open now
     try:
         broker_positions = int((snap or {}).get("positions_count") or 0)
     except (TypeError, ValueError):
@@ -946,6 +1475,10 @@ async def apply_profile_version(db: AsyncSession, deployment, *, user_id: Any, n
             raise FundedAccountStateError(f"Deployment {row.id} on this account uses a different profile/phase")
         if str(row.status or "").upper() == "RUNNING":
             raise FundedAccountStateError("Stop every funded deployment on this broker account before applying a new profile version")
+    followers = await funded_followers_of_account(db, account)   # same account, same one profile version
+    for row in followers:
+        if str(row.funded_profile_id) != str(deployment.funded_profile_id) or int(row.funded_phase_number or 1) != phase:
+            raise FundedAccountStateError("A funded copy follower on this account uses a different profile/phase")
     state = await _lock_state(db, account)
     if state is None:
         raise FundedAccountStateError("Funded broker-account state is not initialized; refresh or start the deployment before applying a profile version")
@@ -958,9 +1491,8 @@ async def apply_profile_version(db: AsyncSession, deployment, *, user_id: Any, n
             raise FundedAccountStateError("Close open positions and resolve pending orders before applying a new profile version")
         rules = _phase_rules(snapshot, phase)
         _validate_drawdown_rules(rules)
-        rules_cfg = prof.get("rules_json") or {}
-        incoming = {"rule_timezone": str(rules_cfg.get("rule_timezone") or "UTC"),
-                    "daily_reset_time": str(rules_cfg.get("daily_reset_time") or "00:00")[:5],
+        tz_name, reset_text = daily_clock(snapshot)
+        incoming = {"rule_timezone": tz_name, "daily_reset_time": reset_text,
                     "initial_account_size": Decimal(str(profile.account_size)),
                     "account_currency": str(profile.account_currency or "USD"),
                     "max_drawdown_mode": str(rules["max_drawdown_mode"]).upper()}
@@ -974,7 +1506,7 @@ async def apply_profile_version(db: AsyncSession, deployment, *, user_id: Any, n
         state.status = "PENDING_VERIFICATION"
         await _emit(db, state, "PROFILE_VERSION_APPLIED",
                     {"from_version": old_version, "to_version": new_version, "previous_status": previous_status})
-    for row in deployments:
+    for row in [*deployments, *followers]:
         row.funded_profile_snapshot = snapshot
         row.funded_risk_plan_snapshot = list(snapshot.get("risk_tiers") or [])
     await db.flush()

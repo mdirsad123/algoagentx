@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { brokerFinancialsOf, fundedCreateAllowed, isReadinessCurrent, readinessKeyOf, READINESS_MAX_AGE_MS } from "@/lib/live/deployment-readiness";
 
 const form = { broker_account_id: "acct-1", mode: "DEMO", account_policy_type: "FUNDED", strategy_id: "s", instrument: "XAUUSD",
-  funded_profile_id: "p", funded_phase_number: 1, funded_attach_mode: "NEW_OR_RESET_ACCOUNT", funded_initialization_json: {},
+  funded_profile_id: "p", funded_phase_number: 1,
   funded_risk_mode: "FIXED", funded_fixed_risk_pct: 0.005, funded_safety_buffer_pct: 0.05, funded_configured_max_risk_pct: 0.02 };
 const now = Date.parse("2026-12-10T10:00:00Z");
 const ready = (ok: boolean, at = "2026-12-10T09:59:00Z", key = readinessKeyOf(form)) => ({ key, result: { ready: ok, checked_at: at } });

@@ -1,9 +1,9 @@
 "use client";
 
-import { FormEvent, ReactNode, useEffect, useMemo, useState } from "react";
+import { FormEvent, ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft, ChevronDown, Loader2, RefreshCw, Search, ShieldAlert, ShieldCheck } from "lucide-react";
+import { ArrowLeft, ChevronDown, Loader2, Search, ShieldAlert, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { GlassCard } from "@/components/ui/GlassCard";
 import { PageHeader } from "@/components/ui/PageHeader";
@@ -13,11 +13,10 @@ import { useToast } from "@/components/shared/toast";
 import { liveTradingApi } from "@/lib/api/live-trading";
 import { brokerFinancialsOf, fundedCreateAllowed, isAssignmentConflict, readinessGuardStats, readinessKeyOf, readinessStateOf, type ReadinessRecord } from "@/lib/live/deployment-readiness";
 import { FundedReadinessPanel } from "@/components/live/FundedReadinessPanel";
-import { autoDerivesInProgress, FundedInProgressStatePanel } from "@/components/live/FundedInProgressStatePanel";
 import { fundedBacktestsApi, profileRuleIssues, type FundedAccountProfile } from "@/lib/api/funded-backtests";
 import { ProfileDialog } from "@/components/backtest-workspace/FundedBacktestWorkspace";
 import { ProfileLineage, ProfileRuleStatus, ProfileVersionHistory } from "@/components/funded-backtest/FundedProfileExtras";
-import type { AccountPolicyType, BrokerAccount, BrokerSymbol, FundedAttachMode, FundedInProgressState, FundedLiveRiskMode, LiveMode, MarketInstrument, StrategyCatalogItem } from "@/types/live-trading";
+import type { AccountPolicyType, BrokerAccount, BrokerSymbol, FundedLiveRiskMode, LiveMode, MarketInstrument, StrategyCatalogItem } from "@/types/live-trading";
 
 const riskOptions = [
   { label: "0.25%", value: 0.0025 },
@@ -51,8 +50,6 @@ const defaults = {
   funded_fixed_risk_pct: 0.01,
   funded_safety_buffer_pct: 0.05,
   funded_configured_max_risk_pct: 0.02,
-  funded_attach_mode: "NEW_OR_RESET_ACCOUNT" as FundedAttachMode,
-  funded_initialization_json: {} as Record<string, number | string>,
   risk_per_trade: 0.01,
   rr_ratio: 2,
   price_risk_pct: 0.002,
@@ -152,14 +149,10 @@ export default function NewLiveDeploymentPage() {
   const { showToast } = useToast();
   const [strategies, setStrategies] = useState<StrategyCatalogItem[]>([]);
   const [brokers, setBrokers] = useState<BrokerAccount[]>([]);
-  const [brokerSyncing, setBrokerSyncing] = useState(false);
-  const [brokerSyncError, setBrokerSyncError] = useState<string | null>(null);
   const [readinessLoading, setReadinessLoading] = useState(false);
   const [readiness, setReadiness] = useState<ReadinessRecord | null>(null);
+  const readinessRequestRef = useRef(0);
   const [releasingAssignment, setReleasingAssignment] = useState(false);
-  const [inProgress, setInProgress] = useState<FundedInProgressState | null>(null);
-  const [inProgressLoading, setInProgressLoading] = useState(false);
-  const [inProgressError, setInProgressError] = useState<string | null>(null);
   const [marketInstruments, setMarketInstruments] = useState<MarketInstrument[]>([]);
   const [brokerSymbols, setBrokerSymbols] = useState<BrokerSymbol[]>([]);
   const [brokerSymbolsLoading, setBrokerSymbolsLoading] = useState(false);
@@ -210,17 +203,9 @@ export default function NewLiveDeploymentPage() {
       showToast(err?.response?.data?.detail?.message || err?.response?.data?.detail || "Could not duplicate the profile.", "error");
     }
   };
-  const selectedFundedMaxDrawdownMode = useMemo(() => {
-    if (!selectedFundedProfile) return "";
-    if (String(selectedFundedProfile.challenge_type || "").toUpperCase() !== "INSTANT") return String(selectedFundedPhase?.max_drawdown_mode || "").toUpperCase();
-    const rules: any = selectedFundedProfile.rules_json || {};
-    const payout: any = selectedFundedProfile.payout_config || {};
-    return String(payout.max_drawdown_mode || rules.max_drawdown_mode || "").toUpperCase();
-  }, [selectedFundedProfile, selectedFundedPhase]);
   // Display values come from the server's verified broker view; readiness is decided by the server only.
   const brokerFinancials = useMemo(() => brokerFinancialsOf(selectedBroker), [selectedBroker]);
-  const brokerMetricsFresh = Boolean(brokerFinancials.synced_at) && !brokerFinancials.stale;
-  const readinessKey = useMemo(() => readinessKeyOf(form), [form]);
+  const readinessKey = useMemo(() => readinessKeyOf({ ...form, funded_risk_tiers: selectedFundedProfile?.risk_tiers || [] }), [form, selectedFundedProfile]);
   const fundedCompatibilityReady = fundedCreateAllowed(form.account_policy_type, readiness, readinessKey);
   const fundedSubscriptionAllowed = accessStatus?.funded_live?.allowed ?? accessStatus?.allowed ?? true;
   const selectedPolicyAccessBlocked = form.account_policy_type === "FUNDED"
@@ -229,9 +214,6 @@ export default function NewLiveDeploymentPage() {
   const selectedProvider = ((selectedBroker?.broker_code || selectedBroker?.broker_name || "") as string).toUpperCase();
   const isUpstox = selectedProvider === "UPSTOX";
   const isCtrader = selectedProvider === "CTRADER" || selectedProvider === "CTRADER_API";
-  // TradeLocker in-progress state is derived by the server from broker history (read-only here).
-  const inProgressAuto = form.account_policy_type === "FUNDED" && form.funded_attach_mode === "EXISTING_IN_PROGRESS" && autoDerivesInProgress(selectedProvider);
-  const inProgressKey = `${form.broker_account_id}|${form.funded_profile_id}|${form.funded_phase_number}|${inProgressAuto}`;
   const selectedCtraderAccount = (selectedBroker?.metadata_json as any)?.ctrader_selected_account || (selectedBroker?.metadata_json as any)?.selected_account || null;
   const activeInstruments = useMemo(() => {
     const active = marketInstruments.filter((item) => item.is_active !== false);
@@ -417,33 +399,14 @@ export default function NewLiveDeploymentPage() {
     }
   }, [form.account_policy_type, form.funded_phase_number, fundedProfiles, selectedFundedProfile]);
 
-  useEffect(() => { setInProgress(null); setInProgressError(null); }, [inProgressKey]);
-
-  /** Read-only server derivation of the in-progress funded state from verified broker history. */
-  const loadInProgressState = async () => {
-    if (!inProgressAuto || !form.broker_account_id || !form.funded_profile_id) return;
-    setInProgressLoading(true);
-    setInProgressError(null);
-    try {
-      setInProgress(await liveTradingApi.deriveFundedInProgressState({
-        broker_account_id: form.broker_account_id, funded_profile_id: form.funded_profile_id,
-        funded_phase_number: form.funded_phase_number ?? null,
-      }));
-    } catch (error: any) {
-      setInProgress(null);
-      setInProgressError(errorMessage(error, "Could not derive the in-progress state from broker history"));
-    } finally {
-      setInProgressLoading(false);
-    }
-  };
-
   const buildDeploymentPayload = () => {
     const resolvedInstrument = selectedInstrument?.symbol || form.instrument;
     const resolvedKey = form.instrument_key || instrumentKeyValue(selectedInstrument) || resolvedInstrument;
     return {
       ...form,
-      // Server-generated for TradeLocker in-progress accounts; client values are never sent.
-      funded_initialization_json: inProgressAuto ? {} : form.funded_initialization_json,
+      // Funded deployments are created with Auto Trade OFF. A separate explicit
+      // enable action is guarded by a fresh broker sync and the server-side risk guard.
+      auto_trade_enabled: form.account_policy_type === "FUNDED" ? false : form.auto_trade_enabled,
       broker_account_id: form.broker_account_id || null,
       funded_profile_id: form.account_policy_type === "FUNDED" && form.funded_profile_id ? form.funded_profile_id : null,
       instrument: resolvedInstrument,
@@ -454,20 +417,44 @@ export default function NewLiveDeploymentPage() {
     };
   };
 
-  /** Ask the server for the authoritative verdict (dry-run create validation + funded guard). */
+  /** Server-authoritative deployment preflight, automatically refreshed after relevant settings change. */
   const checkReadiness = async () => {
-    if (!form.broker_account_id || !form.strategy_id) return;
+    if (!form.broker_account_id || !form.strategy_id) {
+      setReadiness(null);
+      setReadinessLoading(false);
+      return;
+    }
+    const requestId = ++readinessRequestRef.current;
     const key = readinessKey;
     try {
       setReadinessLoading(true);
       const result = await liveTradingApi.validateDeployment(buildDeploymentPayload());
-      setReadiness({ key, result });
+      if (requestId === readinessRequestRef.current) setReadiness({ key, result });
     } catch (error: any) {
-      setReadiness({ key, result: { ready: false, reason: errorMessage(error, "Readiness check failed"), checked_at: new Date().toISOString() } });
+      if (requestId === readinessRequestRef.current) {
+        setReadiness({ key, result: { ready: false, reason: errorMessage(error, "Readiness check failed"), checked_at: new Date().toISOString() } });
+      }
     } finally {
-      setReadinessLoading(false);
+      if (requestId === readinessRequestRef.current) setReadinessLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (loading) return;
+    if (!form.broker_account_id || !form.strategy_id) {
+      readinessRequestRef.current += 1;
+      setReadiness(null);
+      setReadinessLoading(false);
+      return;
+    }
+    const timer = window.setTimeout(() => { void checkReadiness(); }, 350);
+    return () => {
+      window.clearTimeout(timer);
+      readinessRequestRef.current += 1;
+    };
+    // readinessKey includes broker, strategy, instrument, mode, funded phase/risk and risk tiers.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, readinessKey]);
 
   /** Release the account's previous funded assignment (server-guarded: flat, unused, audited), then re-check. */
   const releaseAssignment = async () => {
@@ -483,32 +470,6 @@ export default function NewLiveDeploymentPage() {
       showToast(errorMessage(error, "Release refused"), "error");
     } finally {
       setReleasingAssignment(false);
-    }
-  };
-
-  /** Sync Broker: fresh broker read + saved snapshot, refreshed broker list, then server readiness. */
-  const syncSelectedBroker = async () => {
-    const brokerId = form.broker_account_id;
-    if (!brokerId) return;
-    setBrokerSyncing(true);
-    setBrokerSyncError(null);
-    try {
-      const test = await liveTradingApi.testBrokerConnection(brokerId);
-      const connection: any = (test as any)?.connection;
-      if (connection && connection.connected === false) {
-        setBrokerSyncError(String(connection.message || "Broker did not confirm the connection."));
-      }
-      // Replace the cached broker rows so balance/equity/snapshot time update without a reload.
-      const fresh = await liveTradingApi.listBrokerAccounts();
-      setBrokers(fresh);
-      if (!connection || connection.connected !== false) {
-        if (inProgressAuto) await loadInProgressState();
-        await checkReadiness();
-      }
-    } catch (error: any) {
-      setBrokerSyncError(errorMessage(error, "Broker sync failed"));
-    } finally {
-      setBrokerSyncing(false);
     }
   };
 
@@ -577,23 +538,6 @@ export default function NewLiveDeploymentPage() {
       if (fundedRuleIssues.length > 0) { showToast(`RULES_INCOMPLETE: the selected profile is missing ${fundedRuleIssues.length} firm rule(s). Edit the profile first.`, "error"); return; }
       if (String(selectedFundedProfile.challenge_type || "").toUpperCase() !== "INSTANT" && !form.funded_phase_number) { showToast("Select the current funded phase.", "error"); return; }
       if (form.funded_risk_mode === "FIXED" && form.funded_fixed_risk_pct <= 0) { showToast("Fixed funded risk must be greater than 0%.", "error"); return; }
-      const brokerCurrency = String(brokerFinancials.currency || "").toUpperCase();
-      if (brokerCurrency && brokerCurrency !== String(selectedFundedProfile.account_currency || "").toUpperCase()) { showToast(`Broker currency ${brokerCurrency} does not match funded profile currency ${selectedFundedProfile.account_currency}.`, "error"); return; }
-      if (form.funded_attach_mode === "EXISTING_IN_PROGRESS" && inProgressAuto && inProgress?.status !== "VERIFIED") {
-        showToast("The in-progress account state is not verified from broker history yet. Sync the broker; missing data keeps the deployment blocked.", "error"); return;
-      }
-      if (form.funded_attach_mode === "EXISTING_IN_PROGRESS" && !inProgressAuto) {
-        const init = form.funded_initialization_json || {};
-        const positive = (key: string) => Number(init[key] || 0) > 0;
-        if (!positive("today_start_balance")) { showToast("Today start balance is required and must be greater than 0 for an existing in-progress funded account.", "error"); return; }
-        if (!positive("today_start_equity")) { showToast("Today start equity is required and must be greater than 0 for an existing in-progress funded account.", "error"); return; }
-        if (["TRAILING_BALANCE", "HIGH_WATER_MARK"].includes(selectedFundedMaxDrawdownMode) && !positive("existing_high_water_balance")) { showToast("Existing high-water balance is required for this trailing funded account.", "error"); return; }
-        if (["TRAILING_EQUITY", "HIGH_WATER_MARK"].includes(selectedFundedMaxDrawdownMode) && !positive("existing_high_water_equity")) { showToast("Existing high-water equity is required for this trailing funded account.", "error"); return; }
-        for (const key of ["completed_trading_days", "completed_qualifying_days"]) {
-          const value = init[key];
-          if (value !== undefined && value !== "" && Number(value) < 0) { showToast(`${key.replace(/_/g, " " )} cannot be negative.`, "error"); return; }
-        }
-      }
     }
     try {
       setSaving(true);
@@ -678,7 +622,7 @@ export default function NewLiveDeploymentPage() {
                   className={`rounded-2xl border p-4 text-left transition ${form.account_policy_type === "FUNDED" ? "border-emerald-300/50 bg-emerald-400/15 ring-1 ring-emerald-300/30" : "border-white/10 bg-black/10 hover:border-white/20 hover:bg-white/5"}`}
                 >
                   <div className="flex items-center justify-between gap-3"><span className="font-semibold text-white">Funded / Prop Account</span><span className="flex flex-wrap justify-end gap-1"><BadgePill>Subscriber Only</BadgePill>{form.account_policy_type === "FUNDED" && <BadgePill>Selected</BadgePill>}</span></div>
-                  <p className="mt-2 text-xs leading-5 text-purple-200/75">Attach an existing funded profile and enforce prop drawdown, phase and dynamic/fixed risk rules server-side. An active paid subscription is required.</p>
+                  <p className="mt-2 text-xs leading-5 text-purple-200/75">Select the funded profile and phase. AlgoAgentX automatically detects new versus in-progress broker history and enforces drawdown and dynamic/fixed risk rules server-side. An active paid subscription is required.</p>
                 </button>
               </div>
             </section>
@@ -804,20 +748,7 @@ export default function NewLiveDeploymentPage() {
                 const label = `${code} • ${broker.account_label || broker.broker_name || "Broker"} • ${mode} • ${broker.status || "CONNECTED"}${suffix ? ` • ${suffix}` : ""}`;
                 return <option key={broker.id} value={broker.id}>{label}</option>;
               })}</select>
-                <div className="mt-2 flex flex-wrap items-center gap-2">
-                  <Button type="button" onClick={syncSelectedBroker} disabled={!form.broker_account_id || brokerSyncing || readinessLoading} title="Sync broker balance/equity and re-check readiness" className="h-8 gap-2 bg-white/10 px-3 text-xs text-white hover:bg-white/15">
-                    {brokerSyncing || readinessLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-                    {brokerSyncing ? "Syncing broker…" : readinessLoading ? "Checking readiness…" : "Sync Broker"}
-                  </Button>
-                  {selectedBroker && <span className={`text-xs ${brokerMetricsFresh ? "text-emerald-200" : "text-amber-200"}`}>
-                    Last sync: {brokerFinancials.synced_at ? new Date(String(brokerFinancials.synced_at)).toLocaleString() : "never"}{brokerFinancials.synced_at ? (brokerMetricsFresh ? " • fresh" : " • stale") : ""}
-                    {form.account_policy_type !== "FUNDED" && brokerFinancials.balance != null ? ` • Balance ${Number(brokerFinancials.balance).toLocaleString(undefined, { maximumFractionDigits: 2 })}` : ""}
-                    {form.account_policy_type !== "FUNDED" && brokerFinancials.equity != null ? ` • Equity ${Number(brokerFinancials.equity).toLocaleString(undefined, { maximumFractionDigits: 2 })}` : ""}
-                    {form.account_policy_type !== "FUNDED" && brokerFinancials.currency ? ` ${brokerFinancials.currency}` : ""}
-                  </span>}
-                </div>
-                {brokerSyncError && <p className="mt-1 text-xs text-rose-300">Sync error: {brokerSyncError}</p>}
-                <p className="text-xs text-purple-300">Risk is calculated from broker account balance/equity where available.</p></Field>
+              </Field>
 
               {form.account_policy_type === "STANDARD" && <Field label="Risk per trade" help="Percent of broker balance/equity risked on one trade. Example: 1% means 0.01 internally."><select className={selectClass} value={form.risk_per_trade} onChange={(e) => setForm({ ...form, risk_per_trade: Number(e.target.value) })}>{riskOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select><p className="text-xs text-purple-300">Displayed as percent. Stored internally as decimal fraction.</p></Field>}
               <Field label="RR ratio" help="Reward-to-risk target used when the strategy or runtime engine calculates target price."><select className={selectClass} value={form.rr_ratio} onChange={(e) => setForm({ ...form, rr_ratio: Number(e.target.value) })}>{rrOptions.map((value) => <option key={value} value={value}>1:{value}</option>)}</select></Field>
@@ -839,11 +770,10 @@ export default function NewLiveDeploymentPage() {
                     </select>
                   </Field>
                   {selectedFundedProfile && String(selectedFundedProfile.challenge_type || "").toUpperCase() !== "INSTANT" && <Field label="Current Stage / Phase" help="Live phase does not advance automatically. PASS READY waits for explicit provider transition."><select className={selectClass} value={form.funded_phase_number ?? ""} onChange={(e) => setForm({ ...form, funded_phase_number: Number(e.target.value) })}>{(selectedFundedProfile.phases || []).map((p) => <option key={p.phase_number} value={p.phase_number}>{p.phase_name || `Phase ${p.phase_number}`}</option>)}</select></Field>}
-                  <Field label="Attach Mode" help="Use Existing In-Progress only when attaching an already-traded funded account. Trailing rules may require provider high-water/start-of-day values."><select className={selectClass} value={form.funded_attach_mode} onChange={(e) => setForm({ ...form, funded_attach_mode: e.target.value as FundedAttachMode })}><option value="NEW_OR_RESET_ACCOUNT">New / Reset Account</option><option value="EXISTING_IN_PROGRESS">Existing In-Progress Account</option></select></Field>
                   <Field label="Funded Risk Mode" help="Dynamic selects the profile risk ladder by account return. Fixed uses one requested risk percentage, still capped by funded loss capacity."><select className={selectClass} value={form.funded_risk_mode} onChange={(e) => setForm({ ...form, funded_risk_mode: e.target.value as FundedLiveRiskMode })}><option value="DYNAMIC">Dynamic Risk Ladder</option><option value="FIXED">Fixed Risk %</option></select></Field>
-                  {form.funded_risk_mode === "FIXED" && <Field label="Fixed funded risk" help="Requested risk per entry. The funded guard may reduce it near a DD boundary."><select className={selectClass} value={form.funded_fixed_risk_pct} onChange={(e) => setForm({ ...form, funded_fixed_risk_pct: Number(e.target.value) })}>{riskOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}</select></Field>}
+                  {form.funded_risk_mode === "FIXED" && <Field label="Fixed funded risk" help="Requested risk per entry. The funded guard may reduce it near a DD boundary."><select className={selectClass} value={form.funded_fixed_risk_pct} onChange={(e) => setForm({ ...form, funded_fixed_risk_pct: Number(e.target.value) })}>{riskOptions.filter((o) => o.value <= 0.02).map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}</select></Field>}
                   <Field label="Safety Buffer %" help="AlgoAgentX conservative buffer applied to remaining daily/max drawdown capacity. 5 means 5% of remaining capacity is reserved."><input type="number" min="0" max="99" step="0.5" className={inputClass} value={form.funded_safety_buffer_pct * 100} onChange={(e) => setForm({ ...form, funded_safety_buffer_pct: Number(e.target.value) / 100 })} /></Field>
-                  <Field label="Configured maximum risk %" help="Optional hard cap above dynamic/fixed requested risk."><input type="number" min="0.01" max="10" step="0.25" className={inputClass} value={form.funded_configured_max_risk_pct * 100} onChange={(e) => setForm({ ...form, funded_configured_max_risk_pct: Number(e.target.value) / 100 })} /></Field>
+                  <Field label="Configured maximum risk %" help="Optional hard cap above dynamic/fixed requested risk."><input type="number" min="0.01" max="2" step="0.01" className={inputClass} value={form.funded_configured_max_risk_pct * 100} onChange={(e) => setForm({ ...form, funded_configured_max_risk_pct: Number(e.target.value) / 100 })} /></Field>
                   <Field label="Additional AlgoAgentX Daily Safety Cap" help="Optional extra AlgoAgentX loss cap. None means no extra deployment-level cap; the funded profile remains authoritative."><select className={selectClass} value={form.max_daily_loss == null ? "NONE" : String(form.max_daily_loss)} onChange={(e) => setForm({ ...form, max_daily_loss: e.target.value === "NONE" ? null : Number(e.target.value) })}><option value="NONE">None / Funded rules only</option>{maxDailyLossOptions.map((value) => <option key={value} value={value}>{value}</option>)}</select></Field>
                 </div>
 
@@ -869,24 +799,18 @@ export default function NewLiveDeploymentPage() {
                     { label: "Challenge", value: String(selectedFundedProfile.challenge_type || "—") },
                     { label: "Balance", value: brokerFinancials.balance != null ? `${Number(brokerFinancials.balance).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${brokerFinancials.currency || ""}`.trim() : "Not synced" },
                     { label: "Equity", value: brokerFinancials.equity != null ? `${Number(brokerFinancials.equity).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${brokerFinancials.currency || ""}`.trim() : "Not synced" },
-                    { label: "Broker data", value: brokerMetricsFresh ? "Fresh" : "Stale" },
                   ]}
                   guardStats={readinessGuardStats(readiness?.result)}
                   state={readinessStateOf(readinessLoading, readiness, readinessKey)}
                   checkedAt={readiness?.result.checked_at}
                   reason={readiness?.result.reason}
-                  canRecheck={Boolean(form.broker_account_id && form.strategy_id)}
-                  onRecheck={checkReadiness}
                   onRelease={isAssignmentConflict(readiness?.result.reason) ? releaseAssignment : undefined}
                   releasing={releasingAssignment}
                 />}
 
                 {form.funded_risk_mode === "DYNAMIC" && selectedFundedProfile && <div className="rounded-xl border border-white/10 bg-black/10 p-4"><div className="mb-2 text-xs font-semibold uppercase tracking-wide text-purple-200">Dynamic risk ladder snapshot</div><div className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">{(selectedFundedProfile.risk_tiers || []).filter((t) => t.is_active).map((tier) => <div key={`${tier.sort_order}-${tier.name}`} className="rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-xs text-purple-100"><div className="font-medium text-white">{tier.name}</div><div>{tier.min_account_return_pct == null ? "−∞" : `${(Number(tier.min_account_return_pct) * 100).toFixed(2)}%`} → {tier.max_account_return_pct == null ? "+∞" : `${(Number(tier.max_account_return_pct) * 100).toFixed(2)}%`} · Risk {(Number(tier.risk_percent) * 100).toFixed(2)}%</div></div>)}</div></div>}
 
-                {inProgressAuto && <FundedInProgressStatePanel state={inProgress} loading={inProgressLoading} error={inProgressError} onDerive={loadInProgressState} canDerive={Boolean(form.broker_account_id && form.funded_profile_id)} />}
-                {form.funded_attach_mode === "EXISTING_IN_PROGRESS" && !inProgressAuto && <details className="rounded-xl border border-amber-300/20 bg-amber-400/5 p-4"><summary className="cursor-pointer text-sm font-medium text-amber-100">Advanced in-progress account state</summary><p className="mt-2 text-xs text-amber-100/80">Today start balance/equity are required. Drawdown mode: <strong>{selectedFundedMaxDrawdownMode || "profile-defined"}</strong>. Historical high-water values become required for trailing rules; AlgoAgentX will not guess them.</p><div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-3">{[
-                  ["today_start_balance", "Today start balance"], ["today_start_equity", "Today start equity"], ["existing_high_water_balance", "Existing high-water balance"], ["existing_high_water_equity", "Existing high-water equity"], ["completed_trading_days", "Completed trading days"], ["completed_qualifying_days", "Completed qualifying days"],
-                ].map(([key, label]) => <Field key={key} label={label} help="Required when needed to reconstruct an existing funded provider state safely. The API validates all required values again."><input type="number" min="0" step={String(key).includes("days") ? "1" : "0.01"} className={inputClass} value={String(form.funded_initialization_json[key] ?? "")} onChange={(e) => setForm({ ...form, funded_initialization_json: { ...form.funded_initialization_json, [key]: e.target.value === "" ? "" : Number(e.target.value) } })} /></Field>)}</div></details>}
+                <p className="text-xs text-purple-200/75">Account history is detected and reconciled automatically after deployment creation. New entries stay disabled until broker balance, equity, history, daily baseline and funded drawdown references are verified.</p>
               </div>
             )}
 
@@ -895,7 +819,7 @@ export default function NewLiveDeploymentPage() {
 
             <div className="flex flex-wrap gap-4 rounded-xl border border-white/10 bg-white/5 p-4">
               <label className="flex items-center gap-2 text-sm text-purple-100"><input type="checkbox" checked={form.allow_short} onChange={(e) => setForm({ ...form, allow_short: e.target.checked })} />Allow short<FieldHelpTooltip label="Allow short" content="Allow the strategy to open short/sell positions when sell signals are approved." /></label>
-              <label className="flex items-center gap-2 text-sm text-purple-100"><input type="checkbox" checked={form.auto_trade_enabled} onChange={(e) => setForm({ ...form, auto_trade_enabled: e.target.checked })} />Auto trade enabled<FieldHelpTooltip label="Auto trade enabled" content="When enabled, approved signals can be sent to the execution engine. Keep disabled until QA is complete." /></label>
+              <label className="flex items-center gap-2 text-sm text-purple-100"><input type="checkbox" checked={form.account_policy_type === "FUNDED" ? false : form.auto_trade_enabled} disabled={form.account_policy_type === "FUNDED"} onChange={(e) => setForm({ ...form, auto_trade_enabled: e.target.checked })} />Auto trade enabled<FieldHelpTooltip label="Auto trade enabled" content={form.account_policy_type === "FUNDED" ? "Funded deployments are always created with Auto Trade OFF. Enable it later only after broker synchronization and funded guard checks pass." : "When enabled, approved signals can be sent to the execution engine. Keep disabled until QA is complete."} /></label>
             </div>
 
             <Button disabled={saving || !form.strategy_id || !form.broker_account_id || selectedPolicyAccessBlocked || (form.account_policy_type === "FUNDED" && !fundedCompatibilityReady)} className="border-0 bg-gradient-to-r from-brand-purple to-brand-violet text-white hover:brightness-110">{selectedPolicyAccessBlocked ? (form.account_policy_type === "FUNDED" ? "Funded Subscription Required" : "Subscription Required") : saving ? "Creating..." : "Create Deployment"}</Button>

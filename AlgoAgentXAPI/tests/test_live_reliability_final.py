@@ -415,3 +415,49 @@ def test_mt5_account_info_reports_heartbeat_time_as_snapshot():
     agent = SimpleNamespace(last_heartbeat_at=beat)
     assert mt5_agent._heartbeat_iso(agent) == beat.isoformat()
     assert mt5_agent._heartbeat_iso(None) is None
+
+
+def test_funded_guard_reads_trade_locker_account_snapshot_pair_and_time():
+    from app.services.live.funded_guard_service import broker_funded_state
+
+    now = datetime.now(timezone.utc)
+    broker = SimpleNamespace(
+        metadata_json={"account_snapshot": {
+            "balance": "4628.51",
+            "account_equity": "4628.51",
+            "currency": "USD",
+            "snapshot_at": now.isoformat(),
+            "source": "TRADELOCKER_ACCOUNT_STATE",
+            "account_equity_source": "TRADELOCKER_PROJECTED_BALANCE",
+        }},
+        # Connectivity is deliberately recent but is not part of financial freshness.
+        last_connected_at=now,
+    )
+    state = broker_funded_state(broker, max_age_seconds=120)
+    assert state["fresh"] is True
+    from decimal import Decimal
+    assert state["balance"] == Decimal("4628.51")
+    assert state["equity"] == Decimal("4628.51")
+    assert state["source"] == "TRADELOCKER_ACCOUNT_STATE"
+
+
+def test_funded_guard_does_not_treat_connection_timestamp_as_financial_freshness():
+    from app.services.live.funded_guard_service import broker_funded_state
+
+    broker = SimpleNamespace(metadata_json={}, last_connected_at=datetime.now(timezone.utc))
+    state = broker_funded_state(broker, max_age_seconds=120)
+    assert state["fresh"] is False
+    assert state["balance"] is None and state["equity"] is None
+
+
+def test_funded_guard_rejects_incomplete_or_spliced_financial_sources():
+    from app.services.live.funded_guard_service import broker_funded_state
+
+    now = datetime.now(timezone.utc)
+    broker = SimpleNamespace(metadata_json={
+        "account_snapshot": {"balance": "4628.51", "currency": "USD", "snapshot_at": now.isoformat()},
+        "last_test": {"equity": "4628.51", "currency": "USD", "synced_at": now.isoformat()},
+    }, last_connected_at=now)
+    state = broker_funded_state(broker, max_age_seconds=120)
+    assert state["fresh"] is False
+    assert state["balance"] is None and state["equity"] is None

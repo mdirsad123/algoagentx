@@ -1,22 +1,20 @@
-"""Funded V1 Phase 5: independent funded copy trading.
+"""Funded copy trading: one FUNDED primary deployment, many follower broker accounts.
 
-A FUNDED source deployment may have explicit FUNDED follower deployments (funded_copy_followers).
-For every fresh, real strategy signal of the source (ENGINE BUY/SELL/EXIT, not catch-up/monitor,
-never a copy and never a FUNDED_GUARD action), one durable funded_copy_dispatches row per follower is
-written in the source's transaction and committed BEFORE the source executes. Each follower then
-runs independently, in its own session, with:
+A follower is a funded_copy_followers row (broker account + its own funded profile/phase/risk), never a
+deployment. For every fresh, real strategy signal of the primary (ENGINE BUY/SELL/EXIT, not
+catch-up/monitor, never a copy and never a FUNDED_GUARD action) one durable funded_copy_dispatches row
+per follower account is written in the primary's transaction and committed BEFORE the primary
+executes. Each row is then executed through the same account worker as Standard copy trading
+(execution_engine._dispatch_copy_account), in its own session, with:
 
-  * its OWN StrategyDeployment row (never a clone of the leader with a swapped broker account),
-  * its own broker account, account state/lock, frozen profile+phase, symbol and instrument spec,
-  * its own balance/equity/exposure (pre-trade sync), fixed base risk, DD floors and safety buffer,
-  * the existing account_execution_lock and its own atomic reservation,
-  * a target-specific client order id (follower deployment + follower account in the hash).
+  * the primary's strategy routing and the follower's own account, funded profile and risk,
+  * its own broker sync, account state, drawdown floors, risk tier/fixed %, safety buffer and lot,
+  * the existing account_execution_lock and its own atomic risk reservation,
+  * its own client order id (primary deployment + follower account + candle + side are in the hash).
 
-The leader's lot size, risk %, account size and order payload are never used: the follower executes
-the strategy signal (side, entry/SL/TP prices, candle) through the normal FUNDED execution path.
-The source's own fill, failure, lock or rejection does not gate followers. Follower execution calls
-_execute_signal_for_account directly, so it can never fan out again (no recursion), and protection
-actions never create signals, so FUNDED_GUARD can never reach this path.
+The primary's lot size, risk % and account size are never used. The primary's own fill, failure or
+rejection does not gate followers, and one follower's failure never affects another. A primary that is
+stopped or has Auto Trade off sends no entries to followers.
 
 Dispatch outcomes: SUBMITTED | REJECTED | SKIPPED | UNKNOWN (ambiguous broker request: the reservation
 stays held, never resent) | RETRY (provably before any broker submission; bounded, until the signal
@@ -25,19 +23,21 @@ whose lease expired (worker restart), reconciling against the persisted order be
 """
 from __future__ import annotations
 
+from decimal import Decimal
+
 import asyncio
 import logging
 import time as _time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
 
-from sqlalchemy import or_, select, text, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from ...core.config import settings
 from ...db.models import (BrokerAccount, FundedBrokerAccountState, FundedCopyDispatch, FundedCopyFollower, LiveOrder,
-                          LiveSignal, StrategyDeployment)
+                          LivePosition, LiveSignal, StrategyDeployment)
 from ...db.models.funded_live import ENTRY_ALLOWED_STATUSES
 from ...db.models.live_trading import FUNDED_COPY_OPEN_DISPATCH
 from ..funded_backtest.v1_rules import snapshot_version
@@ -55,7 +55,13 @@ REJECTED_ORDER_STATUSES = {"REJECTED", "FAILED", "CANCELLED", "CANCELED", "ERROR
 # Provably BEFORE any broker submission (execution_engine pre-trade paths), so a bounded retry until the
 # dispatch deadline can never duplicate an order. Broker-side rejections are never retried.
 RETRYABLE_REJECTIONS = ("Another execution is in progress on this broker account",
-                        "Broker state refresh failed safely before execution")
+                        "Broker state refresh failed safely before execution",
+                        "Funded guard failed safely",
+                        "Funded risk budget check failed safely",
+                        "Contract specification check failed safely",
+                        # Temporary: the new funded day is being reconciled.
+                        "Funded daily baseline for")
+WORKING_ORDER_STATUSES = ("PENDING", "SUBMITTED", "PLACED", "ACCEPTED", "PENDING_DEMO")
 
 _SCHEMA = {"ready": False, "checked": 0.0}
 
@@ -80,7 +86,9 @@ async def copy_schema_ready(db, *, ttl_seconds: float = 300.0) -> bool:
         return False
     ready = bool((await db.execute(text(
         "SELECT to_regclass('funded_copy_followers') IS NOT NULL AND to_regclass('funded_copy_dispatches') IS NOT NULL "
-        "AND to_regclass('funded_broker_account_states') IS NOT NULL"))).scalar())
+        "AND to_regclass('funded_broker_account_states') IS NOT NULL "
+        "AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+        "AND table_name = 'funded_copy_followers' AND column_name = 'broker_account_id')"))).scalar())
     _SCHEMA.update(ready=ready, checked=_time.monotonic())
     return ready
 
@@ -106,14 +114,9 @@ def signal_copy_block_reason(signal_state: dict) -> str | None:
     return None
 
 
-# A follower saved with deferred EXISTING_IN_PROGRESS verification: it may be mapped (it is stopped and
-# never receives a dispatch until RUNNING, and Start verifies its history before any state exists).
-PENDING_START_REASON = "Follower in-progress state is verified from broker history when the follower is started"
-
-
-def mapping_block_reasons(reasons: list[str]) -> list[str]:
-    """Reasons that prevent mapping a follower (the pending-at-start verification does not)."""
-    return [r for r in reasons if r != PENDING_START_REASON]
+# A follower may be saved while asynchronous broker-history initialization is pending.
+# Order dispatch stays blocked until its account state is verified.
+PENDING_START_REASON = "Follower broker history is synchronizing; it cannot trade until funded state is verified"
 
 
 def follower_risk_reasons(target) -> list[str]:
@@ -123,8 +126,12 @@ def follower_risk_reasons(target) -> list[str]:
     mode = str(getattr(target, "funded_risk_mode", None) or "").upper()
     if mode == "FIXED":
         fixed = getattr(target, "funded_fixed_risk_pct", None)
-        if not fixed or float(fixed) <= 0 or float(fixed) > 0.10:
-            return ["Follower FIXED risk requires a fixed risk % greater than 0 and at most 10%"]
+        try:
+            fixed_value = Decimal(str(fixed)) if fixed is not None else None
+        except Exception:
+            fixed_value = None
+        if fixed_value is None or not fixed_value.is_finite() or fixed_value <= 0 or fixed_value > Decimal("0.02"):
+            return ["Follower FIXED risk requires a fixed risk % greater than 0 and at most 2.00%"]
         return []
     if mode == "DYNAMIC":
         raw = getattr(target, "funded_risk_plan_snapshot", None)
@@ -140,138 +147,73 @@ def follower_risk_reasons(target) -> list[str]:
     return ["Follower risk mode must be DYNAMIC or FIXED"]
 
 
-async def follower_block_reasons(db, source, target, *, at_dispatch: bool = False) -> list[str]:
-    """Everything that makes `target` an invalid/ineligible funded follower of `source`."""
+async def follower_block_reasons(db, source, follower, *, exit_only: bool = False) -> list[str]:
+    """Everything that stops this follower from executing now. exit_only: a risk-reducing close needs the
+    right, reachable account but is never held back by risk settings or the account's funded status."""
     from ..brokers.factory import get_broker_code
-    reasons: list[str] = []
-    if target is None:
-        return ["Follower deployment not found"]
+    if follower is None:
+        return ["Follower is no longer configured"]
     if source is None:
-        return ["Source deployment not found"]
-    if str(target.id) == str(source.id):
-        return ["A deployment cannot follow itself"]
-    if str(target.user_id) != str(source.user_id):
-        return ["Follower deployment not found"]   # no existence leak across users
+        return ["Primary deployment not found"]
+    reasons: list[str] = []
     if _policy(source) != "FUNDED":
-        reasons.append("Funded copy trading requires a FUNDED source deployment")
-    if _policy(target) != "FUNDED":
-        reasons.append("Follower must be a FUNDED deployment")
-    if not target.broker_account_id:
-        reasons.append("Follower has no broker account")
-    elif str(target.broker_account_id) == str(source.broker_account_id):
-        reasons.append("Follower must use its own broker account, not the source account")
-    if str(target.mode or "").upper() != str(source.mode or "").upper():
-        reasons.append("Follower DEMO/LIVE mode differs from the source")
-    if str(target.mode or "").upper() not in SUPPORTED_FOLLOWER_MODES:
+        reasons.append("Funded copy trading requires a FUNDED primary deployment")
+    if str(follower.broker_account_id) == str(source.broker_account_id):
+        reasons.append("Follower must use its own broker account, not the primary account")
+    mode = str(source.mode or "").upper()
+    if mode not in SUPPORTED_FOLLOWER_MODES:
         reasons.append(f"Funded followers are supported in {sorted(SUPPORTED_FOLLOWER_MODES)} mode only")
-    if str(target.instrument or "").upper() != str(source.instrument or "").upper():
-        reasons.append("Follower instrument differs from the source instrument")
-    if str(target.timeframe or "") != str(source.timeframe or ""):
-        reasons.append("Follower timeframe differs from the source timeframe")
-    reasons.extend(follower_risk_reasons(target))
-    if bool(getattr(target, "auto_runner_enabled", False)):
-        reasons.append("Follower must be execution-only (Auto Runner off) so it never also trades its own signals")
-    if at_dispatch:
-        if str(target.status or "").upper() != "RUNNING":
-            reasons.append(f"Follower deployment is {target.status}")
-        if not bool(target.auto_trade_enabled):
-            reasons.append("Follower Auto Trade is disabled")
-    if target.broker_account_id:
-        broker = await db.get(BrokerAccount, target.broker_account_id)
-        if broker is None or str(broker.user_id) != str(target.user_id):
-            reasons.append("Follower broker account not found")
-        else:
-            if str(broker.status or "").upper() != "CONNECTED":
-                reasons.append("Follower broker account is not CONNECTED")
-            if str(broker.mode or "").upper() != str(source.mode or "").upper():
-                reasons.append("Follower broker account DEMO/LIVE environment differs from the source")
-            provider = get_broker_code(broker)
-            if provider not in SUPPORTED_FOLLOWER_PROVIDERS:
-                reasons.append(f"Funded follower execution is not supported for provider {provider}")
-        pending = (str(getattr(target, "funded_attach_mode", "") or "").upper() == "EXISTING_IN_PROGRESS"
-                   and (getattr(target, "funded_initialization_json", None) or {}).get("verification") == "PENDING_AT_START")
-        state = (await db.execute(select(FundedBrokerAccountState.status, FundedBrokerAccountState.profile_id,
-                                         FundedBrokerAccountState.phase_number, FundedBrokerAccountState.profile_snapshot)
-                                  .where(FundedBrokerAccountState.broker_account_id == target.broker_account_id))).one_or_none()
-        if state is None and pending:
-            reasons.append(PENDING_START_REASON)
-        elif state is None:
-            reasons.append("Follower broker account has no funded account state")
-        else:
-            if str(state.profile_id) != str(target.funded_profile_id) or int(state.phase_number) != int(target.funded_phase_number or 1):
-                reasons.append("Follower account state profile/phase does not match the follower deployment")
-            elif snapshot_version(getattr(state, "profile_snapshot", None)) != snapshot_version(getattr(target, "funded_profile_snapshot", None)):
-                reasons.append("Follower account state profile version does not match the follower deployment (apply the new version first)")
-            if state.status not in ENTRY_ALLOWED_STATUSES:
-                reasons.append(f"Follower funded account is {state.status}")
-    # No chains: a follower is never a source, and a source is never a follower.
-    chained = (await db.execute(select(FundedCopyFollower.id).where(or_(
-        FundedCopyFollower.source_deployment_id == target.id,
-        FundedCopyFollower.target_deployment_id == source.id)).limit(1))).scalar_one_or_none()
-    if chained is not None:
-        reasons.append("Funded copy chains are not allowed (follower is a source, or source is a follower)")
+    broker = await db.get(BrokerAccount, follower.broker_account_id)
+    if broker is None or str(broker.user_id) != str(source.user_id):
+        return reasons + ["Follower broker account not found"]
+    if str(broker.status or "").upper() != "CONNECTED":
+        reasons.append("Follower broker account is not CONNECTED")
+    if str(broker.mode or "").upper() != mode:
+        reasons.append("Follower broker account DEMO/LIVE environment differs from the primary")
+    provider = get_broker_code(broker)
+    if provider not in SUPPORTED_FOLLOWER_PROVIDERS:
+        reasons.append(f"Funded follower execution is not supported for provider {provider}")
+    if exit_only:
+        return reasons
+    if not follower.enabled:
+        reasons.append("Follower was removed from copy trading")
+    reasons.extend(follower_risk_reasons(follower))
+    state = (await db.execute(select(FundedBrokerAccountState.status, FundedBrokerAccountState.profile_id,
+                                     FundedBrokerAccountState.phase_number, FundedBrokerAccountState.profile_snapshot)
+                              .where(FundedBrokerAccountState.broker_account_id == follower.broker_account_id))).one_or_none()
+    if state is None:
+        reasons.append("Follower broker account has no funded account state")
+    elif str(state.profile_id) != str(follower.funded_profile_id) or int(state.phase_number) != int(follower.funded_phase_number or 1):
+        reasons.append("The account's funded assignment uses a different profile/phase than this follower")
+    elif state.status == "PENDING_VERIFICATION":
+        reasons.append(PENDING_START_REASON)
+    else:
+        if snapshot_version(state.profile_snapshot) != snapshot_version(follower.funded_profile_snapshot):
+            reasons.append("The account's funded assignment uses a different profile version than this follower")
+        if state.status not in ENTRY_ALLOWED_STATUSES:
+            reasons.append(f"Follower funded account is {state.status}")
     return reasons
 
 
-class FundedCopyConfigError(ValueError):
-    pass
-
-
-async def set_followers(db, source: StrategyDeployment, target_ids: Iterable[Any], *,
-                        keep_mapped: Iterable[Any] = ()) -> list[FundedCopyFollower]:
-    """Replace the source's follower mapping. Validates every target; rejects duplicates. Caller commits.
-
-    keep_mapped: already-mapped followers the user kept that may be temporarily ineligible (locked,
-    paused, stale snapshot). They stay mapped without re-validation here, because every dispatch
-    re-validates its follower (at_dispatch) and a blocked follower is skipped on its own.
-    """
-    ids = [str(x) for x in target_ids or []]
-    if len(ids) != len(set(ids)):
-        raise FundedCopyConfigError("Duplicate follower deployments selected")
-    if ids and _policy(source) != "FUNDED":
-        raise FundedCopyConfigError("Funded copy trading requires a FUNDED source deployment")
-    already = {str(r) for r in (await db.execute(select(FundedCopyFollower.target_deployment_id).where(
-        FundedCopyFollower.source_deployment_id == source.id))).scalars().all()}
-    keep = {str(x) for x in keep_mapped or ()} & already
-    targets = []
-    accounts: dict[str, str] = {}
-    for tid in ids:
-        target = await db.get(StrategyDeployment, tid)
-        other_source = (await db.execute(select(FundedCopyFollower.source_deployment_id).where(
-            FundedCopyFollower.target_deployment_id == target.id,
-            FundedCopyFollower.source_deployment_id != source.id))).scalar_one_or_none() if target is not None else None
-        if other_source is not None:
-            raise FundedCopyConfigError(f"Deployment {tid} already follows another source (ambiguous)")
-        reasons = mapping_block_reasons(await follower_block_reasons(db, source, target))
-        if reasons and tid in keep and target is not None:
-            # identity/ownership/chain problems are never kept, only transient readiness ones
-            hard = [r for r in reasons if r in ("Follower deployment not found", "A deployment cannot follow itself")
-                    or r.startswith("Funded copy chains") or "own broker account" in r]
-            reasons = hard
-        if reasons:
-            raise FundedCopyConfigError(f"Follower {tid} rejected: " + "; ".join(reasons))
-        account = str(target.broker_account_id)
-        if account in accounts:
-            raise FundedCopyConfigError(f"Followers {accounts[account]} and {tid} use the same broker account; "
-                                        "one signal would be traded twice on one account")
-        accounts[account] = tid
-        targets.append(target)
-    existing = {str(r.target_deployment_id): r for r in (await db.execute(select(FundedCopyFollower).where(
-        FundedCopyFollower.source_deployment_id == source.id))).scalars().all()}
-    for tid, row in existing.items():
-        if tid not in ids:
-            await db.delete(row)
-    out = []
-    for target in targets:
-        row = existing.get(str(target.id))
-        if row is None:
-            row = FundedCopyFollower(user_id=source.user_id, source_deployment_id=source.id,
-                                     target_deployment_id=target.id, enabled=True)
-            db.add(row)
-        row.enabled = True
-        out.append(row)
-    await db.flush()
-    return out
+async def source_block_reason(db, source) -> str | None:
+    """Followers trade only while the primary may: it runs and its Auto Trade is on. The one exception is
+    the signal already dispatched when the primary's OWN funded account was paused or finished by its guard:
+    that must not stop the other accounts from executing the same signal."""
+    if source is None:
+        return "Primary deployment not found"
+    if str(source.status or "").upper() == "RUNNING" and bool(source.auto_trade_enabled):
+        return None
+    from ...db.models import FundedLiveState
+    from .funded_guard_service import TERMINAL_ACCOUNT_STATES
+    guard = (await db.execute(select(FundedLiveState.guard_status).where(
+        FundedLiveState.deployment_id == source.id))).scalar_one_or_none()
+    account = (await db.execute(select(FundedBrokerAccountState.status).where(
+        FundedBrokerAccountState.broker_account_id == source.broker_account_id))).scalar_one_or_none()
+    if str(source.status or "").upper() == "PAUSED" and (
+            str(guard or "").upper() in {"FAILED", "PASS_READY"} or account in TERMINAL_ACCOUNT_STATES):
+        return None
+    return (f"Primary deployment is {source.status}" if str(source.status or "").upper() != "RUNNING"
+            else "Primary deployment Auto Trade is disabled")
 
 
 # --------------------------------------------------------------------------- dispatch creation
@@ -305,20 +247,26 @@ async def prepare_dispatches(db, deployment, signal) -> list:
         if not await copy_schema_ready(db):
             return []
         async with db.begin_nested():
-            followers = (await db.execute(select(FundedCopyFollower.target_deployment_id).where(
-                FundedCopyFollower.source_deployment_id == dep["id"], FundedCopyFollower.enabled.is_(True)))).scalars().all()
+            wanted = FundedCopyFollower.enabled.is_(True)
+            if str(sig["signal_type"]).upper() == "EXIT":
+                # A removed follower takes no new entries, but its open position still gets the strategy's exit.
+                wanted = or_(wanted, select(LivePosition.id).where(
+                    LivePosition.deployment_id == dep["id"], LivePosition.status == "OPEN",
+                    LivePosition.broker_account_id == FundedCopyFollower.broker_account_id).exists())
+            followers = (await db.execute(select(FundedCopyFollower.broker_account_id).where(
+                FundedCopyFollower.source_deployment_id == dep["id"], wanted))).scalars().all()
             if not followers:
                 return []
             deadline = signal_deadline(sig, dep.get("timeframe"))
             now = _now()
             rows = [{"user_id": dep["user_id"], "signal_id": sig["id"], "source_deployment_id": dep["id"],
-                     "target_deployment_id": t, "signal_type": str(sig["signal_type"]).upper(), "status": "PENDING",
+                     "target_broker_account_id": account, "signal_type": str(sig["signal_type"]).upper(), "status": "PENDING",
                      "attempts": 0, "deadline_at": deadline, "next_attempt_at": now, "result_json": {}}
-                    for t in followers]
+                    for account in followers]
             await db.execute(pg_insert(FundedCopyDispatch).values(rows).on_conflict_do_nothing(
-                constraint="uq_funded_copy_dispatches_signal_target"))
+                constraint="uq_funded_copy_dispatches_source_signal_account"))
             ids = (await db.execute(select(FundedCopyDispatch.id).where(
-                FundedCopyDispatch.signal_id == sig["id"],
+                FundedCopyDispatch.signal_id == sig["id"], FundedCopyDispatch.source_deployment_id == dep["id"],
                 FundedCopyDispatch.status.in_(FUNDED_COPY_OPEN_DISPATCH)))).scalars().all()
         return list(ids)
     except Exception as exc:
@@ -364,7 +312,12 @@ async def _finish(session_factory, dispatch_id, status: str, *, reason: str | No
 
 def classify_order_outcome(order, signal_state: dict) -> tuple[str, str | None]:
     if order is not None:
-        status = str(object.__getattribute__(order, "__dict__").get("status") or "").upper()
+        state = object.__getattribute__(order, "__dict__")
+        status = str(state.get("status") or "").upper()
+        raw = state.get("raw_response")
+        if (status == "SKIPPED" and not state.get("broker_order_id") and isinstance(raw, dict)
+                and raw.get("safe_pre_submit_retry") is True):
+            return "RETRY", state.get("error_message") or "Not sent yet"  # provably never left the platform
         if status in SUBMITTED_ORDER_STATUSES:
             return "SUBMITTED", None
         if status in REJECTED_ORDER_STATUSES:
@@ -380,22 +333,11 @@ def _backoff(attempts: int) -> timedelta:
     return timedelta(seconds=min(30, 2 ** max(1, int(attempts))))
 
 
-def _copy_signal(signal: LiveSignal, target: StrategyDeployment, dispatch: FundedCopyDispatch) -> SimpleNamespace:
-    data = {c.key: getattr(signal, c.key) for c in LiveSignal.__mapper__.column_attrs}
-    data["symbol"] = target.instrument
-    data["status"] = "RECEIVED"
-    data["rejection_reason"] = None
-    data["raw_payload"] = {**(signal.raw_payload or {}),
-                           "funded_copy": {"dispatch_id": str(dispatch.id), "source_signal_id": str(signal.id),
-                                           "source_deployment_id": str(dispatch.source_deployment_id),
-                                           "target_deployment_id": str(target.id)}}
-    return SimpleNamespace(**data)
-
-
 async def run_dispatch(session_factory, dispatch_id, *, owner: str, now_fn: Callable[[], datetime] = _now,
                        executor: Callable | None = None) -> dict:
-    """Execute one follower for one signal. Never raises; never affects any other follower."""
-    from ..brokers.request_context import OrderRequestContext, order_request_context
+    """Execute one follower account for one signal. Never raises; never affects any other follower."""
+    from .execution_engine import _canonical_copy_symbol, _client_order_id, _dispatch_copy_account
+    from .funded_follower_setup import follower_snapshot
     now = now_fn()
     claimed = await _claim(session_factory, dispatch_id, owner, now)
     if claimed is None:
@@ -403,49 +345,59 @@ async def run_dispatch(session_factory, dispatch_id, *, owner: str, now_fn: Call
     if claimed.deadline_at is not None and claimed.deadline_at <= now:
         await _finish(session_factory, dispatch_id, "EXPIRED", reason="Signal deadline passed; never executed late", now=now)
         return {"outcome": "EXPIRED"}
-    if executor is None:
-        from .execution_engine import _execute_signal_for_account as executor  # noqa: N806
-    from .execution_engine import _client_order_id
-    context = token = None
-    copy_signal = None
-    async with session_factory() as db:
-        try:
-            target = await db.get(StrategyDeployment, claimed.target_deployment_id)
+    is_exit = claimed.signal_type == "EXIT"
+    audit: dict[str, Any] = {}
+    try:
+        async with session_factory() as db:
             source = await db.get(StrategyDeployment, claimed.source_deployment_id)
             signal = await db.get(LiveSignal, claimed.signal_id)
-            reasons = await follower_block_reasons(db, source, target, at_dispatch=True)
+            follower = (await db.execute(select(FundedCopyFollower).where(
+                FundedCopyFollower.source_deployment_id == claimed.source_deployment_id,
+                FundedCopyFollower.broker_account_id == claimed.target_broker_account_id))).scalar_one_or_none()
+            reasons = await follower_block_reasons(db, source, follower, exit_only=is_exit)
+            if not is_exit and (blocked := await source_block_reason(db, source)):
+                reasons.insert(0, blocked)
             if signal is None:
                 reasons.append("Source signal not found")
             if reasons:
                 await db.rollback()
                 await _finish(session_factory, dispatch_id, "SKIPPED", reason="; ".join(reasons), now=now_fn())
                 return {"outcome": "SKIPPED", "reasons": reasons}
-            copy_signal = _copy_signal(signal, target, claimed)
-            client_order_id = _client_order_id(target, copy_signal, "ENTRY" if copy_signal.signal_type in ("BUY", "SELL") else "EXIT")
+            target = follower_snapshot(source, follower)
+            # The primary may have been paused by its own guard meanwhile (source_block_reason allows it).
+            target.update(status="RUNNING", auto_trade_enabled=True)
+            copied = {c.key: getattr(signal, c.key) for c in LiveSignal.__mapper__.column_attrs}
+            copied.update(status="RECEIVED", rejection_reason=None, raw_payload={
+                **(signal.raw_payload or {}),
+                "funded_copy": {"dispatch_id": str(dispatch_id), "source_deployment_id": str(source.id),
+                                "follower_broker_account_id": str(follower.broker_account_id)}})
+            canonical = await _canonical_copy_symbol(db, source, signal)
+            client_order_id = _client_order_id(SimpleNamespace(**target), SimpleNamespace(**copied), "EXIT" if is_exit else "ENTRY")
             await db.execute(update(FundedCopyDispatch).where(FundedCopyDispatch.id == dispatch_id).values(
-                client_order_id=client_order_id, target_broker_account_id=target.broker_account_id))
+                client_order_id=client_order_id))
             await db.commit()
-            deadline = claimed.deadline_at.timestamp() if claimed.deadline_at is not None else float("inf")
-            context = OrderRequestContext(deadline, str(signal.id), str(target.broker_account_id), _time.time())
-            context.metrics.update(deployment_id=str(target.id), funded_copy_dispatch_id=str(dispatch_id))
-            token = order_request_context.set(context)
-            order = await executor(db, target, copy_signal)
-            await db.commit()
-        except Exception as exc:
-            await db.rollback()
-            submitted = bool(context is not None and context.metrics.get("submitted_at"))
-            error = f"{type(exc).__name__}: {exc}"[:500]
-            if submitted:
-                await _finish(session_factory, dispatch_id, "UNKNOWN", reason=f"Broker request may have been sent ({error}); "
-                              "reservation stays held until reconciled", now=now_fn())
-                return {"outcome": "UNKNOWN"}
-            return await _retry_or_fail(session_factory, claimed, error, now_fn())
-        finally:
-            if token is not None:
-                order_request_context.reset(token)
-    outcome, reason = classify_order_outcome(order, copy_signal.__dict__)
-    result = {"order_status": None if order is None else object.__getattribute__(order, "__dict__").get("status"),
-              "metrics": {k: v for k, v in (context.metrics if context else {}).items() if isinstance(v, (str, int, float, bool))}}
+        order = await _dispatch_copy_account(
+            account_id=follower.broker_account_id, deployment_snapshot=target, signal_snapshot=copied,
+            canonical_symbol=canonical, primary_signal_symbol=str(signal.symbol or ""),
+            primary_mode=str(source.mode or "").upper(), primary_broker_code=None, primary_completed_at=_time.time(),
+            deadline=claimed.deadline_at.timestamp() if claimed.deadline_at is not None else float("inf"),
+            audit_out=audit, session_factory=session_factory, executor=executor)
+    except Exception as exc:
+        # Only preparation can raise here: the account worker contains its own failures.
+        return await _retry_or_fail(session_factory, claimed, f"{type(exc).__name__}: {exc}"[:500], now_fn())
+    result = {"order_status": audit.get("order_status"), "funded_risk": audit.get("funded_risk"),
+              "metrics": {k: v for k, v in audit.items() if isinstance(v, (int, float, bool)) or k == "submitted_at"}}
+    if audit.get("error_type"):
+        error = f"{audit['error_type']}: {audit.get('reason')}"
+        if audit.get("submitted_at"):
+            await _finish(session_factory, dispatch_id, "UNKNOWN", result=result, now=now_fn(), reason=(
+                f"Broker request may have been sent ({error}); reservation stays held until reconciled"))
+            return {"outcome": "UNKNOWN"}
+        return await _retry_or_fail(session_factory, claimed, error, now_fn())
+    outcome, reason = classify_order_outcome(order, {"rejection_reason": audit.get("copy_rejection_reason")})
+    if is_exit and outcome == "REJECTED" and order is not None:
+        # The close failed. Repeating an exit is safe: it starts from a fresh read of the open positions.
+        outcome = "RETRY"
     if outcome == "RETRY":
         return await _retry_or_fail(session_factory, claimed, reason, now_fn())
     await _finish(session_factory, dispatch_id, outcome, reason=reason, order=order, result=result, now=now_fn())
@@ -482,10 +434,13 @@ async def recover_stale_running(session_factory, *, now: datetime | None = None)
                     .scalar_one_or_none()
             if order is not None:
                 outcome, reason = classify_order_outcome(order, {})
-                row.status = "UNKNOWN" if outcome in ("RETRY",) else outcome
+                row.status = outcome
                 row.live_order_id, row.broker_order_id = order.id, order.broker_order_id
                 row.reason = reason or "Recovered after worker restart from the persisted follower order"
-                row.completed_at = now
+                if outcome == "RETRY":  # provably never sent; the signal deadline still applies
+                    row.next_attempt_at = now
+                else:
+                    row.completed_at = now
             else:
                 # No order row => the reservation/order intent was never persisted => nothing was sent.
                 row.status, row.next_attempt_at = "RETRY", now
@@ -546,69 +501,103 @@ def _num(value) -> str | None:
     return None if value is None else format(value, "f") if hasattr(value, "as_tuple") else str(value)
 
 
-async def follower_options(db, source: StrategyDeployment) -> list[dict]:
-    """The user's FUNDED deployments with readiness, for the settings selector."""
+def _iso(value) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+async def follower_views(db, source: StrategyDeployment, *, include_removed_open: bool = False) -> list[dict]:
+    """The primary's followers with their own funded state, readiness and P&L.
+
+    include_removed_open also returns removed followers that still hold an open position.
+    """
     from ..brokers.factory import get_broker_code
-    selected = {str(r.target_deployment_id) for r in (await db.execute(select(FundedCopyFollower).where(
-        FundedCopyFollower.source_deployment_id == source.id))).scalars().all()}
-    rows = (await db.execute(select(StrategyDeployment).where(
-        StrategyDeployment.user_id == source.user_id, StrategyDeployment.id != source.id,
-        StrategyDeployment.account_policy_type == "FUNDED",
-        StrategyDeployment.status.notin_(("ARCHIVED", "DELETED"))))).scalars().all()
+    from .account_snapshot_service import account_financial_view
+    from .funded_account_state_service import daily_floor_of
+    rows = (await db.execute(select(FundedCopyFollower).where(FundedCopyFollower.source_deployment_id == source.id)
+                             .order_by(FundedCopyFollower.created_at))).scalars().all()
+    open_pnl = {str(a): (int(n), pnl) for a, n, pnl in (await db.execute(select(
+        LivePosition.broker_account_id, func.count(LivePosition.id), func.sum(LivePosition.unrealized_pnl)).where(
+        LivePosition.deployment_id == source.id, LivePosition.status == "OPEN",
+        LivePosition.broker_account_id != source.broker_account_id).group_by(LivePosition.broker_account_id))).all()}
     out = []
     for row in rows:
-        broker = await db.get(BrokerAccount, row.broker_account_id) if row.broker_account_id else None
-        state = (await db.execute(select(FundedBrokerAccountState.status).where(
-            FundedBrokerAccountState.broker_account_id == row.broker_account_id))).scalar_one_or_none() if row.broker_account_id else None
+        positions, floating = open_pnl.get(str(row.broker_account_id), (0, None))
+        if not row.enabled and not (include_removed_open and positions):
+            continue
+        broker = await db.get(BrokerAccount, row.broker_account_id)
+        state = (await db.execute(select(FundedBrokerAccountState).where(
+            FundedBrokerAccountState.broker_account_id == row.broker_account_id))).unique().scalar_one_or_none()
         reasons = await follower_block_reasons(db, source, row)
-        profile = ((row.funded_profile_snapshot or {}).get("profile") or {})
-        fin: dict = {}
-        if broker is not None:
-            from .account_snapshot_service import account_financial_view
-            meta = broker.metadata_json if isinstance(broker.metadata_json, dict) else {}
-            fin = account_financial_view(get_broker_code(broker), meta, meta.get("last_test") or {})
-        out.append({"deployment_id": str(row.id), "name": row.name, "instrument": row.instrument, "timeframe": row.timeframe,
-                    "broker_account_id": str(row.broker_account_id) if row.broker_account_id else None,
-                    "broker_label": getattr(broker, "account_label", None), "provider": get_broker_code(broker) if broker else None,
-                    "mode": row.mode, "profile_name": profile.get("name"), "phase_number": row.funded_phase_number,
-                    "profile_version": snapshot_version(row.funded_profile_snapshot),
-                    "account_status": state, "eligible": not mapping_block_reasons(reasons), "reasons": reasons,
-                    "verification_pending": PENDING_START_REASON in reasons,
-                    "selected": str(row.id) in selected,
-                    "deployment_status": row.status, "auto_trade_enabled": bool(row.auto_trade_enabled),
-                    "risk_mode": row.funded_risk_mode, "fixed_risk_pct": _num(row.funded_fixed_risk_pct),
-                    "safety_buffer_pct": _num(row.funded_safety_buffer_pct),
-                    "configured_max_risk_pct": _num(row.funded_configured_max_risk_pct),
-                    "balance": fin.get("balance"), "equity": fin.get("equity"),
-                    "currency": fin.get("currency") or profile.get("account_currency"),
-                    "snapshot_at": fin.get("snapshot_at")})
+        profile = (row.funded_profile_snapshot or {}).get("profile") or {}
+        meta = broker.metadata_json if broker is not None and isinstance(broker.metadata_json, dict) else {}
+        fin = account_financial_view(get_broker_code(broker), meta, meta.get("last_test") or {}) if broker is not None else {}
+        # Both values are broker-verified and belong to the same account rule day.
+        day_pnl = (state.last_verified_balance - state.daily_baseline_balance
+                   if state is not None and state.last_verified_balance is not None and state.daily_baseline_balance is not None else None)
+        out.append({
+            "id": str(row.id), "broker_account_id": str(row.broker_account_id), "enabled": bool(row.enabled),
+            "broker_label": getattr(broker, "account_label", None), "provider": get_broker_code(broker) if broker is not None else None,
+            "mode": getattr(broker, "mode", None), "broker_status": getattr(broker, "status", None),
+            "funded_profile_id": str(row.funded_profile_id), "profile_name": profile.get("name"),
+            "phase_number": row.funded_phase_number, "profile_version": snapshot_version(row.funded_profile_snapshot),
+            "risk_mode": row.funded_risk_mode, "fixed_risk_pct": _num(row.funded_fixed_risk_pct),
+            "safety_buffer_pct": _num(row.funded_safety_buffer_pct), "configured_max_risk_pct": _num(row.funded_configured_max_risk_pct),
+            "account_status": getattr(state, "status", None), "eligible": not [r for r in reasons if r != PENDING_START_REASON],
+            "verification_pending": PENDING_START_REASON in reasons, "reasons": reasons,
+            "initialization_status": (row.funded_initialization_json or {}).get("status"),
+            "initialization_reason": (row.funded_initialization_json or {}).get("reason"),
+            "balance": fin.get("balance"), "equity": fin.get("equity"),
+            "currency": fin.get("currency") or profile.get("account_currency"), "snapshot_at": fin.get("snapshot_at"),
+            "daily_floor": _num(daily_floor_of(state)) if state is not None else None,
+            "max_loss_floor": _num(state.max_loss_floor) if state is not None else None,
+            "open_positions": positions, "open_pnl": _num(floating), "day_realized_pnl": _num(day_pnl)})
     return out
 
 
 async def dispatch_history(db, deployment_id, *, limit: int = 50) -> list[dict]:
-    """Per-follower outcomes where this deployment is the source or the follower (newest first)."""
+    """Per-follower outcomes of this primary deployment's signals (newest first)."""
+    from ...db.models import FundedRiskReservation
     from ..brokers.factory import get_broker_code
-    rows = (await db.execute(select(FundedCopyDispatch).where(or_(
-        FundedCopyDispatch.source_deployment_id == deployment_id, FundedCopyDispatch.target_deployment_id == deployment_id))
-        .order_by(FundedCopyDispatch.created_at.desc()).limit(limit))).scalars().all()
-    deployments = {str(d.id): d for d in (await db.execute(select(StrategyDeployment).where(StrategyDeployment.id.in_(
-        {r.target_deployment_id for r in rows} | {r.source_deployment_id for r in rows})))).scalars().all()} if rows else {}
-    brokers = {str(b.id): b for b in (await db.execute(select(BrokerAccount).where(BrokerAccount.id.in_(
-        {d.broker_account_id for d in deployments.values() if d.broker_account_id})))).scalars().all()} if deployments else {}
-
-    def iso(v):
-        return v.isoformat() if v is not None else None
-
+    from .funded_broker_exposure import _position_ref
+    rows = (await db.execute(select(FundedCopyDispatch, LiveOrder, BrokerAccount)
+                             .outerjoin(LiveOrder, LiveOrder.id == FundedCopyDispatch.live_order_id)
+                             .outerjoin(BrokerAccount, BrokerAccount.id == FundedCopyDispatch.target_broker_account_id)
+                             .where(FundedCopyDispatch.source_deployment_id == deployment_id)
+                             .order_by(FundedCopyDispatch.created_at.desc()).limit(limit))).all()
+    if not rows:
+        return []
+    reservations = {r.idempotency_key: r for r in (await db.execute(select(FundedRiskReservation).where(
+        FundedRiskReservation.idempotency_key.in_([d.client_order_id for d, _o, _b in rows if d.client_order_id])))).scalars().all()}
+    refs = {}
+    for dispatch, order, _broker in rows:
+        reservation = reservations.get(dispatch.client_order_id)
+        refs[dispatch.id] = getattr(reservation, "broker_position_id", None) or (_position_ref(order) if order is not None else None)
+    positions = {(str(p.broker_account_id), p.broker_position_id): p for p in (await db.execute(select(LivePosition).where(
+        LivePosition.deployment_id == deployment_id,
+        LivePosition.broker_position_id.in_([r for r in refs.values() if r])))).scalars().all()}
     out = []
-    for r in rows:
-        target = deployments.get(str(r.target_deployment_id))
-        broker = brokers.get(str(target.broker_account_id)) if target is not None and target.broker_account_id else None
-        out.append({"id": str(r.id), "signal_id": str(r.signal_id), "source_deployment_id": str(r.source_deployment_id),
-                    "source_deployment_name": getattr(deployments.get(str(r.source_deployment_id)), "name", None),
-                    "target_deployment_id": str(r.target_deployment_id), "target_deployment_name": getattr(target, "name", None),
-                    "target_broker_label": getattr(broker, "account_label", None),
-                    "target_provider": get_broker_code(broker) if broker is not None else None,
-                    "target_mode": getattr(target, "mode", None), "signal_type": r.signal_type, "status": r.status,
-                    "attempts": r.attempts, "reason": r.reason, "live_order_id": str(r.live_order_id) if r.live_order_id else None,
-                    "broker_order_id": r.broker_order_id, "created_at": iso(r.created_at), "completed_at": iso(r.completed_at)})
+    for r, order, broker in rows:
+        reservation, risk = reservations.get(r.client_order_id), (r.result_json or {}).get("funded_risk") or {}
+        position = positions.get((str(r.target_broker_account_id), refs[r.id]))
+        approved = getattr(reservation, "approved_risk", None)
+        balance = Decimal(str(risk["balance"])) if risk.get("balance") else None
+        out.append({
+            "id": str(r.id), "signal_id": str(r.signal_id), "source_deployment_id": str(r.source_deployment_id),
+            "broker_account_id": str(r.target_broker_account_id) if r.target_broker_account_id else None,
+            "broker_label": getattr(broker, "account_label", None),
+            "provider": get_broker_code(broker) if broker is not None else None, "mode": getattr(broker, "mode", None),
+            "signal_type": r.signal_type, "status": r.status, "attempts": r.attempts, "reason": r.reason,
+            "risk_mode": risk.get("risk_mode"), "risk_tier": risk.get("risk_tier"),
+            # Risk of the lot actually ordered (after rounding/caps), on the follower's own balance.
+            "risk_amount": _num(approved) if approved else None,
+            "risk_pct": _num((approved / balance).quantize(Decimal("0.00000001"))) if approved and balance else None,
+            "quantity": _num(getattr(order, "qty", None)) or _num(getattr(reservation, "requested_qty", None)),
+            "symbol": getattr(order, "symbol", None), "live_order_id": str(r.live_order_id) if r.live_order_id else None,
+            "order_status": getattr(order, "status", None),
+            "broker_order_id": r.broker_order_id or getattr(order, "broker_order_id", None), "broker_position_id": refs[r.id],
+            "position_status": getattr(position, "status", None),
+            # A closed TradeLocker position carries no realized P&L locally: unknown, never shown as zero.
+            "pnl": None if position is None else _num(position.unrealized_pnl) if position.status == "OPEN"
+            else _num(position.realized_pnl) if position.realized_pnl else None,
+            "created_at": _iso(r.created_at), "completed_at": _iso(r.completed_at)})
     return out

@@ -35,7 +35,8 @@ from ..live.funded_guard_service import (
     current_funded_trades_count,
     evaluate_funded_guard,
     funded_status_payload,
-    validate_risk_tiers,
+    funded_compatibility_preview,
+    validate_funded_risk_configuration,
 )
 
 PASS = "PASS"
@@ -364,22 +365,20 @@ async def check_funded_ready(db: AsyncSession, deployment: StrategyDeployment) -
         "Open Settings", f"/live-trading/{deployment.id}/settings",
     ))
 
-    risk_mode = str(getattr(deployment, "funded_risk_mode", "DYNAMIC") or "DYNAMIC").upper()
     risk_ok = True
-    risk_message = f"Funded risk mode is {risk_mode}."
+    risk_message = "Funded risk configuration is valid."
+    risk_diagnostic = None
     try:
-        if risk_mode == "DYNAMIC":
-            validate_risk_tiers(getattr(deployment, "funded_risk_plan_snapshot", None) or [])
-        elif risk_mode == "FIXED":
-            fixed = _dec(getattr(deployment, "funded_fixed_risk_pct", None), "0")
-            if fixed <= 0:
-                raise ValueError("Fixed funded risk must be greater than zero.")
-        else:
-            raise ValueError("Unsupported funded risk mode.")
+        risk_config = validate_funded_risk_configuration(deployment)
+        risk_diagnostic = risk_config["diagnostic"]
+        risk_message = f"Funded {risk_config['risk_mode']} risk configuration is valid; effective maximum is {risk_config['effective_max_risk_pct'] * 100:.2f}%."
     except Exception as exc:
         risk_ok = False
         risk_message = str(exc)
-    checks.append(_check("funded_risk_plan_valid", "Funded risk plan valid", PASS if risk_ok else FAIL, risk_message, "Open Settings", f"/live-trading/{deployment.id}/settings"))
+        risk_diagnostic = getattr(exc, "diagnostic", None)
+    checks.append(_check("funded_risk_plan_valid", "Funded risk plan valid", PASS if risk_ok else FAIL,
+                         risk_message, "Open Settings", f"/live-trading/{deployment.id}/settings",
+                         data={"risk_diagnostic": risk_diagnostic} if risk_diagnostic else None))
 
     broker = None
     if deployment.broker_account_id:
@@ -407,13 +406,22 @@ async def check_funded_ready(db: AsyncSession, deployment: StrategyDeployment) -
         _check("funded_rule_clock_valid", "Funded rule timezone/reset valid", PASS if rule_clock_ok else FAIL, rule_clock_message, "Open Settings", f"/live-trading/{deployment.id}/settings"),
     ])
 
-    status = await funded_status_payload(db, deployment)
-    state = status.get("guard") or {}
-    initialized = bool(state) and str(state.get("status") or "NOT_INITIALIZED").upper() != "NOT_INITIALIZED"
-    guard_status = str(state.get("status") or "NOT_INITIALIZED").upper()
-    guard_ok = guard_status not in {"BLOCKED", "FAILED", "PASS_READY", "AWAITING_PROVIDER_TRANSITION"}
-    checks.append(_check("funded_state_initialized", "Funded state initialized", PASS if initialized else FAIL, f"Funded guard state is {guard_status}." if initialized else "Funded runtime state is not initialized. Start/refresh with a fresh broker sync."))
-    checks.append(_check("funded_guard_not_breached", "Funded DD guard not breached", PASS if (initialized and guard_ok) else FAIL, state.get("reason") or (f"Funded guard is {guard_status}." if initialized else "Funded guard is not initialized.")))
+    # Re-evaluate from the current normalized broker snapshot and frozen funded
+    # configuration on every readiness request. This is a guard refresh, not a
+    # broker network call; stale snapshots remain FAIL rather than being reused.
+    status = await funded_compatibility_preview(db, deployment)
+    guard = status.get("guard") or {}
+    initialized = bool(guard) and str(guard.get("status") or "NOT_INITIALIZED").upper() != "NOT_INITIALIZED"
+    guard_status = str(guard.get("status") or "NOT_INITIALIZED").upper()
+    guard_ok = bool(status.get("ready")) and bool((status.get("decision") or {}).get("allowed_new_entry"))
+    checks.append(_check("funded_state_initialized", "Funded state initialized", PASS if initialized else FAIL, f"Funded guard state is {guard_status}." if initialized else "Funded runtime state is not initialized. Background broker-history reconciliation is required."))
+    guard_message = status.get("reason") or guard.get("reason") or (f"Funded guard is {guard_status}." if initialized else "Funded guard is not initialized.")
+    checks.append(_check("funded_guard_not_breached", "Funded DD guard not breached", PASS if (initialized and guard_ok) else FAIL, str(guard_message)))
+    days_verified = bool((status.get("entry_eligibility") or {}).get("history_verified"))
+    checks.append(_check("funded_trading_days_verified", "Funded trading days", PASS if days_verified else WARNING,
+                         "Trading days are counted from broker closed trades." if days_verified else
+                         "Trading days are UNVERIFIED because broker closed-trade history is unavailable. "
+                         "The engine keeps running; this does not block entries."))
     return checks
 
 
@@ -426,7 +434,7 @@ async def check_runner_ready(db: AsyncSession, deployment: StrategyDeployment) -
         _check("auto_trade_enabled", "Auto Trade enabled", PASS if auto_trade else WARNING, "Auto Trade places an order only when strategy gives BUY/SELL and risk preview passes." if auto_trade else "Auto Trade is OFF. Signals will be saved but not executed.", "Enable Auto Trade", f"/live-trading/{deployment.id}/settings"),
         _check("auto_runner_enabled", "Auto Runner enabled", PASS if auto_runner else WARNING, "Auto Runner checks every new closed candle." if auto_runner else "Auto Runner is OFF. Strategy will not run automatically on new closed candles.", "Enable Auto Runner", f"/live-trading/{deployment.id}"),
         _check("no_blocking_runner_error", "No blocking runner error", PASS if not runner_error else FAIL, "No recent blocking runner error." if not runner_error else str(runner_error), "Run Dry Test", f"/live-trading/{deployment.id}"),
-        _check("no_blocking_broker_error", "No blocking broker error", PASS if not broker_error else FAIL, "No recent broker sync error." if not broker_error else str(broker_error), "Sync Broker", f"/live-trading/{deployment.id}"),
+        _check("no_blocking_broker_error", "No blocking broker error", PASS if not broker_error else FAIL, "Background broker reconciliation is healthy." if not broker_error else str(broker_error)),
         _check("duplicate_protection_enabled", "Duplicate protection enabled", PASS, "Runner checks deployment, strategy, instrument, timeframe, candle time and signal side before executing."),
     ]
 

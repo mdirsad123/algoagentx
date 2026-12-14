@@ -141,6 +141,24 @@ async def record_outcome_safely(db, reservation_id: Any, order, client_order_id:
         return "OUTCOME_NOT_RECORDED"
 
 
+async def record_failed_submission(db, reservation_id: Any, reason: str, *, sent: bool) -> None:
+    """The submission raised. Never sent: free the risk. Possibly sent: keep it held. Never raises.
+
+    A database error leaves the session unusable until it is rolled back, and the caller rolls back when the
+    exception reaches it, so the outcome is committed here."""
+    try:
+        if not db.is_active:
+            await db.rollback()
+        if sent:
+            await mark_unknown_safely(db, reservation_id, reason)
+        else:
+            from .funded_reservation_service import release_unsubmitted
+            await release_unsubmitted(db, reservation_id, reason=f"Not submitted: {reason}")
+        await db.commit()
+    except Exception as exc:
+        logger.error("FUNDED_FAILED_SUBMISSION_NOT_RECORDED reservation=%s error_type=%s", reservation_id, type(exc).__name__)
+
+
 async def mark_unknown_safely(db, reservation_id: Any, reason: str) -> None:
     """Submission raised: the order may have reached the broker, so the risk stays held."""
     from .funded_reservation_service import mark_submission_unknown

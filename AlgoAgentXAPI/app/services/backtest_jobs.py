@@ -28,6 +28,11 @@ from app.services.backtest_control import ExecutionControl, BacktestInterrupted,
 logger = logging.getLogger(__name__)
 current_claim = ContextVar("backtest_job_claim", default=None)
 TERMINAL = {"completed", "failed", "cancelled"}
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+OUT_OF_MEMORY_MESSAGE = (
+    "This backtest needs more memory than the server allows for one run. "
+    "Select a shorter date range or a higher timeframe. No credits were charged."
+)
 
 
 def lock_key(job_id):
@@ -43,7 +48,39 @@ def memory_metrics():
                 metrics["rss_bytes" if key == "VmRSS:" else "peak_rss_bytes"] = int(value) * 1024
     except OSError:
         pass
+    oom_kills = oom_kill_count()
+    if oom_kills is not None:
+        metrics["oom_kills"] = oom_kills
     return metrics
+
+
+def oom_kill_count():
+    """Processes the kernel killed for exceeding this container's memory limit (cgroup v2)."""
+    try:
+        for line in (CGROUP_ROOT / "memory.events").read_text().splitlines():
+            key, value = line.split()
+            if key == "oom_kill":
+                return int(value)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def killed_by_memory_limit(job):
+    """True when the previous attempt of a still-RUNNING job was OOM-killed in this container.
+
+    Each attempt records the container's kill counter, so a higher counter now means
+    that attempt was killed. A restart or another host gives no evidence: retry as usual.
+    """
+    if job["status"] != "running" or job["attempts"] < 1:
+        return False
+    if str(job["owner"] or "").split(":", 1)[0] != socket.gethostname():
+        return False
+    telemetry = job["telemetry"]
+    if isinstance(telemetry, str):
+        telemetry = json.loads(telemetry)
+    before, now = (telemetry or {}).get("oom_kills"), oom_kill_count()
+    return before is not None and now is not None and now > before
 
 
 def execution_engine():
@@ -141,7 +178,7 @@ async def execute_job(job_id, session_factory, execute):
             try:
                 job = (await conn.execute(text("""
                     SELECT j.status, j.user_id, j.job_data, j.result_data, e.attempts,
-                           e.max_attempts, e.cancel_requested
+                           e.max_attempts, e.cancel_requested, e.owner, e.telemetry
                     FROM job_status j JOIN backtest_execution e ON e.job_id=j.id
                     WHERE j.id=:job FOR UPDATE OF e
                 """), {"job": job_id})).mappings().one_or_none()
@@ -150,9 +187,16 @@ async def execute_job(job_id, session_factory, execute):
                 if job["status"] in TERMINAL:
                     await conn.rollback()
                     return {"job_id": job_id, "status": job["status"]}
-                if job["cancel_requested"] or job["attempts"] >= job["max_attempts"]:
+                # The same range needs the same memory again: retrying an OOM kill only
+                # blocks the queue, so stop at once and tell the user what to change.
+                out_of_memory = killed_by_memory_limit(job)
+                if job["cancel_requested"] or out_of_memory or job["attempts"] >= job["max_attempts"]:
                     status = "cancelled" if job["cancel_requested"] else "failed"
-                    reason = "Cancellation requested" if status == "cancelled" else "Crash recovery attempt limit reached"
+                    reason = ("Cancellation requested" if status == "cancelled"
+                              else OUT_OF_MEMORY_MESSAGE if out_of_memory
+                              else "Crash recovery attempt limit reached")
+                    if out_of_memory:
+                        logger.error("Backtest job=%s was killed by the container memory limit", job_id)
                     await conn.execute(text("UPDATE job_status SET status=:status, message=:reason, completed_at=now() WHERE id=:job"),
                                        {"job": job_id, "status": status, "reason": reason})
                     await conn.execute(text("UPDATE backtest_execution SET stage=:status, failure_reason=:reason WHERE job_id=:job"),
@@ -161,9 +205,10 @@ async def execute_job(job_id, session_factory, execute):
                     return {"job_id": job_id, "status": status}
                 fence = (await conn.execute(text("""
                     UPDATE backtest_execution SET fence=fence+1, attempts=attempts+1,
-                        owner=:owner, heartbeat_at=now(), stage='initializing', failure_reason=NULL
+                        owner=:owner, heartbeat_at=now(), stage='initializing', failure_reason=NULL,
+                        telemetry=CAST(:telemetry AS json)
                     WHERE job_id=:job RETURNING fence
-                """), {"job": job_id, "owner": owner})).scalar_one()
+                """), {"job": job_id, "owner": owner, "telemetry": json.dumps(memory_metrics())})).scalar_one()
                 await conn.execute(text("""
                     UPDATE job_status SET status='running', retry_count=:attempt,
                         started_at=COALESCE(started_at,now()), updated_at=now() WHERE id=:job

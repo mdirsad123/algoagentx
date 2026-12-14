@@ -40,11 +40,12 @@ from ...db.models import (
     FundedBrokerAccountState,
     FundedReservationEvent,
     FundedRiskReservation,
+    FundedCopyFollower,
     StrategyDeployment,
 )
 from ...db.models.funded_risk import ACTIVE_RESERVATION_STATUSES
 from ...db.models.funded_live import ENTRY_ALLOWED_STATUSES
-from .funded_account_state_service import _emit, _lock_state, _money, _utc, daily_floor_of, rule_date_for
+from .funded_account_state_service import _emit, _lock_state, _money, _utc, daily_floor_of, daily_mode_of, rule_date_for
 from .funded_exposure_math import RiskValue, dec, entry_risk, load_instrument_spec, position_downside, side_of
 
 logger = logging.getLogger(__name__)
@@ -156,7 +157,7 @@ def _capacity(state, broker_baseline: dict | None = None) -> Decimal | None:
         from .funded_daily_capacity import entry_daily_floor
         rules = state.phase_rules_snapshot or {}
         daily_floor, _source = entry_daily_floor(
-            mode=rules.get("daily_drawdown_mode"), initial_balance=state.initial_account_size,
+            mode=daily_mode_of(state), initial_balance=state.initial_account_size,
             drawdown_pct=rules.get("daily_drawdown_pct"), observed_floor=daily_floor, broker_baseline=broker_baseline)
     return min(equity - daily_floor, equity - max_floor)
 
@@ -179,6 +180,9 @@ def blocking_reasons(state, now: datetime) -> list[str]:
     reasons: list[str] = []
     if state.status not in ENTRY_ALLOWED_STATUSES:
         reasons.append(f"Funded account is {state.status}")
+    sync_pending = (state.qualification_json or {}).get("broker_sync_pending")
+    if sync_pending:
+        reasons.append(f"Broker history reconciliation is pending: {sync_pending}")
     if state.broker_snapshot_at is None or (now - state.broker_snapshot_at).total_seconds() > stale:
         reasons.append("Verified broker balance/equity snapshot is missing or stale")
     elif state.daily_rule_date != rule_date_for(now, state.rule_timezone, state.daily_reset_time):
@@ -225,7 +229,13 @@ async def reserve_risk(
 
     existing = (await db.execute(select(FundedRiskReservation).where(
         FundedRiskReservation.idempotency_key == idempotency_key))).scalar_one_or_none()
-    if existing is not None:
+    # Released before it was ever sent (throttled, expired wait): a retry of the same signal inside its
+    # deadline takes the risk again on this row. Anything that may have been sent stays a DUPLICATE.
+    rearm = (existing if existing is not None and existing.status == "RELEASED" and existing.submitted_at is None
+             and existing.unknown_at is None and not existing.broker_order_id and dec(existing.filled_qty or 0) == 0
+             and existing.account_state_id == state.id and str(existing.deployment_id) == str(deployment_id)
+             and existing.order_intent_key == order_intent_key else None)
+    if existing is not None and rearm is None:
         same = (existing.broker_account_id == state.broker_account_id and str(existing.deployment_id) == str(deployment_id)
                 and existing.order_intent_key == order_intent_key and existing.symbol == symbol
                 and existing.side == side_of(side) and dec(existing.requested_qty) == dec(quantity))
@@ -240,12 +250,19 @@ async def reserve_risk(
                                           StrategyDeployment.account_policy_type, StrategyDeployment.funded_profile_id,
                                           StrategyDeployment.funded_phase_number)
                                    .where(StrategyDeployment.id == _uuid(deployment_id)))).one_or_none()
-    if deployment is None or deployment.broker_account_id != state.broker_account_id \
-            or deployment.user_id != state.user_id or str(deployment.account_policy_type or "").upper() != "FUNDED":
+    if deployment is None or deployment.user_id != state.user_id or str(deployment.account_policy_type or "").upper() != "FUNDED":
         raise FundedReservationError("Deployment is not a FUNDED deployment on this broker account")
-    # Phase 5: the executing deployment (primary or funded follower) must carry the SAME profile/phase
-    # the account state is frozen to; a mismatched deployment can never draw on this account's budget.
-    if str(deployment.funded_profile_id) != str(state.profile_id) or int(deployment.funded_phase_number or 1) != int(state.phase_number):
+    assignment = deployment
+    if deployment.broker_account_id != state.broker_account_id:
+        # A follower account of this primary deployment: its own configuration must authorize the account.
+        assignment = (await db.execute(select(FundedCopyFollower.funded_profile_id, FundedCopyFollower.funded_phase_number).where(
+            FundedCopyFollower.source_deployment_id == _uuid(deployment_id), FundedCopyFollower.enabled.is_(True),
+            FundedCopyFollower.broker_account_id == state.broker_account_id))).one_or_none()
+        if assignment is None:
+            raise FundedReservationError("Deployment is not a FUNDED deployment on this broker account")
+    # The executing deployment or follower must carry the SAME profile/phase the account state is frozen
+    # to; a mismatched one can never draw on this account's budget.
+    if str(assignment.funded_profile_id) != str(state.profile_id) or int(assignment.funded_phase_number or 1) != int(state.phase_number):
         raise FundedReservationError("Deployment funded profile/phase does not match the account's assigned profile/phase")
 
     s = side_of(side)
@@ -285,9 +302,16 @@ async def reserve_risk(
         reserved_at=now if ok else None)
     if reservation.requested_qty <= 0 or s is None:
         raise FundedReservationError("Order side and a positive quantity are required")
+    if rearm is not None:
+        for field in ("signal_id", "symbol", "side", "quantity_unit", "requested_qty", "entry_price", "stop_loss",
+                      "requested_risk", "approved_risk", "currency", "risk_basis", "status", "status_reason", "reserved_at"):
+            setattr(rearm, field, getattr(reservation, field))
+        rearm.released_at = None
+        reservation = rearm
     try:
         async with db.begin_nested():
-            db.add(reservation)
+            if rearm is None:
+                db.add(reservation)
             await db.flush()
     except IntegrityError as exc:
         raise FundedReservationError("Reservation conflicts with an existing idempotency key or broker order") from exc
@@ -382,6 +406,18 @@ async def release_unsubmitted(db: AsyncSession, reservation_id: Any, *, reason: 
             f"Reservation is {r.status}; only a broker-confirmed rejection or cancellation can release it")
     r.status, r.released_at, r.status_reason = "RELEASED", now or _now(), reason
     await _finish(db, state, r, "RELEASED", "RESERVED", {"reason": reason})
+    return r
+
+
+async def release_never_received(db: AsyncSession, reservation_id: Any, *, reason: str,
+                                 now: datetime | None = None) -> FundedRiskReservation:
+    """Release a reservation whose order the broker confirmed it does not know (unsent_order_recovery)."""
+    state, r = await _locked_reservation(db, reservation_id)
+    if r.status not in ("RESERVED", "UNKNOWN") or r.broker_order_id or dec(r.filled_qty or 0) > 0:
+        return r
+    before = r.status
+    r.status, r.released_at, r.status_reason = "RELEASED", now or _now(), reason
+    await _finish(db, state, r, "RELEASED", before, {"reason": reason})
     return r
 
 
@@ -591,7 +627,6 @@ async def reconcile_broker_snapshot(
 
     stats = {"opened": 0, "updated": 0, "closed": 0, "unknown": 0, "outcome": "APPLIED"}
     content_changed = False
-    new_position_times: list[datetime] = []  # trading-day evidence, applied to the state just before _emit
     seen: dict[str, set[str]] = {"POSITION": set(), "ORDER": set()}
     reservations_by_order = {r.broker_order_id: r for r in (await db.execute(
         select(FundedRiskReservation).where(FundedRiskReservation.account_state_id == state.id,
@@ -616,8 +651,6 @@ async def reconcile_broker_snapshot(
                                         side=side_of(item.get("side")) or "LONG", qty=dec(item.get("qty")) or ZERO)
             db.add(row)
             stats["opened"] += 1
-            if kind == "POSITION":
-                new_position_times.append(min(_utc(item.get("opened_at")) or at, at))
         else:
             stats["updated"] += 1
         before = (row.status, row.qty, row.stop_loss, row.mark_price, row.unrealized_pnl, row.counted_risk, row.risk_status)
@@ -689,10 +722,6 @@ async def reconcile_broker_snapshot(
     content_changed |= totals_changed
     content_changed |= _set(state, "exposure_complete", bool(complete))
     content_changed |= _set(state, "exposure_incomplete_reason", None if complete else (incomplete_reason or "Broker snapshot incomplete"))
-    if new_position_times:
-        from .funded_account_state_service import mark_trading_day
-        for opened_at in sorted(new_position_times):
-            content_changed |= await mark_trading_day(db, state, opened_at)
     if content_changed:
         state.exposure_synced_at = at
         await _emit(db, state, "EXPOSURE_RECONCILED", {k: v for k, v in stats.items() if k != "outcome"})

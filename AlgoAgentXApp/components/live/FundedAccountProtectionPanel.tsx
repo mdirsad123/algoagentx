@@ -98,7 +98,9 @@ export function FundedAccountProtectionPanel({ deploymentId, account, currency, 
         <Cell label="Target Progress" value={!t?.required ? "Not required" : fmtPct(tm.progressPct)} />
         <Cell label="Account Return" value={fmtSignedPct(tm.accountReturnPct)} />
         <Cell label="Profit Required to Target" value={!t?.required || tm.profitRequired === null ? "—" : money(String(tm.profitRequired.toFixed(2)), currency)} />
-        <Cell label="Qualification" value={q ? (q.evaluable ? `${q.days_completed}/${q.minimum_trading_days} ${q.mode === "MIN_PROFIT_DAY" ? "qualifying" : "trading"} days${q.met ? " ✓" : ""}` : `Undefined: ${q.issue}`) : "—"} />
+        <Cell label="Qualification" value={!q ? "UNVERIFIED" : q.status === "UNVERIFIED" || q.history_verified === false
+          ? `${q.required_days ?? q.minimum_trading_days ?? "—"} ${q.mode === "MIN_PROFIT_DAY" ? "qualifying" : "trading"} days required · progress UNVERIFIED${q.issue ? ` · ${q.issue}` : ""}`
+          : q.evaluable ? `${q.days_completed}/${q.minimum_trading_days} ${q.mode === "MIN_PROFIT_DAY" ? "qualifying" : "trading"} days${q.met ? " ✓" : ""}` : `Undefined: ${q.issue}`} />
         <Cell label="Target Reached" value={when(t?.reached_at)} />
         <Cell label="Daily Floor" value={`${money(account.daily?.floor, currency)} · ${account.daily?.drawdown_mode || "—"}`} />
         <Cell label="Max DD Floor" value={`${money(account.max_drawdown?.floor, currency)} · ${account.max_drawdown?.mode || "—"}`} />
