@@ -13,7 +13,7 @@ Live accounts only: profiles are not changed and backtests do not use this modul
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Iterable
 
@@ -58,6 +58,22 @@ def live_daily_floor(mode: Any, *, initial_balance: Any, start_balance: Any, sta
         return daily_reference(start_balance, start_equity) * (Decimal("1") - Decimal(str(drawdown_pct)))
     return calculate_daily_floor(mode, initial_balance=initial_balance, start_balance=start_balance,
                                  start_equity=start_equity, drawdown_pct=drawdown_pct)
+
+
+def reset_near(moment: datetime, tz_name: Any, reset: Any, *, max_gap_seconds: int) -> datetime | None:
+    """The daily reset within max_gap_seconds of `moment` (just passed or about to come), if any."""
+    from .funded_in_progress_state import rule_window
+    gap = timedelta(seconds=max_gap_seconds)
+    reset_at = rule_window(moment + gap, str(tz_name or "UTC"), str(reset or "00:00"))[1]
+    return reset_at if abs(reset_at - moment) <= gap else None
+
+
+def closest_around_reset(reset_at: datetime, seen: Iterable[list]) -> list[list]:
+    """Of [ISO time, equity] readings, the last one before the reset and the first one after it."""
+    timed = sorted((datetime.fromisoformat(str(at)), [at, equity]) for at, equity in seen)
+    before = [row for at, row in timed if at < reset_at]
+    after = [row for at, row in timed if at >= reset_at]
+    return before[-1:] + after[:1]
 
 
 def equity_at_reset(reset_at: datetime, observations: Iterable[tuple[datetime | None, Any]], *, max_gap_seconds: int) -> Decimal | None:

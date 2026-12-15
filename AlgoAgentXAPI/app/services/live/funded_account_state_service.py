@@ -33,6 +33,8 @@ from ..funded_backtest.rule_engine import calculate_max_loss_floor
 from ..funded_backtest.snapshots import build_profile_snapshot
 from .funded_daily_rule import HIGHER_OF_BALANCE_EQUITY, daily_clock, daily_mode, daily_reference, live_daily_floor
 from .funded_guard_service import validate_funded_profile_for_user
+from .funded_open_charges import LEDGER_KEY, TOLERANCE, base_of, explained
+from .funded_open_charges import ledger as open_charges_ledger, store as store_open_charges
 
 logger = logging.getLogger(__name__)
 
@@ -483,7 +485,7 @@ async def record_verified_broker_snapshot(
     currency: str | None = None, source: str = "BROKER_SYNC", now: datetime | None = None,
     initialization: dict[str, Any] | None = None, balance_delta_verified: bool = False,
     expected_prior_snapshot_at: Any = None, traded_rule_dates: list[str] | None = None,
-    closed_trades: list[dict[str, Any]] | None = None,
+    closed_trades: list[dict[str, Any]] | None = None, open_charges: dict[str, Any] | None = None,
 ) -> SnapshotResult:
     """Apply one verified broker balance/equity snapshot to that account's funded state.
 
@@ -568,6 +570,7 @@ async def record_verified_broker_snapshot(
             "history_verified_at": at.isoformat() if days_derived else None,
             "history_verification_source": str(source),
             **({"closed_trade_days": init_values["closed_trade_days"]} if init_values.get("closed_trade_days") else {}),
+            **({LEDGER_KEY: init_values[LEDGER_KEY]} if init_values.get(LEDGER_KEY) else {}),
         }
         if tracked_trades:
             state.last_trading_day = date.fromisoformat(tracked_trades[-1])
@@ -618,11 +621,8 @@ async def record_verified_broker_snapshot(
         financial_changed = (balance_changed or eq != _dec(state.last_verified_equity))
         if balance_delta_verified:
             qualification = dict(state.qualification_json or {})
-            qualification.pop("broker_sync_pending", None)
-            qualification.pop("broker_sync_pending_at", None)
-            qualification.pop("broker_sync_attempts", None)
-            qualification.pop("broker_sync_last_attempt_at", None)
-            qualification.pop("broker_sync_retry_after", None)
+            _clear_sync_pending(qualification)
+            store_open_charges(qualification, open_charges)
             state.qualification_json = qualification
             from .funded_trading_days import merge_closed_trades
             if closed_trades is not None:
@@ -638,11 +638,6 @@ async def record_verified_broker_snapshot(
                 # An earlier, not yet counted day is left to funded_trading_days: day counting is
                 # reporting and must not hold back a reconciled balance.
             qualification = dict(state.qualification_json or {})
-            qualification.pop("broker_sync_pending", None)
-            qualification.pop("broker_sync_pending_at", None)
-            qualification.pop("broker_sync_attempts", None)
-            qualification.pop("broker_sync_last_attempt_at", None)
-            qualification.pop("broker_sync_retry_after", None)
             qualification["traded_rule_dates"] = sorted(known_traded)
             state.qualification_json = qualification
         state.last_verified_balance, state.last_verified_equity, state.broker_snapshot_at = bal, eq, at
@@ -698,7 +693,7 @@ async def record_daily_broker_reconciliation(
     daily_baseline_balance: Any, daily_baseline_equity: Any, high_water_balance: Any,
     high_water_equity: Any, day_closings: list[dict[str, Any]], traded_rule_dates: list[str],
     source: str = "BROKER_HISTORY_DELTA", now: datetime | None = None,
-    closed_trades: list[dict[str, Any]] | None = None,
+    closed_trades: list[dict[str, Any]] | None = None, open_charges: dict[str, Any] | None = None,
 ) -> SnapshotResult:
     """Atomically apply a delta-history daily reset reconciliation to the account state.
 
@@ -746,10 +741,12 @@ async def record_daily_broker_reconciliation(
     closings = {date.fromisoformat(str(item["rule_date"])): _dec(item.get("balance")) for item in day_closings}
     if any(value is None or value <= 0 for value in closings.values()):
         return SnapshotResult("INVALID", int(state.state_version), state.status, "A verified daily closing balance is invalid")
-    from .funded_trading_days import mark_unverified, merge_closed_trades
+    from .funded_trading_days import cache_of, mark_unverified, merge_closed_trades
     if closed_trades is None:
-        mark_unverified(state, "The broker close history was unavailable at the daily reset; trading days are being re-read.",
-                        now=now, retry_seconds=0)
+        # The balance did not move, so the cached count is still right; only an account without one is re-read.
+        if cache_of(state) is None:
+            mark_unverified(state, "The broker close history was unavailable at the daily reset; trading days are being re-read.",
+                            now=now, retry_seconds=0)
     else:
         merge_closed_trades(state, closed_trades, current_day=daily_rule_date, now=now, source=source)
     known_traded = set(str(x) for x in ((state.qualification_json or {}).get("traded_rule_dates") or []) if x)
@@ -782,11 +779,9 @@ async def record_daily_broker_reconciliation(
         known_traded.add(daily_rule_date.isoformat())
     known_traded.update(supplied_traded)
     q = dict(state.qualification_json or {})
-    q.pop("broker_sync_pending", None)
-    q.pop("broker_sync_pending_at", None)
-    q.pop("broker_sync_attempts", None)
-    q.pop("broker_sync_last_attempt_at", None)
-    q.pop("broker_sync_retry_after", None)
+    _clear_sync_pending(q)
+    store_open_charges(q, open_charges)
+    q.pop(RESET_EQUITY_KEY, None)
     q["traded_rule_dates"] = sorted(known_traded)
     state.qualification_json = q
 
@@ -838,6 +833,8 @@ async def _provider_code(db: AsyncSession, broker_account_id: Any) -> str | None
 
 # --------------------------------------------------------------------------- broker-sync integration
 
+RESET_EQUITY_KEY = "reset_equity"
+
 _SCHEMA_CACHE: dict[str, float | bool] = {"ready": False, "checked": 0.0}
 
 
@@ -853,6 +850,41 @@ async def account_state_schema_ready(db: AsyncSession, *, ttl_seconds: float = 3
         "AND to_regclass('funded_account_protections') IS NOT NULL"))).scalar()
     _SCHEMA_CACHE.update(ready=bool(row), checked=_time.monotonic())
     return bool(row)
+
+
+def _clear_sync_pending(qualification: dict[str, Any]) -> None:
+    for key in ("broker_sync_pending", "broker_sync_pending_at", "broker_sync_attempts",
+                "broker_sync_last_attempt_at", "broker_sync_retry_after"):
+        qualification.pop(key, None)
+
+
+async def _remember_equity_near_reset(db: AsyncSession, state: FundedBrokerAccountState | None, *, at: Any, equity: Any) -> None:
+    """Keep a refused snapshot's equity when it was read close to the daily reset.
+
+    The daily reference needs the equity at the reset. With a position open it cannot be recomputed later, so a
+    reading the account state could not accept at that moment must not be lost. Only the closest reading before
+    and after the reset is kept; the daily reconciliation uses it and removes it."""
+    from .funded_daily_rule import closest_around_reset, reset_near
+    at, equity = _utc(at), _dec(equity)
+    if state is None or at is None or equity is None or state.daily_rule_date is None:
+        return
+    reset_at = reset_near(at, state.rule_timezone, state.daily_reset_time, max_gap_seconds=int(
+        getattr(settings, "live_account_snapshot_stale_seconds", 300) or 300))
+    if reset_at is None:
+        return  # the usual case: no lock and no write
+    state = await _lock_state(db, state.broker_account_id)
+    if state is None or state.status not in {"ACTIVE", "DAY_PAUSED", "TARGET_PENDING_QUALIFICATION"} or \
+            rule_date_for(reset_at, state.rule_timezone, state.daily_reset_time) <= state.daily_rule_date:
+        return
+    qualification = dict(state.qualification_json or {})
+    stored = qualification.get(RESET_EQUITY_KEY) or {}
+    seen = (stored.get("seen") or []) if stored.get("reset_at") == reset_at.isoformat() else []
+    kept = closest_around_reset(reset_at, [*seen, [at.isoformat(), format(equity, "f")]])
+    if kept == seen:
+        return
+    qualification[RESET_EQUITY_KEY] = {"reset_at": reset_at.isoformat(), "seen": kept}
+    state.qualification_json = qualification
+    await _emit(db, state, "RESET_EQUITY_OBSERVED", {"reset_at": reset_at.isoformat()})
 
 
 async def _mark_broker_history_sync_pending(db: AsyncSession, broker_account_id: Any, *,
@@ -873,9 +905,10 @@ async def _mark_broker_history_sync_pending(db: AsyncSession, broker_account_id:
         attempts = max(0, int(qualification.get("broker_sync_attempts") or 0)) + 1
     except (TypeError, ValueError):
         attempts = 1
-    # Avoid hammering TradeLocker report routes after an allowance/deadline failure.
+    # A close is usually reported seconds after the balance moved, so the first retries are quick; the
+    # delay still grows so an allowance/deadline failure does not hammer the TradeLocker report route.
     # The original prior snapshot is intentionally retained until reconciliation succeeds.
-    retry_delay = min(900, 60 * (2 ** min(attempts - 1, 4)))
+    retry_delay = min(120, 15 * (2 ** min(attempts - 1, 3)))
     qualification.update({
         "broker_sync_pending": message,
         "broker_sync_pending_at": qualification.get("broker_sync_pending_at") or now.isoformat(),
@@ -902,13 +935,16 @@ def _mark_qualification_history_unverified(state: FundedBrokerAccountState, *, r
 
 async def _verify_tradelocker_balance_delta(db: AsyncSession, state: FundedBrokerAccountState,
                                             info: dict[str, Any], *, now: datetime,
-                                            closed_sink: list[dict[str, Any]] | None = None
+                                            closed_sink: list[dict[str, Any]] | None = None,
+                                            ledger_sink: dict[str, Any] | None = None
                                             ) -> tuple[bool, list[str], str | None]:
     """Verify a balance movement against broker closed trades; return (verified, traded days, issue).
 
     Closed-trade history is mandatory when the broker balance changed because it is needed
     to reconcile the financial delta. The same rows (`closed_sink`) update the trading-day cache,
-    so counting days needs no further request. Open positions are not trading-day evidence.
+    so counting days needs no further request. Open positions are not trading-day evidence; they are
+    read only when closed trades leave a difference, which commission and swap already booked on an open
+    position can explain (funded_open_charges). `ledger_sink` receives that outstanding amount.
     """
     previous_at = _utc(state.broker_snapshot_at)
     previous_balance = _dec(state.last_verified_balance)
@@ -927,7 +963,8 @@ async def _verify_tradelocker_balance_delta(db: AsyncSession, state: FundedBroke
     stage = "adapter_initialization"
     try:
         adapter = get_broker_adapter(broker, db)
-        since_ms = int(previous_at.timestamp() * 1000)
+        base = base_of(state, balance=previous_balance, at=previous_at)
+        since_ms = base.since_ms
         stage = "delta_closed_trade_history"
         from .funded_trading_days import history_since_ms
         history = await asyncio.wait_for(
@@ -935,18 +972,24 @@ async def _verify_tradelocker_balance_delta(db: AsyncSession, state: FundedBroke
         if not isinstance(history, dict) or not history.get("complete"):
             return False, [], "TradeLocker delta close-history is incomplete; changed balance cannot be reconciled"
         stage = "delta_history_normalization"
-        from .funded_in_progress_state import RECONCILE_TOLERANCE, _parse_closed, _rule_day, _utc_ms
+        from .funded_in_progress_state import _parse_closed, _rule_day, _utc_ms
         rows = _parse_closed(history.get("rows") or [])
         closed = [row for row in rows if row["close_ms"] > since_ms]
         net = sum((row["net"] for row in closed), Decimal("0"))
-        difference = current_balance - (previous_balance + net)
-        if abs(difference) > RECONCILE_TOLERANCE:
+        difference = current_balance - (base.balance + net)
+        open_rows: list[Any] = []
+        if abs(difference) > TOLERANCE:
+            stage = "open_position_charges"
+            open_rows = await asyncio.wait_for(adapter.get_open_positions_raw(), timeout=30)
+        if not explained(difference, open_rows, now):
             return False, [], (
-                f"Broker balance change does not reconcile: previous balance {previous_balance} + closed-trade net P&L "
+                f"Broker balance change does not reconcile: previous balance {base.balance} + closed-trade net P&L "
                 f"{net} != current balance {current_balance} (difference {difference}). A deposit, withdrawal, "
                 "adjustment or missing history cannot be excluded; funded entries remain blocked."
             )
 
+        if ledger_sink is not None:
+            ledger_sink.update(open_charges_ledger(base, difference) or {})
         if closed_sink is not None:
             closed_sink.extend(rows)
         trade_days = {_rule_day(_utc_ms(row["close_ms"]), state.rule_timezone, state.daily_reset_time) for row in closed}
@@ -1001,6 +1044,7 @@ async def record_broker_snapshot_safely(
             verified_delta = False
             traded_days: list[str] = []
             closed_trades: list[dict[str, Any]] = []
+            open_charges: dict[str, Any] = {}
             expected_prior = None
             if (state is not None and state.status in {"ACTIVE", "DAY_PAUSED", "TARGET_PENDING_QUALIFICATION"}
                     and state.daily_rule_date == rule_date_for(now, state.rule_timezone, state.daily_reset_time)
@@ -1012,6 +1056,7 @@ async def record_broker_snapshot_safely(
                 if pending_reason and retry_after and now < retry_after:
                     # Do not advance the funded financial cursor while an earlier balance
                     # delta remains unresolved. Keep the exact prior snapshot for retry.
+                    await _remember_equity_near_reset(db, state, at=snapshot_at, equity=equity)
                     return SnapshotResult("SYNC_PENDING", int(state.state_version), state.status,
                                           f"Broker balance delta reconciliation retry is scheduled for {retry_after.isoformat()}")
 
@@ -1022,8 +1067,9 @@ async def record_broker_snapshot_safely(
                 if must_verify_financial_delta:
                     expected_prior = state.broker_snapshot_at
                     verified_delta, traded_days, reason = await _verify_tradelocker_balance_delta(
-                        db, state, info, now=now, closed_sink=closed_trades)
+                        db, state, info, now=now, closed_sink=closed_trades, ledger_sink=open_charges)
                     if not verified_delta:
+                        await _remember_equity_near_reset(db, state, at=snapshot_at, equity=equity)
                         return await _mark_broker_history_sync_pending(
                             db, broker_account_id, expected_snapshot_at=expected_prior,
                             reason=reason or "Broker balance change is unverified", now=now)
@@ -1031,11 +1077,15 @@ async def record_broker_snapshot_safely(
                         # Financial delta is verified; only the day count is not. Do not turn
                         # this into broker_sync_pending.
                         _mark_qualification_history_unverified(state, reason=reason, now=now)
-            return await record_verified_broker_snapshot(
+            result = await record_verified_broker_snapshot(
                 db, broker_account_id=broker_account_id, balance=balance, equity=equity, snapshot_at=snapshot_at,
                 currency=currency, source=source, now=now, initialization=initialization,
                 balance_delta_verified=verified_delta, expected_prior_snapshot_at=expected_prior,
-                traded_rule_dates=traded_days, closed_trades=closed_trades if verified_delta else None)
+                traded_rule_dates=traded_days, closed_trades=closed_trades if verified_delta else None,
+                open_charges=open_charges or None)
+            if result.outcome == "SYNC_PENDING":
+                await _remember_equity_near_reset(db, state, at=snapshot_at, equity=equity)
+            return result
     except Exception as exc:
         logger.exception("FUNDED_ACCOUNT_STATE_SNAPSHOT_FAILED account_suffix=%s source=%s error_type=%s",
                          str(broker_account_id)[-4:], source, type(exc).__name__)
@@ -1085,7 +1135,12 @@ async def start_phase_transition_for_account(db: AsyncSession, *, broker_account
 
 async def account_history_verified(db: AsyncSession, state: FundedBrokerAccountState) -> bool:
     """Whether this assignment has auditable complete-history initialization evidence."""
+    from .funded_trading_days import cache_of
     qualification = dict(state.qualification_json or {})
+    # Once counted, the stored per-day totals are the answer. A later failed read or a pending balance
+    # check does not make them wrong: closes missed meanwhile are added by the next delta read.
+    if cache_of(state) is not None:
+        return True
     if qualification.get("broker_sync_pending"):
         return False
     if "history_verified" in qualification:

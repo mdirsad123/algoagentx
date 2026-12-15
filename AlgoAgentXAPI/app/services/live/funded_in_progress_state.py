@@ -31,6 +31,8 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .funded_open_charges import LEDGER_KEY, Base, explained, ledger
+
 logger = logging.getLogger(__name__)
 
 AUTO_DERIVATION_BROKERS = frozenset({"TRADELOCKER"})
@@ -232,7 +234,9 @@ def compute_in_progress_state(*, closed_rows: list[dict], open_rows: list[dict],
     total_net = sum((r["net"] for r in closed), Decimal("0"))
     expected = rules.initial + total_net
     diff = (bal - expected) if bal is not None else None
-    reconciled = history_issue is None and diff is not None and abs(diff) <= RECONCILE_TOLERANCE
+    # Commission and swap of a position still open are in the balance but not yet in any closed trade.
+    reconciled = history_issue is None and diff is not None and explained(diff, open_rows if opened else (), now)
+    open_charges = diff if reconciled and abs(diff) > RECONCILE_TOLERANCE else Decimal("0")
     if history_issue is None and not reconciled:
         history_issue = (f"Closed-trade history does not reconcile to the broker balance: initial {_money(rules.initial)} "
                          f"+ net realized {_money(total_net)} = {_money(expected)}, broker balance {_money(bal)} "
@@ -255,7 +259,9 @@ def compute_in_progress_state(*, closed_rows: list[dict], open_rows: list[dict],
         unavailable("today_start_equity", history_issue)
     else:
         day_net = sum((r["net"] for r in since), Decimal("0"))
-        start_balance = bal - day_net
+        start_balance = bal - day_net + sum((r["commission"] for r in since if r["open_ms"] < start_ms), Decimal("0"))
+        if not any(p["open_ms"] < start_ms for p in opened):
+            start_balance -= open_charges  # charged on positions opened after the reset
         if start_balance <= 0:
             unavailable("today_start_balance", "Derived start balance is not positive")
             unavailable("today_start_equity", "Derived start balance is not positive")
@@ -373,6 +379,9 @@ def compute_in_progress_state(*, closed_rows: list[dict], open_rows: list[dict],
             f = fields.get(key) or {}
             if f.get("status") == "VERIFIED" and f.get("required"):
                 values[key] = f["value"]
+        if open_charges:
+            since_ms = max((r["close_ms"] for r in closed), default=min(p["open_ms"] for p in opened) - 1)
+            values[LEDGER_KEY] = ledger(Base(expected, since_ms), open_charges)
         if closed_trade_days is not None:
             values["today_traded"] = bool(today_traded)
             values["traded_rule_dates"] = values_traded_rule_dates

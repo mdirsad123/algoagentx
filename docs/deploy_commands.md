@@ -83,7 +83,7 @@ docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml up -d --
 docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml --profile backtest up -d
 
 # stop service backtest related and keep running live-trading
-docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml stop market_data_history_worker market_data_history_scheduler strategy_verify_worker live_dry_test_worker
+docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml --profile backtest --profile worker stop market_data_history_worker market_data_history_scheduler strategy_verify_worker live_dry_test_worker backtest_dispatcher backtest_worker celery_worker
 
 ## 2.6 Database migrations (production database only; take a verified backup first)
 docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml exec api alembic current

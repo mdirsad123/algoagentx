@@ -21,9 +21,10 @@ from ...db.models import BrokerAccount, FundedBrokerAccountState, StrategyDeploy
 from ...db.session import async_session
 from ..brokers.factory import get_broker_adapter, get_broker_code
 from .funded_account_state_service import (
-    account_state_schema_ready, daily_mode_of, funded_followers_of_account, record_broker_snapshot_safely, record_daily_broker_reconciliation, rule_date_for,
+    account_state_schema_ready, daily_mode_of, funded_followers_of_account, record_broker_snapshot_safely, record_daily_broker_reconciliation, rule_date_for, RESET_EQUITY_KEY,
 )
 from .funded_daily_rule import HIGHER_OF_BALANCE_EQUITY, equity_at_reset
+from .funded_open_charges import TOLERANCE, base_of, explained, ledger
 
 logger = logging.getLogger(__name__)
 
@@ -300,6 +301,14 @@ async def _initialize_one(db, state, deployment, broker, now: datetime) -> dict[
     return {"outcome": "READY", "broker_account_id": str(state.broker_account_id), "state_version": result.state_version}
 
 
+def _readings_near(state, reset_at: datetime) -> list[tuple[datetime | None, Any]]:
+    """Equity readings kept around this reset while the account state could not accept them."""
+    stored = (state.qualification_json or {}).get(RESET_EQUITY_KEY) or {}
+    if _utc(stored.get("reset_at")) != reset_at:
+        return []
+    return [(_utc(at), equity) for at, equity in stored.get("seen") or []]
+
+
 async def _reconcile_daily_one(db, state, deployment, broker, now: datetime) -> dict[str, Any]:
     broker_code = get_broker_code(broker).upper() if broker is not None else "UNKNOWN"
     current_meta = dict((deployment.funded_initialization_json or {}) if deployment is not None else {})
@@ -319,7 +328,7 @@ async def _reconcile_daily_one(db, state, deployment, broker, now: datetime) -> 
         await fail("BLOCKED", reason, retry=False)
         return {"outcome": "BLOCKED", "reason": reason}
 
-    from .funded_in_progress_state import RECONCILE_TOLERANCE, _parse_closed, _parse_open, _rule_day, _utc_ms, rule_window
+    from .funded_in_progress_state import _parse_closed, _parse_open, _rule_day, _utc_ms, rule_window
     from .funded_trading_days import history_since_ms
     try:
         adapter = get_broker_adapter(broker, db)
@@ -327,12 +336,13 @@ async def _reconcile_daily_one(db, state, deployment, broker, now: datetime) -> 
         previous_balance = Decimal(str(state.last_verified_balance))
         if previous_at is None:
             raise ValueError("last verified broker snapshot timestamp is missing")
-        since_ms = int(previous_at.timestamp() * 1000)
+        base = base_of(state, balance=previous_balance, at=previous_at)
+        since_ms = base.since_ms
         daily_mode = daily_mode_of(state)
         # STATIC_INITIAL_BALANCE: floor = start-of-day equity - fixed allowance. An account that was flat
         # before the reset and is still flat with the same balance proves that equity without history.
         was_flat = (daily_mode in ("STATIC_INITIAL_BALANCE", HIGHER_OF_BALANCE_EQUITY) and state.last_verified_equity is not None
-                    and Decimal(str(state.last_verified_equity)) == previous_balance)
+                    and Decimal(str(state.last_verified_equity)) == previous_balance and not base.has_open_charges)
         history, open_rows = await asyncio.gather(
             asyncio.wait_for(adapter.get_closed_trades_history(since_ms=history_since_ms(state, since_ms)),
                              timeout=60 if was_flat else 180),
@@ -393,14 +403,15 @@ async def _reconcile_daily_one(db, state, deployment, broker, now: datetime) -> 
         history_rows = _parse_closed(history.get("rows") or []) if history_available else []
         closed = [row for row in history_rows if row["close_ms"] > since_ms]
         delta_net = sum((row["net"] for row in closed), Decimal("0"))
-        difference = balance - (previous_balance + delta_net)
-        if abs(difference) > RECONCILE_TOLERANCE:
+        # What closed trades do not explain is commission/swap already booked on positions still open.
+        difference = balance - (base.balance + delta_net)
+        if not explained(difference, open_rows, snapshot_now):
             await fail(
                 "BLOCKED",
-                f"Broker balance delta does not reconcile to closed-trade net P&L: previous balance {previous_balance} + "
+                f"Broker balance delta does not reconcile to closed-trade net P&L: previous balance {base.balance} + "
                 f"closed-trade net {delta_net} != current broker balance {balance} (difference {difference}). "
                 "A deposit, withdrawal, adjustment or missing history cannot be excluded.",
-                retry=False,
+                retry=True,  # a close is often reported a few seconds after the balance moved
             )
             return {"outcome": "BLOCKED", "reason": "Balance/history delta mismatch"}
 
@@ -440,7 +451,8 @@ async def _reconcile_daily_one(db, state, deployment, broker, now: datetime) -> 
             if crossing_closed or crossing_open:
                 from ...core.config import settings
                 reset_equity = equity_at_reset(
-                    reset_at, [(previous_at, state.last_verified_equity), (snapshot_now, equity)],
+                    reset_at, [(previous_at, state.last_verified_equity), (snapshot_now, equity),
+                               *_readings_near(state, reset_at)],
                     max_gap_seconds=int(getattr(settings, "live_account_snapshot_stale_seconds", 300) or 300))
         if (crossing_closed or crossing_open) and (needs_reset_equity or needs_trailing_equity) and reset_equity is None:
             affected = {row["position_id"] for row in crossing_closed + crossing_open}
@@ -454,7 +466,7 @@ async def _reconcile_daily_one(db, state, deployment, broker, now: datetime) -> 
 
         net_by_day: dict[date, Decimal] = {}
         traded_days: set[date] = set()
-        running_high = Decimal(str(state.last_verified_balance))
+        running_high = base.balance
         high_balance = Decimal(str(state.high_water_balance or state.initial_account_size))
         for row in closed:
             trade_day = _rule_day(_utc_ms(row["close_ms"]), state.rule_timezone, state.daily_reset_time)
@@ -467,7 +479,7 @@ async def _reconcile_daily_one(db, state, deployment, broker, now: datetime) -> 
 
         # Closed-trade deltas are authoritative for the balance path. Build each
         # missed day's closing balance in order for MIN_PROFIT_DAY qualification.
-        running_balance = previous_balance + sum((pnl for d, pnl in net_by_day.items() if d < state.daily_rule_date), Decimal("0"))
+        running_balance = base.balance + sum((pnl for d, pnl in net_by_day.items() if d < state.daily_rule_date), Decimal("0"))
         day_closings: list[dict[str, Any]] = []
         day = state.daily_rule_date
         while day < current_day:
@@ -478,6 +490,11 @@ async def _reconcile_daily_one(db, state, deployment, broker, now: datetime) -> 
         reset_ms = int(reset_at.timestamp() * 1000)
         current_day_net = sum((row["net"] for row in closed if row["close_ms"] >= reset_ms), Decimal("0"))
         daily_start_balance = balance - current_day_net
+        # The balance at the reset already carried the commission of trades open across it and not yet that of
+        # positions opened since.
+        daily_start_balance += sum((row["commission"] for row in closed if row["open_ms"] < reset_ms <= row["close_ms"]), Decimal("0"))
+        if abs(difference) > TOLERANCE and not any(row["open_ms"] < reset_ms for row in opened):
+            daily_start_balance -= difference
         if daily_start_balance <= 0:
             raise ValueError("Derived daily starting balance is not positive")
         # Only START_OF_DAY_BALANCE can be reconstructed while a position spans the
@@ -492,7 +509,7 @@ async def _reconcile_daily_one(db, state, deployment, broker, now: datetime) -> 
             high_water_balance=high_balance, high_water_equity=high_equity,
             day_closings=day_closings, traded_rule_dates=sorted(d.isoformat() for d in traded_days),
             source="TRADELOCKER_DELTA_HISTORY" if history_available else "VERIFIED_FLAT_SNAPSHOTS", now=snapshot_now,
-            closed_trades=history_rows if history_available else None,
+            closed_trades=history_rows if history_available else None, open_charges=ledger(base, difference),
         )
         if result.outcome not in {"UPDATED", "DAY_PAUSE_RESET", "TARGET_PENDING_QUALIFICATION", "PASS_READY",
                                   "TARGET_REACHED", "TARGET_PENDING_CLEARED", "BREACHED", "DAY_PAUSED"}:

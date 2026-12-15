@@ -7,7 +7,7 @@ The per-day totals are cached in funded_broker_account_states.qualification_json
   * seeded once from the complete paginated close history,
   * then updated from the delta history that balance and daily reconciliation already read.
 An unchanged balance therefore needs no history request. When history is unavailable the day count is
-UNVERIFIED; nothing here may pause a deployment, change Auto Trade/Auto Runner or block an entry.
+UNVERIFIED only until the first successful read: afterwards the cached count is kept. Nothing here may pause a deployment, change Auto Trade/Auto Runner or block an entry.
 """
 from __future__ import annotations
 
@@ -126,8 +126,8 @@ def refresh_due(state, now: datetime) -> bool:
     qualification = dict(state.qualification_json or {})
     if qualification.get("broker_sync_pending"):
         return False  # the financial reconciliation owns the next history read
-    if cache_of(state) is not None and qualification.get("history_verified") is True:
-        return False
+    if cache_of(state) is not None:
+        return False  # seeded once; afterwards every balance change brings its own closes
     try:
         retry_after = datetime.fromisoformat(str(qualification.get("history_retry_after")))
     except ValueError:
