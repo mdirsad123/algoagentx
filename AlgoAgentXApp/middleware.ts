@@ -57,7 +57,7 @@ export function middleware(request: NextRequest) {
   const protectedPrefixes = [
     '/dashboard', '/brokers', '/strategies', '/backtest', '/backtest-report', '/funded-backtest', '/funded-backtest-report',
     '/funded-history', '/backtest-history', '/reports', '/pricing', '/credits', '/billing', '/notifications',
-    '/support-tickets', '/profile', '/myprofile', '/settings',
+    '/support-tickets', '/help', '/profile', '/myprofile', '/settings',
     '/live-trading', '/live-approval', '/broker', '/alerts', '/admin'
   ]
   const needsAuth = protectedPrefixes.some(p => pathname === p || pathname.startsWith(p + '/'))

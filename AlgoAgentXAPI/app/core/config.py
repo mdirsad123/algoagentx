@@ -266,6 +266,11 @@ class Settings(BaseSettings):
     funded_copy_lease_seconds: int = 180
     funded_copy_max_attempts: int = 3
     funded_copy_dispatch_timeout_seconds: int = 120
+    # Brokers account overview: saved trade history. The broker is read only by the Sync button and this daily job.
+    broker_daily_sync_enabled: bool = Field(default=False, description="Daily broker trade sync of connected TradeLocker/MT5 accounts (BROKER_DAILY_SYNC_ENABLED). Turn on after manual Sync has worked for a few days")
+    broker_daily_sync_time: str = Field(default="03:30", description="HH:MM of the daily broker trade sync, in the market data scheduler timezone (Asia/Kolkata by default)")
+    broker_trade_sync_cooldown_seconds: int = Field(default=300, description="After a sync, the Sync button of that account stays disabled for this long")
+    broker_daily_sync_gap_seconds: int = Field(default=10, description="Pause between accounts in the daily broker trade sync")
     live_trading_day_timezone: str = Field(default="UTC", description="Default IANA timezone for local Today PnL day boundary when the broker does not report its own trading day")
     live_runner_dedicated_candle_idle_enabled: bool = Field(default=True, description="Avoid strategy-runner DB/log retry storms when dedicated TradeLocker ingestion has no new closed candle")
     live_runner_dedicated_candle_probe_seconds: int = Field(default=5, description="DB-only runner recheck interval immediately after a new candle boundary")

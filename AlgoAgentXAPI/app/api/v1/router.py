@@ -21,6 +21,7 @@ from . import admin_ai_control
 from . import admin_knowledge_base, admin_support_analytics, admin_ai_quality
 from . import ai as ai_api
 from . import backtest_ai_analysis
+from . import broker_analytics
 from . import broker_accounts, live_deployments, live_signals, live_orders, live_positions, live_logs, webhooks, admin_live, admin_live_settings, admin_live_trading_actions, admin_broker_providers, broker_instruments, mt5_agent, alerts, live_trade_notifications
 
 from ...core.dependencies import require_feature
@@ -99,6 +100,7 @@ api_router.include_router(admin_ai_quality.router, prefix="/admin/ai-quality", t
 api_router.include_router(support_ai.router, prefix="/support-ai", tags=["support-ai"])
 api_router.include_router(broker_accounts.oauth_callback_router, prefix="/broker-accounts", tags=["broker-accounts"])
 api_router.include_router(broker_accounts.router, prefix="/broker-accounts", tags=["broker-accounts"], dependencies=BROKERS_GATE)
+api_router.include_router(broker_analytics.router, prefix="/broker-accounts", tags=["broker-analytics"], dependencies=BROKERS_GATE)
 api_router.include_router(broker_instruments.router, prefix="/broker-instruments", tags=["broker-instruments"], dependencies=BROKERS_GATE)
 api_router.include_router(mt5_agent.router, prefix="/mt5-agent", tags=["mt5-agent"])
 api_router.include_router(live_deployments.router, prefix="/live/deployments", tags=["live-deployments"], dependencies=LIVE_TRADING_GATE)

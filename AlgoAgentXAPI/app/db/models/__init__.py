@@ -63,6 +63,7 @@ from .funded_live import (
     FundedBrokerAccountState,
     FundedAccountStateEvent,
 )
+from .broker_trades import BrokerClosedTrade, BrokerTradeJournal, BrokerTradeSyncState
 from .funded_risk import FundedRiskReservation, FundedAccountExposure, FundedReservationEvent
 from .funded_protection import FundedAccountProtection, FundedProtectionAction
 from .live_trading import (
@@ -181,6 +182,9 @@ __all__ = [
     "FundedProtectionAction",
     "BrokerProvider",
     "BrokerAccount",
+    "BrokerClosedTrade",
+    "BrokerTradeSyncState",
+    "BrokerTradeJournal",
     "BrokerOAuthState",
     "MT5Agent",
     "MT5AgentCommand",

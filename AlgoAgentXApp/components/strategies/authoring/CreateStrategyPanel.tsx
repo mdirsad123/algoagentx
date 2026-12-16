@@ -34,7 +34,7 @@ import { PythonUploadPanel } from "./PythonUploadPanel";
 import { fieldInputClass } from "./fields";
 import { LifecycleBadge, VERIFICATION_IN_PROGRESS, VerificationReport, VisibilityBadge } from "./UserStrategyStatus";
 
-export const STRATEGY_GUIDE_URL = "/docs/STRATEGY_AUTHORING_GUIDE.md";
+export const STRATEGY_GUIDE_URL = "/guides/STRATEGY_AUTHORING_GUIDE.md";
 
 const METHODS: { key: StrategyCreationMethod; title: string; description: string; icon: typeof Code2 }[] = [
   { key: "INDICATOR_BUILDER", title: "Indicator Builder", description: "Pick indicators and rules visually. No code required.", icon: SlidersHorizontal },

@@ -129,7 +129,7 @@ test("user sidebar is grouped like the admin console, keeping feature gates", ()
     { title: "Trading", labels: ["Brokers", "Live Trading", "Alerts"] },
     { title: "Strategy & Research", labels: ["Strategies", "Backtest", "Backtest History", "Reports"] },
     { title: "Account & Billing", labels: ["Credits", "Subscription"] },
-    { title: "Support", labels: ["Support Tickets"] },
+    { title: "Support", labels: ["Support Tickets", "User Guide"] },
   ]);
   const hrefs = Array.from(block.matchAll(/href: "([^"]+)"/g)).map((m) => m[1]);
   assert.equal(new Set(hrefs).size, hrefs.length, "no duplicate entries");

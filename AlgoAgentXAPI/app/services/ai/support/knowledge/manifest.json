@@ -1,14 +1,152 @@
 {
   "_comment": "Approved Support AI knowledge base. Only public product documentation and curated FAQs belong here. NEVER add support tickets, ticket attachments, user conversations or any user data. Every change must be reviewed like product copy; set approved=false to withdraw an entry without deleting it.",
   "version": 1,
-  "faq_files": ["faq.json"],
+  "faq_files": [
+    "faq.json"
+  ],
   "documents": [
     {
       "id": "guide-strategy-authoring",
       "title": "Strategy Authoring Guide",
       "path": "STRATEGY_AUTHORING_GUIDE.md",
-      "url": "/docs/STRATEGY_AUTHORING_GUIDE.md",
+      "url": "/guides/STRATEGY_AUTHORING_GUIDE.md",
       "approved": true
+    },
+    {
+      "id": "user-guide-getting-started",
+      "title": "Getting Started with AlgoAgentX",
+      "path": "docs/user-guide/getting-started.md",
+      "url": "/help/getting-started",
+      "approved": true,
+      "weight": 0.8
+    },
+    {
+      "id": "user-guide-account-sign-in",
+      "title": "Sign Up, Log In and Reset Your Password",
+      "path": "docs/user-guide/account-sign-in.md",
+      "url": "/help/account-sign-in",
+      "approved": true,
+      "weight": 0.8
+    },
+    {
+      "id": "user-guide-dashboard",
+      "title": "Dashboard",
+      "path": "docs/user-guide/dashboard.md",
+      "url": "/help/dashboard",
+      "approved": true,
+      "weight": 0.8
+    },
+    {
+      "id": "user-guide-strategies",
+      "title": "Strategies",
+      "path": "docs/user-guide/strategies.md",
+      "url": "/help/strategies",
+      "approved": true,
+      "weight": 0.8
+    },
+    {
+      "id": "user-guide-strategy-requests",
+      "title": "Request a Strategy",
+      "path": "docs/user-guide/strategy-requests.md",
+      "url": "/help/strategy-requests",
+      "approved": true,
+      "weight": 0.8
+    },
+    {
+      "id": "user-guide-run-a-backtest",
+      "title": "Run a Backtest",
+      "path": "docs/user-guide/run-a-backtest.md",
+      "url": "/help/run-a-backtest",
+      "approved": true,
+      "weight": 0.8
+    },
+    {
+      "id": "user-guide-backtest-report",
+      "title": "Read a Backtest Report",
+      "path": "docs/user-guide/backtest-report.md",
+      "url": "/help/backtest-report",
+      "approved": true,
+      "weight": 0.8
+    },
+    {
+      "id": "user-guide-backtest-history",
+      "title": "Backtest History",
+      "path": "docs/user-guide/backtest-history.md",
+      "url": "/help/backtest-history",
+      "approved": true,
+      "weight": 0.8
+    },
+    {
+      "id": "user-guide-funded-backtest",
+      "title": "Funded (Prop-Firm) Backtest",
+      "path": "docs/user-guide/funded-backtest.md",
+      "url": "/help/funded-backtest",
+      "approved": true,
+      "weight": 0.8
+    },
+    {
+      "id": "user-guide-reports",
+      "title": "Reports",
+      "path": "docs/user-guide/reports.md",
+      "url": "/help/reports",
+      "approved": true,
+      "weight": 0.8
+    },
+    {
+      "id": "user-guide-credits-and-plans",
+      "title": "Credits and Plans",
+      "path": "docs/user-guide/credits-and-plans.md",
+      "url": "/help/credits-and-plans",
+      "approved": true,
+      "weight": 0.8
+    },
+    {
+      "id": "user-guide-profile-and-settings",
+      "title": "Profile and Settings",
+      "path": "docs/user-guide/profile-and-settings.md",
+      "url": "/help/profile-and-settings",
+      "approved": true,
+      "weight": 0.8
+    },
+    {
+      "id": "user-guide-notifications",
+      "title": "Notifications",
+      "path": "docs/user-guide/notifications.md",
+      "url": "/help/notifications",
+      "approved": true,
+      "weight": 0.8
+    },
+    {
+      "id": "user-guide-support",
+      "title": "Support: AI Assistant and Tickets",
+      "path": "docs/user-guide/support.md",
+      "url": "/help/support",
+      "approved": true,
+      "weight": 0.8
+    },
+    {
+      "id": "user-guide-alerts",
+      "title": "Real-Time Price Alerts",
+      "path": "docs/user-guide/alerts.md",
+      "url": "/help/alerts",
+      "approved": true,
+      "weight": 0.8
+    },
+    {
+      "id": "user-guide-brokers",
+      "title": "Brokers (Approved Accounts Only)",
+      "path": "docs/user-guide/brokers.md",
+      "url": "/help/brokers",
+      "approved": true,
+      "weight": 0.8
+    },
+    {
+      "id": "user-guide-live-trading",
+      "title": "Live Trading Deployments (Approved Accounts Only)",
+      "path": "docs/user-guide/live-trading.md",
+      "url": "/help/live-trading",
+      "approved": true,
+      "weight": 0.8
     }
   ]
 }

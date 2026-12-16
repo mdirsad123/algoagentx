@@ -1,0 +1,201 @@
+{
+  "version": 1,
+  "updated": "2026-12-15",
+  "notes": [
+    "Every screenshot comes from the demo account only. Capture at 2x device scale (3840x2160 for a 1920x1080 viewport).",
+    "status: to_capture -> captured -> privacy_checked -> approved. Only 'approved' assets may be used in ads or Reels.",
+    "Any asset that shows results must come from a real demo backtest, show drawdown together with profit, and carry the overlay text 'Hypothetical backtest'.",
+    "Never use the sample report on the landing page (58.3% win rate, 1.74 profit factor and so on) as a result. It is illustrative data.",
+    "Capture steps for each asset are in ad_assets/CAPTURE_CHECKLIST.md."
+  ],
+  "risk_line": "Backtest results are hypothetical and do not guarantee future performance. Trading involves substantial risk of loss.",
+  "assets": [
+    {
+      "asset_id": "landing_hero",
+      "phase": "C0",
+      "route": "/",
+      "file": "screenshots/landing_hero.png",
+      "description": "Landing page hero: 'Test Your Trading Strategies Before Risking Capital.' headline, sub-text, 'Start Backtesting Free' and 'See a Sample Report' buttons, and the three checks 'Free plan available', 'No broker required', 'Transparent credit pricing'.",
+      "crop": "Hero section only, from the top navigation bar to the bottom of the three checks. Exclude the market visual on the right if it shows illustrative numbers.",
+      "shows_results": false,
+      "hypothetical_label_required": false,
+      "claim_ids": ["test_before_risk", "free_plan", "no_broker"],
+      "captured_on": null,
+      "privacy_checked_by": null,
+      "status": "to_capture"
+    },
+    {
+      "asset_id": "dashboard_overview",
+      "phase": "C0",
+      "route": "/dashboard",
+      "file": "screenshots/dashboard_overview.png",
+      "description": "Dashboard: 'Account overview' cards (Available Credits, Subscription, Completed Backtests, Strategies Tested, Strategies Available) and the 'Backtest Performance' panel on the Standard tab.",
+      "crop": "From the page header to the bottom of the Backtest Performance panel.",
+      "shows_results": true,
+      "hypothetical_label_required": true,
+      "claim_ids": ["metrics"],
+      "captured_on": null,
+      "privacy_checked_by": null,
+      "status": "to_capture"
+    },
+    {
+      "asset_id": "strategies_list",
+      "phase": "C0",
+      "route": "/strategies",
+      "file": "screenshots/strategies_list.png",
+      "description": "Strategies page, Templates tab: 'Template Strategies' heading and 2-3 strategy cards with 'View Details' and 'Backtest Strategy' buttons.",
+      "crop": "The three summary tiles and the first row of template cards.",
+      "shows_results": true,
+      "hypothetical_label_required": true,
+      "claim_ids": ["test_before_risk"],
+      "captured_on": null,
+      "privacy_checked_by": null,
+      "status": "to_capture"
+    },
+    {
+      "asset_id": "backtest_setup",
+      "phase": "C0",
+      "route": "/backtest",
+      "file": "screenshots/backtest_setup.png",
+      "description": "Backtest Studio, Standard tab, form filled: step 1 Strategy, step 2 Market and Dates, step 3 Risk and Execution with Initial Capital and risk chips.",
+      "crop": "Left column, steps 1 to 3. Exclude the credit strip at the top (it shows the balance).",
+      "shows_results": false,
+      "hypothetical_label_required": false,
+      "claim_ids": ["backtest_settings", "no_broker"],
+      "captured_on": null,
+      "privacy_checked_by": null,
+      "status": "to_capture"
+    },
+    {
+      "asset_id": "backtest_credit_cost",
+      "phase": "C0",
+      "route": "/backtest",
+      "file": "screenshots/backtest_credit_cost.png",
+      "description": "Run Summary card after 'Preview Data': 'Data available', coverage, Credits block with 'Run cost', and the button 'Run Backtest · N credits'.",
+      "crop": "Run Summary card only. Blur the 'Available' and 'After run' values.",
+      "shows_results": false,
+      "hypothetical_label_required": false,
+      "claim_ids": ["credits"],
+      "captured_on": null,
+      "privacy_checked_by": null,
+      "status": "to_capture"
+    },
+    {
+      "asset_id": "backtest_report_top",
+      "phase": "C0",
+      "route": "/backtest-report/[backtestId]",
+      "file": "screenshots/backtest_report_top.png",
+      "description": "Backtest Report header and the six metric cards: Net PnL, Return %, Win Rate, Sharpe, Drawdown, Trades.",
+      "crop": "Page header with 'Backtest Report · <strategy>' and the full metric card row. Drawdown card must be inside the crop.",
+      "shows_results": true,
+      "hypothetical_label_required": true,
+      "claim_ids": ["metrics", "backtest_trade_log"],
+      "captured_on": null,
+      "privacy_checked_by": null,
+      "status": "to_capture"
+    },
+    {
+      "asset_id": "backtest_report_equity",
+      "phase": "C0",
+      "route": "/backtest-report/[backtestId]",
+      "file": "screenshots/backtest_report_equity.png",
+      "description": "'Equity Curve' card from the same report as backtest_report_top.",
+      "crop": "Equity Curve card only, including its title and description line.",
+      "shows_results": true,
+      "hypothetical_label_required": true,
+      "claim_ids": ["backtest_trade_log"],
+      "captured_on": null,
+      "privacy_checked_by": null,
+      "status": "to_capture"
+    },
+    {
+      "asset_id": "backtest_report_drawdown",
+      "phase": "C0",
+      "route": "/backtest-report/[backtestId]",
+      "file": "screenshots/backtest_report_drawdown.png",
+      "description": "'Drawdown Curve' card ('Rolling peak-to-equity decline across the run.') from the same report.",
+      "crop": "Drawdown Curve card only.",
+      "shows_results": true,
+      "hypothetical_label_required": true,
+      "claim_ids": ["backtest_trade_log", "metrics"],
+      "captured_on": null,
+      "privacy_checked_by": null,
+      "status": "to_capture"
+    },
+    {
+      "asset_id": "backtest_report_trades",
+      "phase": "C0",
+      "route": "/backtest-report/[backtestId]",
+      "file": "screenshots/backtest_report_trades.png",
+      "description": "'Trade List' card with the outcome tiles and the first 6-8 rows, including losing rows.",
+      "crop": "Trade List title to row 8. Keep at least one losing (red) row in view.",
+      "shows_results": true,
+      "hypothetical_label_required": true,
+      "claim_ids": ["backtest_trade_log"],
+      "captured_on": null,
+      "privacy_checked_by": null,
+      "status": "to_capture"
+    },
+    {
+      "asset_id": "backtest_history",
+      "phase": "C0",
+      "route": "/backtest-history?type=standard",
+      "file": "screenshots/backtest_history.png",
+      "description": "Backtest History, Standard tab: summary cards (Total Runs, Profitable Runs, Avg Return, Avg Drawdown, Total PnL) and the 'Backtest Archive' table with 4 or more runs.",
+      "crop": "Summary cards and the first 5 archive rows. Include the Drawdown column.",
+      "shows_results": true,
+      "hypothetical_label_required": true,
+      "claim_ids": ["backtest_trade_log", "metrics"],
+      "captured_on": null,
+      "privacy_checked_by": null,
+      "status": "to_capture"
+    }
+  ],
+  "proposed_assets": [
+    {
+      "asset_id": "reports_overview",
+      "phase": "C4 batch 2",
+      "route": "/reports",
+      "description": "Reports, Overview tab: 'Backtest Research Mode' note and 'Backtest Research Summary' tiles, including Max Drawdown.",
+      "shows_results": true,
+      "hypothetical_label_required": true,
+      "status": "proposed"
+    },
+    {
+      "asset_id": "credits_balance",
+      "phase": "C4 batch 2",
+      "route": "/credits",
+      "description": "Credits page 'Top Up Credits' pack cards. Do not include the Current Balance card or Transaction History.",
+      "shows_results": false,
+      "hypothetical_label_required": false,
+      "status": "proposed"
+    },
+    {
+      "asset_id": "strategy_request_form",
+      "phase": "C4 batch 2",
+      "route": "/strategies (Request Strategy tab)",
+      "description": "'Request a Professional Strategy Build' form with Strategy Identity and Core Trading Rules filled with demo text.",
+      "shows_results": false,
+      "hypothetical_label_required": false,
+      "status": "proposed"
+    },
+    {
+      "asset_id": "funded_rules_preview",
+      "phase": "C4 batch 2",
+      "route": "/backtest?type=funded",
+      "description": "Funded workspace step 1 'Funded Account' with a demo profile's Phase 1 Target, Daily DD and Max DD, and the 'Rules Preview & Run' card.",
+      "shows_results": false,
+      "hypothetical_label_required": true,
+      "status": "proposed"
+    },
+    {
+      "asset_id": "support_assistant",
+      "phase": "C4 batch 3",
+      "route": "/support-tickets",
+      "description": "Support page, AI Assistant tab, with one answered demo question and its Sources.",
+      "shows_results": false,
+      "hypothetical_label_required": false,
+      "status": "proposed"
+    }
+  ]
+}

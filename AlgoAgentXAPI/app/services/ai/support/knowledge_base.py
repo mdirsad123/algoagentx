@@ -67,6 +67,9 @@ class KBArticle:
     url: str
     tags: tuple[str, ...] = ()
     source: str = "faq"
+    # Ranking multiplier (0 < weight <= 1). Long-form documents can sit slightly below curated
+    # FAQs so a short approved answer still comes first when both match about equally well.
+    weight: float = 1.0
 
     def reference(self) -> dict[str, str]:
         """Public reference returned to clients (never the full body)."""
@@ -116,7 +119,7 @@ class KnowledgeBase:
                 idf = math.log(1 + (n - self._df[term] + 0.5) / (self._df[term] + 0.5))
                 score += idf * (freq * (k1 + 1)) / (freq + k1 * (1 - b + b * self._len[idx] / self._avg_len))
             if score > 0:
-                hits.append(SearchHit(self.articles[idx], round(score, 4)))
+                hits.append(SearchHit(self.articles[idx], round(score * self.articles[idx].weight, 4)))
         hits.sort(key=lambda h: h.score, reverse=True)
         return hits[:top_k]
 
@@ -142,7 +145,7 @@ def _split_long(text: str, limit: int = MAX_CHUNK_CHARS) -> list[str]:
     return chunks
 
 
-def chunk_markdown(doc_id: str, doc_title: str, url: str, text: str) -> list[KBArticle]:
+def chunk_markdown(doc_id: str, doc_title: str, url: str, text: str, weight: float = 1.0) -> list[KBArticle]:
     """One article per ``## `` section (long sections split by paragraph)."""
     articles: list[KBArticle] = []
     sections = re.split(r"(?m)^## +", text)
@@ -161,6 +164,7 @@ def chunk_markdown(doc_id: str, doc_title: str, url: str, text: str) -> list[KBA
                     body=part,
                     url=f"{url}#{anchor}",
                     source="documentation",
+                    weight=weight,
                 )
             )
     return articles
@@ -201,7 +205,10 @@ def load_articles(knowledge_dir: Path = KNOWLEDGE_DIR) -> list[KBArticle]:
         except FileNotFoundError:
             logger.warning("support_ai.kb_missing_document id=%s", doc.get("id"))
             continue
-        articles.extend(chunk_markdown(str(doc["id"]), str(doc["title"]), str(doc.get("url") or ""), text))
+        weight = float(doc.get("weight", 1.0))
+        if not 0 < weight <= 1:
+            raise ValueError(f"Knowledge document weight must be in (0, 1]: {doc.get('id')}")
+        articles.extend(chunk_markdown(str(doc["id"]), str(doc["title"]), str(doc.get("url") or ""), text, weight))
     ids = [a.id for a in articles]
     duplicates = {i for i in ids if ids.count(i) > 1}
     if duplicates:

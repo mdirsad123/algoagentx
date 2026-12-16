@@ -862,7 +862,7 @@ export function SupportAssistant({ onEscalated, onCreateTicket }: SupportAssista
             <DialogFooter>
               <a
                 href={article.source.url}
-                target={article.source.url.startsWith("/docs/") ? "_blank" : undefined}
+                target={article.source.url.startsWith("/guides/") ? "_blank" : undefined}
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 text-sm font-medium text-purple-200 hover:text-white"
               >

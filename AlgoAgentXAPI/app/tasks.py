@@ -1379,3 +1379,43 @@ def admin_copilot_usage_purge_task(self, retention_days: Optional[int] = None):
     except Exception as exc:
         logger.error("Admin Copilot usage purge failed: %s", type(exc).__name__)
         raise self.retry(exc=exc)
+
+
+# ---------------------------------------------------------------------------
+# Brokers account overview: saved trade history (read-only broker sync).
+# Runs on the main celery_worker (default queue). Never on live_history.
+# ---------------------------------------------------------------------------
+
+async def _broker_trade_sync_async(coro_factory):
+    from .core.redis_manager import redis_manager
+
+    worker_engine, factory = _fresh_async_engine_and_sessionmaker()
+    # Each task runs in a new event loop: reconnect Redis here so TradeLocker reads keep yielding to orders
+    # and share the platform-wide rate limiter.
+    await redis_manager.initialize()
+    try:
+        return await coro_factory(factory, redis_manager.client)
+    finally:
+        await worker_engine.dispose()
+
+
+@celery_app.task(name="app.tasks.broker_trade_sync_task", bind=True, max_retries=0, acks_late=False)
+def broker_trade_sync_task(self, broker_account_id: str, trigger: str = "MANUAL"):
+    """Sync button: one account's closed trades, balance/equity and open positions."""
+    from uuid import UUID
+    from .services.broker_analytics.sync import sync_account
+
+    return asyncio.run(_broker_trade_sync_async(
+        lambda factory, redis: sync_account(factory, UUID(str(broker_account_id)), trigger, redis=redis)))
+
+
+@celery_app.task(name="app.tasks.broker_daily_trade_sync_task", bind=True, max_retries=0, acks_late=False)
+def broker_daily_trade_sync_task(self):
+    """Daily job (sent by the market data scheduler at BROKER_DAILY_SYNC_TIME): every connected
+    TradeLocker and MT5 account, one after another. Off unless BROKER_DAILY_SYNC_ENABLED=true."""
+    from .services.broker_analytics.sync import run_daily_sync
+    from .core.config import settings as _settings
+
+    if not _settings.broker_daily_sync_enabled:
+        return {"status": "DISABLED"}
+    return asyncio.run(_broker_trade_sync_async(lambda factory, redis: run_daily_sync(factory, redis=redis)))

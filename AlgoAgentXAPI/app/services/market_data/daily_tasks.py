@@ -20,6 +20,25 @@ from ..instrument_eligibility import INSTRUMENT_INACTIVE, market_data_block_reas
 from .daily_sync import enabled_globally, run_sync, safe_error, sync_schedule
 
 logger = logging.getLogger(__name__)
+def broker_daily_sync_schedule() -> dict:
+    """Brokers page daily trade sync (default 03:30 in this scheduler's timezone, India time by default).
+
+    This scheduler only sends the task; the main celery_worker (default "celery" queue) does the work.
+    No scheduler is started for the main Celery app (that would also start its old AI screener jobs).
+    BROKER_DAILY_SYNC_ENABLED=false removes the entry; the task checks the flag again when it runs.
+    """
+    if not settings.broker_daily_sync_enabled:
+        return {}
+    hour_text, _, minute_text = str(settings.broker_daily_sync_time or "03:30").strip().partition(":")
+    hour, minute = int(hour_text), int(minute_text or 0)
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError("BROKER_DAILY_SYNC_TIME must be HH:MM (24h)")
+    return {"broker-trade-sync-daily": {
+        "task": "app.tasks.broker_daily_trade_sync_task", "schedule": crontab(hour=hour, minute=minute),
+        "options": {"queue": "celery"},
+    }}
+
+
 # Beat fires at HOUR:MINUTE in TIMEZONE (default 00:00 Asia/Kolkata); crontab is evaluated
 # in celery_app.conf.timezone, so this is local midnight IST, not UTC.
 TIMEZONE, HOUR, MINUTE = sync_schedule()
@@ -37,7 +56,7 @@ celery_app.conf.update(
     broker_transport_options={"visibility_timeout": 21600},
     beat_schedule={"market-history-once-daily": {
         "task": "market_data_daily.dispatch", "schedule": crontab(hour=HOUR, minute=MINUTE), "options": {"queue": "market_data_daily"},
-    }},
+    }, **broker_daily_sync_schedule()},
 )
 
 

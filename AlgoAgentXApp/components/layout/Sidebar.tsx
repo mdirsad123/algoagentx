@@ -75,7 +75,10 @@ const userMenuSections: { title: string; items: { icon: any; label: string; href
   },
   {
     title: "Support",
-    items: [{ icon: Headset, label: "Support Tickets", href: "/support-tickets" }],
+    items: [
+      { icon: Headset, label: "Support Tickets", href: "/support-tickets" },
+      { icon: BookOpen, label: "User Guide", href: "/help" },
+    ],
   },
 ];
 

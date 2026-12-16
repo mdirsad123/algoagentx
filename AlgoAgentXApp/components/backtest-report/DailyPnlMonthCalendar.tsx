@@ -31,6 +31,13 @@ type Props = {
   /** Short money formatter for calendar cells. */
   formatCompact: (value: number) => string;
   onDayClick?: (key: string) => void;
+  /** Month shown first: the first month with data (default) or the latest one. */
+  startAt?: "first" | "latest";
+  /** Adds a Monday-to-Sunday week total column (default off). */
+  weekTotals?: boolean;
+  /** Message shown when there are no days (default: the backtest report wording). */
+  emptyTitle?: string;
+  emptyHint?: string;
 };
 
 const DATE_KEY = /^\d{4}-\d{2}-\d{2}$/;
@@ -45,7 +52,7 @@ const toneClass = (pnl: number) =>
 const pnlText = (pnl: number) => (pnl > 0 ? "text-emerald-300" : pnl < 0 ? "text-rose-300" : "text-muted-foreground");
 
 /** Monthly grid of one report's daily PnL, with previous/next month navigation. */
-export default function DailyPnlMonthCalendar({ days, formatMoney, formatCompact, onDayClick }: Props) {
+export default function DailyPnlMonthCalendar({ days, formatMoney, formatCompact, onDayClick, startAt = "first", weekTotals = false, emptyTitle, emptyHint }: Props) {
   const dayMap = useMemo(() => {
     const map = new Map<string, DailyPnlCalendarDay>();
     days.forEach((day) => {
@@ -59,7 +66,8 @@ export default function DailyPnlMonthCalendar({ days, formatMoney, formatCompact
   const lastMonth = keys.length ? monthOf(keys[keys.length - 1]) : null;
 
   const [month, setMonth] = useState<string | null>(null);
-  const viewMonth = month && firstMonth && lastMonth && month >= firstMonth && month <= lastMonth ? month : firstMonth;
+  const defaultMonth = startAt === "latest" ? lastMonth : firstMonth;
+  const viewMonth = month && firstMonth && lastMonth && month >= firstMonth && month <= lastMonth ? month : defaultMonth;
 
   const monthSummary = useMemo(() => {
     let pnl = 0;
@@ -82,8 +90,8 @@ export default function DailyPnlMonthCalendar({ days, formatMoney, formatCompact
   if (!viewMonth || !firstMonth || !lastMonth) {
     return (
       <div className="rounded-xl border border-dashed border-border/50 bg-background/20 px-4 py-10 text-center">
-        <p className="font-semibold text-foreground">No daily PnL data available</p>
-        <p className="mt-1 text-sm text-muted-foreground">This report has no daily records to show in the calendar.</p>
+        <p className="font-semibold text-foreground">{emptyTitle || "No daily PnL data available"}</p>
+        <p className="mt-1 text-sm text-muted-foreground">{emptyHint || "This report has no daily records to show in the calendar."}</p>
       </div>
     );
   }
@@ -113,13 +121,28 @@ export default function DailyPnlMonthCalendar({ days, formatMoney, formatCompact
         </span>
       </div>
 
-      <div className="grid grid-cols-7 gap-1 sm:gap-1.5" role="grid" aria-label="Daily PnL calendar">
-        {WEEKDAYS.map((weekday) => (
+      <div className={`grid gap-1 sm:gap-1.5 ${weekTotals ? "grid-cols-8" : "grid-cols-7"}`} role="grid" aria-label="Daily PnL calendar">
+        {(weekTotals ? [...WEEKDAYS, "Week"] : WEEKDAYS).map((weekday) => (
           <div key={weekday} className="pb-1 text-center text-[10px] font-semibold uppercase tracking-wide text-muted-foreground sm:text-xs">
             {weekday}
           </div>
         ))}
-        {monthGrid(viewMonth).flat().map((key, index) => {
+        {monthGrid(viewMonth).flatMap((week, weekIndex) => (weekTotals ? [...week, `week:${weekIndex}`] : week)).map((key, index) => {
+          if (key && key.startsWith("week:")) {
+            const week = monthGrid(viewMonth)[Number(key.slice(5))];
+            let pnl = 0;
+            let trades = 0;
+            week.forEach((dayKey) => {
+              const day = dayKey ? dayMap.get(dayKey) : undefined;
+              if (day) { pnl += day.pnl; trades += day.trades; }
+            });
+            return (
+              <div key={key} className="flex min-h-[56px] min-w-0 flex-col justify-center rounded-lg border border-white/10 bg-white/[0.04] p-1 text-center sm:min-h-[84px] sm:p-2" title={`Week total ${formatMoney(pnl)} · ${trades} trade${trades === 1 ? "" : "s"}`}>
+                <p className={`truncate text-[10px] font-bold sm:text-sm ${pnlText(pnl)}`}>{trades ? formatCompact(pnl) : "—"}</p>
+                <p className="mt-0.5 hidden truncate text-[11px] text-muted-foreground sm:block">{trades} trade{trades === 1 ? "" : "s"}</p>
+              </div>
+            );
+          }
           if (!key) return <div key={`pad-${index}`} className="min-h-[56px] sm:min-h-[84px]" />;
           const day = dayMap.get(key);
           const dayNumber = Number(key.slice(8));
