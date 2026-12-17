@@ -202,12 +202,6 @@ class Settings(BaseSettings):
     live_incremental_authorized_source_sha256: str = Field(default="", description="DEPRECATED/ignored: source matching is automatic against bundled immutable adapter fingerprints")
     live_incremental_max_advances: int = Field(default=48, description="Bounded cold rebase interval for any registered adapter")
     live_incremental_require_adapter_instruments: str = Field(default="", description="Comma-separated DEMO instruments held (no orders) if an approved incremental adapter is not selected")
-    live_v932_hybrid_monitor_enabled: bool = Field(default=False, description="DEPRECATED/ignored: use LIVE_INCREMENTAL_MONITOR_ONLY; unverified Gold adapters independently remain monitor-only")
-    live_v64_hybrid_enabled: bool = Field(default=False, description="Opt-in hybrid DEMO runner, disabled by default")
-    live_v64_hybrid_monitor_only: bool = Field(default=False, description="Research mode: hybrid evaluation and signals only; NEVER broker order submission")
-    live_v64_hybrid_max_advances: int = Field(default=48, description="Cold rebase interval for experimental hybrid; bounded 1..288")
-    live_v64_hybrid_parity_approved: bool = Field(default=False, description="Human reviewed source/parameters/broker rolling-parity report")
-    live_v64_hybrid_authorized_source_sha256: str = Field(default="", description="DEPRECATED/ignored: V6.4 frozen source fingerprint is enforced automatically")
     live_runner_sequential_catchup_enabled: bool = Field(default=False, description="Process queued DEMO monitor-only candles oldest first; block when a broker candle is absent")
     live_tradelocker_gap_backfill_enabled: bool = Field(default=True, description="Read-only gap detection plus bounded TradeLocker history refetch; does not place orders")
     live_tradelocker_session_gap_resume_enabled: bool = Field(default=False, description="TradeLocker DEMO/LIVE: resume after two matching broker-history snapshots confirm long no-bar interval")
@@ -279,6 +273,14 @@ class Settings(BaseSettings):
 
     live_runner_stale_order_guard_enabled: bool = Field(default=False, description="Opt-in fail-closed broker-order guard for late candle evaluations")
     live_runner_max_order_age_after_close_seconds: int = Field(default=60, description="When stale guard enabled, max seconds from candle close to order decision")
+    # Owner-private live deployment (opt-in). User-authored code is untrusted by
+    # default and never runs in live workers. When enabled, ONLY the user ids listed
+    # here may deploy THEIR OWN private, currently-verified strategies. Everyone else
+    # keeps the published + admin Deployment Gate rule. See
+    # app/services/live/owner_private_strategy.py.
+    live_owner_private_deploy_enabled: bool = Field(default=False, description="Allow allowlisted trusted users to deploy their own verified private strategies")
+    live_owner_private_deploy_user_ids: str = Field(default="", description="Comma-separated user UUIDs trusted to deploy their own private strategies")
+    live_owner_private_deploy_modes: str = Field(default="DEMO,LIVE", description="Modes owner-private deployment may use (DEMO, LIVE)")
     live_strategy_history_default_bars: int = Field(default=80000, description="Default closed-candle history passed to live dynamic strategies")
     live_strategy_history_override_bars: int = Field(
         default=0,

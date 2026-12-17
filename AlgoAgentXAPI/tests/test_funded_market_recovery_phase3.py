@@ -606,7 +606,7 @@ def runner_env(monkeypatch, world: World, *, position: int, frozen_now: datetime
     monkeypatch.setattr(runner, '_find_duplicate_engine_signal', AsyncMock(return_value=None))
     monkeypatch.setattr(runner, 'execute_signal', orders)
     monkeypatch.setattr(runner, 'build_live_order_preview', preview)
-    for flag in ('live_incremental_adapter_enabled', 'live_v64_hybrid_enabled', 'live_strategy_cprofile_enabled'):
+    for flag in ('live_incremental_adapter_enabled', 'live_strategy_cprofile_enabled'):
         monkeypatch.setattr(runner.settings, flag, False)
     monkeypatch.setattr(runner.settings, 'live_runner_max_order_age_after_close_seconds', 60)
     db = RunnerDB(world.deployment, strategy, world.candles)

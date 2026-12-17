@@ -29,6 +29,7 @@ from ...db.models.strategies import Strategy
 from ...db.models.instruments import Instrument
 from ...schemas.live_trading import BrokerOrderEventOut, FundedFollowerSpec, FundedFollowersUpdate, FundedOfficialPassConfirmRequest, FundedPhaseAdvanceRequest, FundedPhaseTransitionRequest, FundedRiskPlanUpdate, LiveOrderOut, LivePositionOut, LiveSignalOut, LiveTradeLogOut, ManualDeploymentSignalIn, RunStrategyOnceIn, StrategyDeploymentCreate, StrategyDeploymentOut, StrategyDeploymentUpdate
 from ...services.brokers.factory import get_broker_adapter, get_broker_code
+from ...services.live import owner_private_strategy
 from ...services.live.execution_engine import execute_signal
 from ...services.live.copy_observability import load_copy_events, resolve_copy_status_from_events
 from ...services.live.pnl_service import to_decimal, trading_day_start
@@ -1370,7 +1371,7 @@ async def _create_deployment_impl(payload: StrategyDeploymentCreate, db: AsyncSe
     # legacy DB column populated only as a safe fallback for older code paths.
     payload_values["capital"] = Decimal("100000")
     _validate_safe_deployment_values(payload_values)
-    strategy = await get_deployable_strategy_or_400(db, payload.strategy_id, mode)
+    strategy = await get_deployable_strategy_or_400(db, payload.strategy_id, mode, owner_user_id=user_id_from(current_user))
 
     # Deployment runtime settings remain user/preset-driven. Strategy code resolution
     # must never overwrite RR/SL/partial-exit settings during deployment creation.
@@ -1484,7 +1485,7 @@ async def _create_deployment_impl(payload: StrategyDeploymentCreate, db: AsyncSe
     await db.refresh(row)
     if mode in {"DEMO", "LIVE"}:
         try:
-            strategy_params = strategy.parameters if isinstance(strategy.parameters, dict) else {}
+            strategy_params = owner_private_strategy.live_parameters(strategy, row.user_id)
             strategy_class, _, _ = resolve_strategy(strategy.id, strategy.name, strategy_params)
             profile = resolve_live_strategy_profile(strategy_class, strategy_params)
             enqueue_history_warmup(row.id, profile.required_history_bars)
@@ -2403,7 +2404,7 @@ async def refresh_deployment_broker_candles(deployment_id: UUID, count: int = 30
     strategy = (await db.execute(select(Strategy).where(Strategy.id == deployment.strategy_id))).scalar_one_or_none()
     if strategy is None:
         raise HTTPException(status_code=400, detail="Deployment strategy was not found")
-    params = strategy.parameters if isinstance(strategy.parameters, dict) else {}
+    params = owner_private_strategy.live_parameters(strategy, deployment.user_id)
     try:
         strategy_class, _, _ = resolve_strategy(str(strategy.id), str(strategy.name), params)
         profile = resolve_live_strategy_profile(strategy_class, params)
@@ -2942,7 +2943,7 @@ async def update_deployment(deployment_id: UUID, payload: StrategyDeploymentUpda
     if "mode" in values:
         if target_mode == "PAPER":
             raise HTTPException(status_code=400, detail="PAPER deployments are deprecated. Use DEMO or LIVE broker deployment.")
-        await get_deployable_strategy_or_400(db, row.strategy_id, target_mode)
+        await get_deployable_strategy_or_400(db, row.strategy_id, target_mode, owner_user_id=row.user_id)
         if target_mode in {"DEMO", "LIVE"} and not target_broker_account_id:
             raise HTTPException(status_code=400, detail="Broker account is required for DEMO and LIVE deployments.")
     if any(k in values for k in ["broker_account_id", "mode", "instrument", "exchange", "segment", "broker_symbol", "instrument_key"]):
@@ -2986,7 +2987,7 @@ async def start_deployment(deployment_id: UUID, db: AsyncSession = Depends(get_d
     platform_check = await check_platform_mode_allowed(db, row.mode)
     if not platform_check.allowed:
         raise HTTPException(status_code=400, detail=platform_check.reason)
-    await get_deployable_strategy_or_400(db, row.strategy_id, row.mode)
+    await get_deployable_strategy_or_400(db, row.strategy_id, row.mode, owner_user_id=row.user_id)
     if row.mode in {"DEMO", "LIVE"}:
         if hasattr(row, "live_approved"):
             row.live_approved = True

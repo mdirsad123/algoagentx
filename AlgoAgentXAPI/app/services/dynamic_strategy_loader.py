@@ -31,12 +31,10 @@ BANNED_IMPORTS = {
 }
 
 ALLOWED_IMPORT_ROOTS = {"pandas", "numpy", "math", "datetime", "statistics", "__future__", "dataclasses", "typing"}
-# One project-owned implementation module is explicitly exposed to DB source.
-# Do NOT add the whole `strategies` root: that would let pasted code import any
-# project strategy or bypass the restricted dynamic-source boundary.
-TRUSTED_STRATEGY_IMPORTS = {
-    "strategies.v96_native_runtime": {"V96NativeIncrementalStrategy"},
-}
+# DB strategies are self-contained: no project module is importable. Register an
+# exact module -> names entry here only if one must ever be exposed; never add the
+# whole `strategies` root.
+TRUSTED_STRATEGY_IMPORTS: dict[str, set[str]] = {}
 
 BANNED_CALL_NAMES = {
     "open", "eval", "exec", "compile", "input", "help", "dir", "globals", "locals", "vars",

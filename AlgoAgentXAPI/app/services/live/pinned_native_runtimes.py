@@ -25,26 +25,39 @@ class PinnedNativeRuntime:
     build: Callable[[type, str], type]
 
 
-def _nas100_v424() -> PinnedNativeRuntime:
-    from strategies import nas100_v424_native_runtime as runtime
-    return PinnedNativeRuntime(
-        runtime_id="nas100_v424_native_v1",
-        source_sha256=runtime.SOURCE_SHA256,
-        report_schema=runtime.REPORT_SCHEMA,
-        entrypoint="NAS100V424CombinedFilterResearch",
-        build=runtime.build_native_class,
-    )
+# The registry is declarative: a runtime module is imported only when its exact
+# pinned source is actually built.  Looking up any other source (for example the
+# standalone NAS100 V4.24 file) never imports a strategy-specific runtime.
+NAS100_V424_SOURCE_SHA256 = "e90e05b0722d834ba8708af6fdcbea58b806a319f77a37b971d8c2a376e0d5b1"
+GBPUSD_V111_SOURCE_SHA256 = "1244e4714ad6971fda98d00e81125d811691afe44deb74fd408524279200d37e"
 
 
-_FACTORIES = (_nas100_v424,)
+def _build_nas100_v424(base: type, source: str) -> type:
+    from strategies.nas100_v424_native_runtime import build_native_class
+    return build_native_class(base, source)
+
+
+def _build_gbpusd_v111(base: type, source: str) -> type:
+    from strategies.gbpusd_v111_native_runtime import build_native_class
+    return build_native_class(base, source)
+
 
 # Report schemas / gates live in the universal approval-policy registry.
 from .execution_policy import (  # noqa: E402  (re-exported for existing callers)
-    NAS100_V424_REPORT_SCHEMA, NAS100_V424_REQUIRED_GATES, NATIVE_APPROVAL_POLICIES,
+    GBPUSD_V111_REPORT_SCHEMA, NAS100_V424_REPORT_SCHEMA, NAS100_V424_REQUIRED_GATES, NATIVE_APPROVAL_POLICIES,
     V96_REPORT_SCHEMA, native_mode_rejection,
 )
 
 EXTENDED_REPORT_SCHEMAS = frozenset(NATIVE_APPROVAL_POLICIES)
+
+_RUNTIMES = (
+    PinnedNativeRuntime(runtime_id="nas100_v424_native_v1", source_sha256=NAS100_V424_SOURCE_SHA256,
+                        report_schema=NAS100_V424_REPORT_SCHEMA, entrypoint="NAS100V424CombinedFilterResearch",
+                        build=_build_nas100_v424),
+    PinnedNativeRuntime(runtime_id="gbpusd_v111_native_v1", source_sha256=GBPUSD_V111_SOURCE_SHA256,
+                        report_schema=GBPUSD_V111_REPORT_SCHEMA, entrypoint="Strategy",
+                        build=_build_gbpusd_v111),
+)
 
 
 def native_mode_permitted(strategy_class: type, params: dict, mode: str) -> bool:
@@ -63,8 +76,7 @@ def pinned_runtime_for_source(source: str) -> PinnedNativeRuntime | None:
     if not source or not str(source).strip():
         return None
     digest = source_sha256(source)
-    for factory in _FACTORIES:
-        runtime = factory()
+    for runtime in _RUNTIMES:
         if runtime.source_sha256 == digest:
             return runtime
     return None

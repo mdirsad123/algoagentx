@@ -267,7 +267,13 @@ export const liveTradingApi = {
   async listStrategies(): Promise<StrategyCatalogItem[]> {
     const response = await axiosInstance.get<Envelope<StrategyCatalogItem[]>>("/api/v1/strategies");
     const rows = toArray<StrategyCatalogItem>(unwrap(response.data));
-    return rows.filter((item) => item.status === "PUBLISHED" || item.visibility === "PUBLIC");
+    return rows.filter(
+      (item) =>
+        item.status === "PUBLISHED" ||
+        item.visibility === "PUBLIC" ||
+        // Server-approved owner-private deployment (own, verified, allowlisted owner only).
+        (item.ownerDeployModes ?? item.owner_deploy_modes ?? []).length > 0,
+    );
   },
 
 

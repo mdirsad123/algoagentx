@@ -2,11 +2,9 @@
 from __future__ import annotations
 
 import ast
-from hashlib import sha256
 import importlib.util
 from pathlib import Path
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 
@@ -42,54 +40,6 @@ def test_observed_gap_requires_broker_evidence(mode):
         successful_refetches=2, broker_source_verified=False,
         last_two_broker_bars_consecutive=True,
     )
-
-
-@pytest.mark.parametrize('mode,expected', [('DEMO', True), ('LIVE', True), ('PAPER', False)])
-def test_exact_source_nas100_recovery_capability_mode_independent(monkeypatch, mode, expected):
-    # Approval logic imports the frozen-source checker at call time. Supply an
-    # exact-source stub to test the policy without executing 80K-bar strategy code.
-    strategies = ModuleType('strategies')
-    strategies.__path__ = []
-    nas = ModuleType('strategies.nas100_v48_incremental')
-    nas.source_matches_frozen = lambda source: source == 'exact-source'
-    monkeypatch.setitem(sys.modules, 'strategies', strategies)
-    monkeypatch.setitem(sys.modules, 'strategies.nas100_v48_incremental', nas)
-    cap = _load('test_gap_reseed_capability', LIVE / 'gap_reseed_capability.py')
-    chosen = SimpleNamespace(adapter_id='nas100_v48_native_v1', strategy_class=object)
-    assert cap.approved_for_gap_reseed(selection=chosen, source_code='exact-source',
-        mode=mode, suppressed=True, enabled=True) is expected
-    assert not cap.approved_for_gap_reseed(selection=chosen, source_code='changed',
-        mode=mode, suppressed=True, enabled=True)
-    assert not cap.approved_for_gap_reseed(selection=chosen, source_code='exact-source',
-        mode=mode, suppressed=False, enabled=True)
-
-
-def test_v932_source_pin_required_for_both_broker_modes(monkeypatch):
-    # Stub only imports; preserve the exact-source SHA and class identity logic.
-    strategies = ModuleType('strategies')
-    strategies.__path__ = []
-    gold = ModuleType('strategies.v932_incremental')
-    gold.Strategy = type('Strategy', (), {})
-    monkeypatch.setitem(sys.modules, 'strategies', strategies)
-    monkeypatch.setitem(sys.modules, 'strategies.v932_incremental', gold)
-
-    app = ModuleType('app'); app.__path__ = []
-    services = ModuleType('app.services'); services.__path__ = []
-    pkg = ModuleType('app.services.live'); pkg.__path__ = []
-    pin = ModuleType('app.services.live.v932_hybrid_gate')
-    pin.V932_NORMALIZED_SHA256 = sha256(b'gold-source').hexdigest()
-    for name, obj in [('app', app), ('app.services', services), ('app.services.live', pkg),
-                      ('app.services.live.v932_hybrid_gate', pin)]:
-        monkeypatch.setitem(sys.modules, name, obj)
-    cap = _load('app.services.live.test_gold_gap_reseed_capability', LIVE / 'gap_reseed_capability.py')
-    chosen = SimpleNamespace(adapter_id='v932_hybrid_v1', strategy_class=gold.Strategy)
-    for mode in ('DEMO', 'LIVE'):
-        assert cap.approved_for_gap_reseed(selection=chosen, source_code='gold-source',
-            mode=mode, suppressed=True, enabled=True)
-        assert not cap.approved_for_gap_reseed(selection=chosen, source_code='wrong',
-            mode=mode, suppressed=True, enabled=True)
-        assert not cap.approved_for_gap_reseed(selection=chosen, source_code='gold-source',
-            mode=mode, suppressed=True, enabled=False)
 
 
 def test_source_pin_adapter_required_matches_demo_and_live():
@@ -128,5 +78,4 @@ def test_essential_execution_guards_remain():
     assert 'HOLD_CANDLE_GAP' in strategy
     assert 'HOLD_RECOVERY_EVIDENCE_MISMATCH' in strategy
     assert 'not suppressed' in cap
-    assert 'source_matches_frozen' in cap
-    assert 'v932_demo_forward_test_orders_permitted' in strategy
+    assert 'GAP_RESEED_SOURCE_CHECKS.get' in cap

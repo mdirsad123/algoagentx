@@ -1,13 +1,9 @@
-V9.6 trusted runtime modules are installed in this directory by the sandbox import fix.
+Strategy files in this directory
 
-Required modules:
-- v96_native_runtime.py
-- v96_batch_reference.py
-- v942_inside_entry_incremental_state.py
-- v95_bos_retest_incremental_state.py
-- v96_n8_rm1_causal_state.py
-- v932_trendline_stream.py
-- v96_v35_parent_stream.py
-
-Existing repository dependencies used by the runtime include v932_incremental.py,
-v932_pinned_strategy.py, v64_hybrid_incremental.py and v932_original_db_source.py.
+- NAS100_V4_24.py, XAUUSD_V9_6.py: reference copies of the owner-private single-file
+  strategies. Live trading runs the copy stored in the database, not these files.
+- gbpusd_v111_native_runtime.py: live runtime of the private GBPUSD V11.1 strategy.
+- nas100_v424_native_runtime.py: do not delete; the GBPUSD runtime imports it, and the
+  NAS100 parity tool uses it as the reference.
+- every_two_candle_color_demo.py: the only built-in demo template.
+- base_strategy.py: shared base class.

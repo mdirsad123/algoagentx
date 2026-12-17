@@ -63,14 +63,12 @@ def test_runner_hold_is_gated_by_the_policy_helper():
     assert "if execute and adapter_required_for_instrument(" not in src
 
 
-def _v96_class():
-    return load_dynamic_strategy_class((ROOT / "deploy" / "v96" / "DB_STRATEGY_SOURCE.py").read_text(encoding="utf-8"))
+SOURCE = (ROOT / "strategies" / "XAUUSD_V9_6.py").read_text(encoding="utf-8")
 
 
 def test_unapproved_v96_is_not_selected_for_native_and_uses_full_history():
-    cls = _v96_class()
-    source = (ROOT / "deploy" / "v96" / "DB_STRATEGY_SOURCE.py").read_text(encoding="utf-8")
-    params = {"source_code": source}  # no approval flags / report
+    cls = load_dynamic_strategy_class(SOURCE)
+    params = {"source_code": SOURCE}  # no approval flags / report
     native = is_opted_in(cls, params, global_enabled=True)
     assert native is False
     assert adapter_required_hold(_settings(), mode="DEMO", instrument="XAUUSD.X",

@@ -233,3 +233,4 @@ docs/oracle_cloud_keys/
 id_rsa*
 id_ed25519*
 !*.pub
+strategy_research_plan/

@@ -4,17 +4,8 @@ from dataclasses import dataclass
 import inspect
 from typing import Any, Dict, Tuple
 
-from strategies.ema_crossover import EMACrossover
-from strategies.rsi_strategy import RSIStrategy
-from strategies.smc_strategy import SMCStrategy
-from strategies.stock_burner_ema_9_20 import StockBurnerEMA920
-from strategies.trend_continuation_tce_adam import TrendContinuationTCE
-from strategies.simple_trendline import SimpleTrendlineStrategy
 from strategies.every_two_candle_color_demo import EveryTwoCandleColorDemoStrategy
-from strategies.every_candle_color_live_latency_test import EveryCandleColorLiveLatencyTestStrategy
-from strategies.xauusd_5m_resistance_rejection_v1 import XAUUSD5MResistanceRejectionV1
-from strategies.xauusd_5m_resistance_rejection_v3_5 import XAUUSD5MSupplyDemandRejectionV35CandidateA
-from strategies.xauusd_5m_trend_breakout_v1_37 import XAUUSD5MTrendBreakoutV137
+
 
 @dataclass(frozen=True)
 class StrategyRegistryEntry:
@@ -22,37 +13,12 @@ class StrategyRegistryEntry:
     default_params: Dict[str, Any]
     canonical_name: str
 
+# Every other strategy carries its own source_code in the database.
 _REGISTRY: dict[str, StrategyRegistryEntry] = {
-    "ema_crossover": StrategyRegistryEntry(EMACrossover, {"rr_ratio": 2.0}, "EMA Crossover"),
-    "rsi_strategy": StrategyRegistryEntry(RSIStrategy, {"period": 14, "buy_level": 30, "sell_level": 70}, "RSI Strategy"),
-    "smc_strategy": StrategyRegistryEntry(SMCStrategy, {"rr_ratio": 2.0}, "SMC Strategy"),
-    "stock_burner_ema_920": StrategyRegistryEntry(StockBurnerEMA920, {"rr_ratio": 2.0}, "Stock Burner EMA 9/20"),
-    "trend_continuation_tce": StrategyRegistryEntry(TrendContinuationTCE, {"rr_ratio": 2.0}, "Trend Continuation TCE"),
-    "simple_trendline": StrategyRegistryEntry(SimpleTrendlineStrategy, {"lookback": 3, "breakout_buffer": 0.0}, "Simple Trendline Strategy"),
-    "xauusd_5m_resistance_rejection_v1": StrategyRegistryEntry(
-        XAUUSD5MResistanceRejectionV1,
-        {"entry_confirmation": "BREAK_REJECTION_LOW", "sl_mode": "REJECTION_HIGH", "tp_mode": "FIXED_RR", "minimum_rr": 1.5, "target_rr": 2.0, "debug_mode": False},
-        "XAUUSD 5M Resistance Rejection V1",
-    ),
-    "xauusd_5m_resistance_rejection_v3_5": StrategyRegistryEntry(
-        XAUUSD5MSupplyDemandRejectionV35CandidateA,
-        {},
-        "XAUUSD 5M Resistance Rejection V3.5",
-    ),
-    "xauusd_5m_trend_breakout_v1_37": StrategyRegistryEntry(
-        XAUUSD5MTrendBreakoutV137,
-        {},
-        "Trend-Following Breakout V1.37",
-    ),
     "every_two_candle_color_demo": StrategyRegistryEntry(
         EveryTwoCandleColorDemoStrategy,
         {"signal_every_n_candles": 2, "warmup_bars": 2, "signal_latest_candle": True},
         "Every 2 Candle Color Demo Strategy",
-    ),
-    "every_candle_color_live_latency_test": StrategyRegistryEntry(
-        EveryCandleColorLiveLatencyTestStrategy,
-        {"warmup_bars": 2, "doji_side": "BUY"},
-        "Every Candle Color Live Latency Test Strategy",
     ),
 }
 
@@ -130,12 +96,6 @@ def resolve_strategy(strategy_id: str | None, strategy_name: str | None, db_para
     elif normalized_name in exact_static_names:
         key = exact_static_names[normalized_name]
     elif (
-        "every candle" in haystack
-        or "live latency test" in haystack
-        or ("latency" in haystack and "candle color" in haystack)
-    ):
-        key = "every_candle_color_live_latency_test"
-    elif (
         "every 2 candle" in haystack
         or "every two candle" in haystack
         or "candle color demo" in haystack
@@ -144,29 +104,6 @@ def resolve_strategy(strategy_id: str | None, strategy_name: str | None, db_para
         or "demo test" in haystack
     ):
         key = "every_two_candle_color_demo"
-    elif "trendline" in haystack:
-        key = "simple_trendline"
-    elif (
-        "stock burner" in haystack
-        or "ema 9/20" in haystack
-        or "ema 9 20" in haystack
-        or "9/20" in haystack
-        or ("ema" in haystack and "920" in haystack)
-        or ("ema" in haystack and "9" in haystack and "20" in haystack)
-        or ("ema" in haystack and "trend momentum" in haystack)
-        or ("ema" in haystack and "200" in haystack)
-    ):
-        key = "stock_burner_ema_920"
-    elif "tce" in haystack or "trend continuation" in haystack:
-        key = "trend_continuation_tce"
-    elif "smc" in haystack or "smart money" in haystack:
-        key = "smc_strategy"
-    elif "ema" in haystack and "rsi" in haystack:
-        key = "ema_crossover"
-    elif "rsi" in haystack:
-        key = "rsi_strategy"
-    elif "ema" in haystack:
-        key = "ema_crossover"
 
     if key is None:
         available = ", ".join(entry.canonical_name for entry in _REGISTRY.values())

@@ -62,6 +62,26 @@ NAS100_V424_REQUIRED_GATES = (
     "per_candle_performance_passed",
 )
 
+# NAS100 V4.24 as one self-contained strategy file (own lifecycle, no pinned
+# runtime). Same gates; only the "pinned runtime was selected" check is replaced by
+# its counterpart: loaded through the generic native lifecycle from its own source.
+NAS100_V424_STANDALONE_REPORT_SCHEMA = "NAS100_V424_STANDALONE_EXTENDED_INCREMENTAL_PARITY_V1"
+NAS100_V424_STANDALONE_REQUIRED_GATES = tuple(
+    "standalone_native_lifecycle_selected" if gate == "pinned_native_runtime_selected" else gate
+    for gate in NAS100_V424_REQUIRED_GATES
+)
+
+GBPUSD_V111_REPORT_SCHEMA = "GBPUSD_V111_EXTENDED_INCREMENTAL_PARITY_V1"
+
+GBPUSD_V111_REQUIRED_GATES = (
+    "source_sha_present", "original_generate_unchanged", "pinned_native_runtime_selected",
+    "dynamic_native_loader_passed", "warmup_160000_passed",
+    "chronological_extended_windows_passed", "signal_parity_zero_mismatches",
+    "trade_ledger_parity_passed", "as_of_prefix_no_lookahead_passed",
+    "snapshot_restore_passed", "duplicate_idempotency_passed", "gap_handling_passed",
+    "per_candle_performance_passed",
+)
+
 V96_REQUIRED_GATES = (
     "source_sha_present", "static_native_protocol_compatible",
     "dynamic_native_loader_passed", "warmup_80000_passed",
@@ -78,6 +98,14 @@ NATIVE_APPROVAL_POLICIES: dict[str, NativeApprovalPolicy] = {
     ),
     NAS100_V424_REPORT_SCHEMA: NativeApprovalPolicy(
         schema=NAS100_V424_REPORT_SCHEMA, required_gates=NAS100_V424_REQUIRED_GATES,
+        mode_scoped=True,
+    ),
+    NAS100_V424_STANDALONE_REPORT_SCHEMA: NativeApprovalPolicy(
+        schema=NAS100_V424_STANDALONE_REPORT_SCHEMA, required_gates=NAS100_V424_STANDALONE_REQUIRED_GATES,
+        mode_scoped=True,
+    ),
+    GBPUSD_V111_REPORT_SCHEMA: NativeApprovalPolicy(
+        schema=GBPUSD_V111_REPORT_SCHEMA, required_gates=GBPUSD_V111_REQUIRED_GATES,
         mode_scoped=True,
     ),
 }

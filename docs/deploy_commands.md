@@ -76,7 +76,7 @@ docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml up -d --
 docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml --profile backtest --profile worker build
 docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml --profile backtest --profile worker up -d --no-deps backtest_worker backtest_dispatcher celery_worker
 docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml up -d --no-deps alert_worker strategy_verify_worker market_data_history_worker market_data_history_scheduler live_market_worker live_strategy_worker live_reconcile_worker live_position_manager_worker live_legacy_runner_worker live_tradelocker_candle_worker live_history_worker live_dry_test_worker live_runonce_worker
-  q
+
 # all service build of prod (full stack, including dependencies)
 docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml stop
 docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml up -d --build
@@ -84,6 +84,9 @@ docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml --profil
 
 # stop service backtest related and keep running live-trading
 docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml --profile backtest --profile worker stop market_data_history_worker market_data_history_scheduler strategy_verify_worker live_dry_test_worker backtest_dispatcher backtest_worker celery_worker
+
+# stop service live-trading related and keep backtest service
+docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml stop live_market_worker live_strategy_worker live_reconcile_worker live_position_manager_worker live_legacy_runner_worker live_tradelocker_candle_worker live_history_worker live_runonce_worker
 
 ## 2.6 Database migrations (production database only; take a verified backup first)
 docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml exec api alembic current
@@ -111,11 +114,37 @@ docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml logs -f 
 docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml logs -f --tail 0 --no-color live_legacy_runner_worker 2>&1 | grep --line-buffered 'RUNNER_GENERATE_COMPLETE' | awk '{
   if (match($0, /deployment=[a-f0-9-]+/)) {
     id=substr($0, RSTART+11, RLENGTH-11)
+    mode="?"; if (match($0, /mode=[A-Z_]+/)) mode=substr($0, RSTART+5, RLENGTH-5)
     if (match($0, /total_wall_s=[0-9.]+/)) {
       seconds=substr($0, RSTART+13, RLENGTH-13)
-      strategy=(id=="ff17f770-be73-4273-bec7-5fb5835413ab" ? "NAS100" : id=="5589b40d-b090-4098-a69a-6dcb810d3a92" ? "GOLD" : "OTHER")
-      print strftime("%H:%M:%S") " | " strategy " | " seconds " seconds"
+      strategy=(id=="9d99f5d7-c813-4400-b1aa-7e0a0dde4b31" ? "NAS100" : id=="5589b40d-b090-4098-a69a-6dcb810d3a92" ? "GOLD" : id=="82983fd6-dc53-4a8b-8d4e-0c205fc41143" ? "GBPUSD" : "OTHER")
+      print strftime("%H:%M:%S") " | " strategy " | " mode " | " seconds " seconds"
       fflush()
     }
   }
 }'
+
+## 2.11 GBPUSD V11.1 native incremental: parity proof + approval (Oracle bash)
+The runtime is pinned to the exact DB source (`AlgoAgentXAPI/strategies/gbpusd_v111_native_runtime.py`).
+Without a passed DB-bound report the deployment keeps FULL_HISTORY. Editing the strategy source removes the approval automatically (SHA-bound); rerun this after any edit.
+Runs with 1 CPU / 3 GB so live trading keeps the other CPU; takes about 60-90 minutes.
+```bash
+docker exec algoagentx_api env | grep -v -E '^(PATH|HOSTNAME|HOME)=' > /tmp/gbp_api.env && chmod 600 /tmp/gbp_api.env
+docker run --rm --network algoagentx_default --cpus 1 --memory 3g --env-file /tmp/gbp_api.env -e HOME=/tmp \
+  -v "$PWD/strategy_research_plan/gbpusd_all_research_version:/data:ro" -v /tmp:/out \
+  algoagentx-api:latest python -m app.tools.run_gbpusd_v111_extended_parity \
+  --strategy-id usr-61d9b7ff67e547018b57fcc56cbc7d87 \
+  --csv /data/market_data_5m_GBPUSD_2021-4oct2026.csv \
+  --stream-bars 144 --restore-every 24 --report-file /out/gbpusd_v111_parity_report.json --approve-on-pass
+rm -f /tmp/gbp_api.env
+```
+Check: `RUNNER_EXECUTION_POLICY deployment=82983fd6-... decision=RETAINED_INCREMENTAL reason=native_approved` in the live_legacy_runner_worker log.
+The first candle after approval (or after a cold restart without checkpoint) cold-primes (about 45-65 s), then about 2-4 s per candle.
+Requirements: `LIVE_STRATEGY_HISTORY_OVERRIDE_BARS=0` in `.env.prod` (with 80000 every strategy is capped at 80K and the GBPUSD prime fails with "requires exactly 160000"), and at least 160,000 stored GBPUSD.X M5 candles (backfilled on 2026-12-16, back to 2024-10-25).
+
+## 2.12 Rollback of the 2026-12-16 GBPUSD incremental deploy
+```bash
+for s in api live_legacy_runner_worker live_strategy_worker live_runonce_worker live_reconcile_worker live_position_manager_worker live_market_worker live_history_worker live_tradelocker_candle_worker alert_worker; do docker tag algoagentx-$s:rollback-20261216-gbpinc algoagentx-$s:latest; done
+docker compose -p algoagentx --env-file .env.prod -f docker-compose.yml up -d --no-deps api live_legacy_runner_worker live_strategy_worker live_runonce_worker live_reconcile_worker live_position_manager_worker live_market_worker live_history_worker live_tradelocker_candle_worker alert_worker
+```
+The old code ignores the GBPUSD approval fields (no pinned runtime -> FULL_HISTORY), so no DB change is needed to roll back.

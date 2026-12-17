@@ -60,8 +60,10 @@ const defaults = {
   auto_trade_enabled: false,
 };
 
-const isDemoReady = (s: StrategyCatalogItem) => Boolean(s.isDeployableDemo ?? s.is_deployable_demo);
-const isLiveReady = (s: StrategyCatalogItem) => Boolean(s.isLiveApproved ?? s.is_live_approved);
+const ownerModes = (s: StrategyCatalogItem) => (s.ownerDeployModes ?? s.owner_deploy_modes ?? []).map((m) => String(m).toUpperCase());
+const isOwnerPrivate = (s: StrategyCatalogItem) => ownerModes(s).length > 0;
+const isDemoReady = (s: StrategyCatalogItem) => Boolean(s.isDeployableDemo ?? s.is_deployable_demo) || ownerModes(s).includes("DEMO");
+const isLiveReady = (s: StrategyCatalogItem) => Boolean(s.isLiveApproved ?? s.is_live_approved) || ownerModes(s).includes("LIVE");
 
 const normalizeMode = (value?: string | null): LiveMode | "" => {
   const upper = String(value || "").toUpperCase();
@@ -682,7 +684,7 @@ export default function NewLiveDeploymentPage() {
 
             <div className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
               <Field label="Deployment name" help="A friendly name to identify this broker deployment in your workspace."><input required className={inputClass} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></Field>
-              <Field label="Deployable strategy" help="Only strategies approved for the selected mode are shown here."><select required className={selectClass} value={form.strategy_id} onChange={(e) => setForm({ ...form, strategy_id: e.target.value })}>{deployableStrategies.length === 0 && <option value="">No deployable strategy found</option>}{deployableStrategies.map((strategy) => <option key={strategy.id} value={strategy.id}>{strategy.name} • {form.mode === "LIVE" ? "Live Approved" : "Demo Ready"}</option>)}</select></Field>
+              <Field label="Deployable strategy" help="Only strategies approved for the selected mode are shown here."><select required className={selectClass} value={form.strategy_id} onChange={(e) => setForm({ ...form, strategy_id: e.target.value })}>{deployableStrategies.length === 0 && <option value="">No deployable strategy found</option>}{deployableStrategies.map((strategy) => <option key={strategy.id} value={strategy.id}>{strategy.name} • {isOwnerPrivate(strategy) ? "Private (mine)" : form.mode === "LIVE" ? "Live Approved" : "Demo Ready"}</option>)}</select></Field>
 
               <Field label="Instrument" help="Search symbols from the selected connected broker. Broker naming/suffixes are preserved exactly; Market Master is only a fallback.">
                 <div className="relative">

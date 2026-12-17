@@ -10,6 +10,20 @@ tiles of the supplied NAS100 M5 dataset (each tested row has >= 80,000 prior
 candles and a real next candle).  Engine = the class returned by the real
 dynamic loader for the DB source, initialized with exactly 80,000 candles and
 fed one closed candle at a time.
+
+Two candidate kinds, chosen by the candidate source SHA:
+
+* pinned      - the platform V4.24 DB source (lifecycle from the pinned runtime).
+* standalone  - a single-file V4.24 strategy with its own lifecycle.  The reference
+  is still the ORIGINAL V4.24 source (``--reference-source-file``, SHA-checked).
+  "pinned runtime selected" is replaced by "standalone native lifecycle selected":
+  loaded through the generic bridge from its own source, numpy/pandas imports only,
+  and the V4.24 pinned runtime never imported in this process.  Every other gate is
+  the same, and generate() must also equal the original on every reference tile.
+
+A standalone candidate can be proven before it is saved (``--source-file`` with
+``--candidate-from-file``: no database access), then approved with
+``--approve-from-report`` once the DB row holds exactly that source.
 """
 from __future__ import annotations
 
@@ -31,6 +45,9 @@ import pandas as pd
 
 KEYS = ("Position", "strategy_stop_loss", "strategy_target", "signal_reason")
 WARMUP = 80_000
+CANDLES = ("Open", "High", "Low", "Close", "Volume")
+ORIGINAL_SOURCE_SHA256 = "e90e05b0722d834ba8708af6fdcbea58b806a319f77a37b971d8c2a376e0d5b1"
+PINNED_MODULE = "strategies.nas100_v424_native_runtime"
 
 
 # ----------------------------------------------------------------- helpers
@@ -120,6 +137,75 @@ class Clock:
         self.s = time.perf_counter() - self.t
 
 
+# ------------------------------------------------------------- candidate kinds
+def is_pinned(source: str) -> bool:
+    return _sha(source) == ORIGINAL_SOURCE_SHA256
+
+
+def native_state(engine):
+    """Retained state of either candidate kind (None = invalidated)."""
+    return engine._nas100_state if hasattr(engine, "_nas100_state") else engine._native
+
+
+def rule_namespace(engine) -> dict:
+    """Module namespace holding the V4.24 rules, used only to OBSERVE the V4.22 parent row."""
+    if hasattr(engine, "_nas100_state"):
+        return next(k for k in type(engine).__mro__ if k.__name__ == "Strategy").generate.__globals__
+    return engine._eval()._ns
+
+
+def dropped_plumbing(source: str) -> list[dict[str, Any]]:
+    """Calls that forget the per-instance warmup gate / EWM tracker of a helper.
+
+    Full-history generate() hides such a call (its gate is 80,000 anyway); in the
+    bounded live window it silently disables a rule layer. This found a V4.20 veto
+    that never ran live, so any hit rejects the source.
+    """
+    import ast
+    names = ("_nas100_warmup", "_nas100_tracker")
+    tree, needs, missing = ast.parse(source), {}, []
+    functions = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+    for fn in functions:
+        args = {a.arg for a in fn.args.args + fn.args.kwonlyargs}
+        needs.setdefault(fn.name, set()).update(n for n in names if n in args)
+    for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+        callee = getattr(call.func, "id", getattr(call.func, "attr", None))
+        lost = needs.get(callee, set()) - {k.arg for k in call.keywords}
+        if lost:
+            missing.append({"line": call.lineno, "callee": callee, "missing": sorted(lost)})
+    return missing
+
+
+def standalone_contract(source: str, cls: type) -> dict[str, Any]:
+    """Counterpart of the pinned-runtime check for a self-contained source."""
+    import ast
+    from app.services.live.pinned_native_runtimes import pinned_runtime_for_source
+    from app.services.live.universal_incremental import inspect_incremental_source
+    protocol = inspect_incremental_source(source)
+    roots = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            roots |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            roots.add("." * node.level + (node.module or "").split(".")[0])
+    defined = [k for k in cls.__mro__[1:] if k is not object]
+    checks = {
+        "no_pinned_runtime_for_source": pinned_runtime_for_source(source) is None,
+        "protocol_compatible": protocol.get("compatible") is True and protocol.get("entrypoint") == "Strategy",
+        "protocol_sha_is_candidate": protocol.get("sha256") == _sha(source),
+        "no_dropped_gate_or_tracker_argument": not dropped_plumbing(source),
+        "imports_numpy_pandas_only": roots <= {"__future__", "numpy", "pandas"},
+        "generic_bridge_class": cls.__qualname__.startswith("make_incremental_strategy_class.")
+        and cls.__name__ == "Strategy_NativeIncremental",
+        "all_bases_from_candidate_source": bool(defined) and all(k.__module__ == "dynamic_strategy" for k in defined),
+        "lifecycle_defined_by_candidate": all(
+            m in vars(cls.__mro__[1]) for m in ("generate", "initialize", "on_closed_bar", "snapshot", "restore")),
+        "live_approved_flag_false": getattr(cls, "LIVE_APPROVED", None) is False,
+        "pinned_runtime_not_imported": PINNED_MODULE not in sys.modules,
+    }
+    return {"checks": checks, "imports": sorted(roots), "passed": all(checks.values())}
+
+
 # ------------------------------------------------------------- reference
 def reference_tile(source: str, df: pd.DataFrame, start: int, length: int) -> pd.DataFrame:
     """ORIGINAL generate() over [start, start+length); V4.22 parent captured by observation only."""
@@ -157,12 +243,12 @@ def make_engine(cls, df: pd.DataFrame, first: int, params: dict):
     with Clock() as c:
         engine.initialize(warm, {"interface_version": 1})
     parent: dict = {}
-    ns = engine._eval()._ns
+    ns = rule_namespace(engine)
     original = ns["nas424_filter_frozen_output"]
 
-    def capture(baseline):  # observation of the V4.22 parent decision row
+    def capture(baseline, **kwargs):  # observation of the V4.22 parent decision row
         parent["row"] = baseline.iloc[-2][list(KEYS)].to_dict()
-        return original(baseline)
+        return original(baseline, **kwargs)
 
     ns["nas424_filter_frozen_output"] = capture
     return engine, parent, c.s
@@ -183,11 +269,12 @@ def stream(cls, df, ref, first, n, params, *, restore_every=0, duplicate_at=None
             restored.restore(snap, {"interface_version": 1, "restored": True})
             if json.dumps(restored.snapshot(), sort_keys=True) != json.dumps(snap, sort_keys=True):
                 raise ValueError("snapshot/restore round trip differs")
-            ns_old = engine._eval()._ns
-            restored._evaluator = engine._evaluator  # same compiled frozen namespace (parent capture)
+            ns_old = rule_namespace(engine)
+            if not hasattr(engine, "_nas100_state"):
+                restored._evaluator = engine._evaluator  # same compiled frozen namespace (parent capture)
             engine = restored
             restores += 1
-            assert engine._eval()._ns is ns_old
+            assert rule_namespace(engine) is ns_old
         bar = df.iloc[idx].to_dict()
         if i and (df.Date.iloc[idx] - df.Date.iloc[idx - 1]) > pd.Timedelta(minutes=5):
             gaps += 1
@@ -206,7 +293,8 @@ def stream(cls, df, ref, first, n, params, *, restore_every=0, duplicate_at=None
         if diff or pdiff:
             log(f"MISMATCH idx={idx} {exp['Date']} diff={diff} parent={pdiff}")
     return {"rows": rows, "times": times, "init_seconds": init_s, "restores": restores,
-            "duplicate_ok": dup_ok, "session_gaps": gaps}
+            "duplicate_ok": dup_ok, "session_gaps": gaps, "ewm_heads": len(native_state(engine).heads),
+            "window_rows": len(native_state(engine).times), "pinned_runtime_loaded": PINNED_MODULE in sys.modules}
 
 
 def trade_ledger(df: pd.DataFrame, first: int, signals: list[dict]) -> list[tuple]:
@@ -231,17 +319,19 @@ def trade_ledger(df: pd.DataFrame, first: int, signals: list[dict]) -> list[tupl
 
 def as_of_prefix_check(source, df, ref, r_idx):
     """ORIGINAL code on prefix [A, r] + one content-free pad: no future candle exists."""
-    from strategies.nas100_v424_native_runtime import _frame_from, output_record
     A = int(ref.attrs["start"])
-    hist = df.iloc[A:r_idx + 1]
-    frame = _frame_from(hist.Date.astype("int64").to_numpy(), hist[["Open", "High", "Low", "Close", "Volume"]].to_numpy(float), pad=True)
+    frame = df.iloc[A:r_idx + 1][["Date", *CANDLES]].reset_index(drop=True)
+    close = float(frame.Close.iloc[-1])
+    pad = {"Date": frame.Date.iloc[-1] + pd.Timedelta(minutes=5), "Open": close, "High": close, "Low": close,
+           "Close": close, "Volume": 0.0}
+    frame = pd.concat([frame, pd.DataFrame([pad])], ignore_index=True)
     ns = {"__name__": "nas100_v424_prefix"}
     exec(compile(source.strip(), "<prefix>", "exec"), ns, ns)
     import warnings
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         out = ns["Strategy"](frame).generate()
-    got = output_record(out.iloc[-2])
+    got = {k: norm(k, out.iloc[-2][k]) for k in KEYS}
     return not same(got, ref.iloc[r_idx - A].to_dict()), got
 
 
@@ -279,19 +369,19 @@ def negative_checks(cls, df, first, params) -> dict[str, bool]:
         engine.on_closed_candle(revised)
         res["revised_ohlcv_rejected_and_invalidated"] = False
     except ValueError:
-        res["revised_ohlcv_rejected_and_invalidated"] = engine._native is None
+        res["revised_ohlcv_rejected_and_invalidated"] = native_state(engine) is None
     engine2, _, _ = make_engine(cls, df, first, params)
     engine2.on_closed_candle(df.iloc[first].to_dict())
     try:
         engine2.on_closed_candle(df.iloc[first - 1].to_dict())
         res["out_of_order_rejected"] = False
     except ValueError:
-        res["out_of_order_rejected"] = engine2._native is None
+        res["out_of_order_rejected"] = native_state(engine2) is None
     # Runner gap policy (RetainedStateCache): a real session gap is accepted only
     # when the DB predecessor is the retained candle; a skipped stored candle is rejected.
     gap_idx = next(i for i in range(first + 2, len(df)) if df.Date.iloc[i] - df.Date.iloc[i - 1] > pd.Timedelta(minutes=5))
     prev = canonical_candle(df.iloc[gap_idx - 1].to_dict())
-    entry = RetainedEntry("fp", prev["Date"], engine2 if engine2._native else engine, WARMUP,
+    entry = RetainedEntry("fp", prev["Date"], engine2 if native_state(engine2) else engine, WARMUP,
                           candle_fingerprint(prev), {}, dict(prev))
 
     class Strat:
@@ -399,8 +489,14 @@ async def _persist(strategy_id: str, source_sha: str, report: dict, approve: boo
         if approve:
             if not (report.get("passed") is True and report.get("approval_eligible") is True):
                 raise RuntimeError("Report not approval-eligible; database flags NOT changed")
-            if not s.is_deployable_demo:
-                raise RuntimeError("Strategy is not DEMO-deployable; refusing approval")
+            if is_pinned(str(params.get("source_code") or "")):
+                if not s.is_deployable_demo:
+                    raise RuntimeError("Strategy is not DEMO-deployable; refusing approval")
+            else:  # owner-private strategy: same rule the live runner enforces on every run
+                from app.services.live.owner_private_strategy import ineligibility_reason_db
+                reason = await ineligibility_reason_db(db, s, s.created_by, "DEMO")
+                if reason is not None:
+                    raise RuntimeError(f"Strategy is not DEMO-deployable by its owner; refusing approval: {reason}")
             final.update(approval_status="APPROVED", approved_at=datetime.now(timezone.utc).isoformat(),
                          approval_write_performed=True)
             params.update(live_incremental_enabled=True, live_incremental_parity_verified=True,
@@ -419,44 +515,77 @@ async def _persist(strategy_id: str, source_sha: str, report: dict, approve: boo
     await _dispose_engine()
 
 
+def approval_contract(source: str) -> tuple[str, tuple[str, ...]]:
+    """(report schema, required gates) of the candidate kind, from the platform policy registry."""
+    from app.services.live import execution_policy as policy
+    schema = policy.NAS100_V424_REPORT_SCHEMA if is_pinned(source) else policy.NAS100_V424_STANDALONE_REPORT_SCHEMA
+    return schema, policy.NATIVE_APPROVAL_POLICIES[schema].required_gates
+
+
 def run(args) -> dict:
     from app.services.dynamic_strategy_loader import extract_dynamic_strategy_params, load_dynamic_strategy_class
-    from app.services.live.pinned_native_runtimes import NAS100_V424_REPORT_SCHEMA, NAS100_V424_REQUIRED_GATES, pinned_runtime_for_source
-    from strategies import nas100_v424_native_runtime as rt
+    from app.services.live.pinned_native_runtimes import pinned_runtime_for_source
 
     log = lambda *a: print(*a, flush=True)  # noqa: E731
-    strat = asyncio.run(_load_strategy(args.strategy_id))
-    source = str(strat["parameters"].get("source_code") or "")
-    source_sha = _sha(source)
-    gates: dict[str, bool] = {}
-    gates["source_sha_present"] = bool(source) and source_sha == rt.SOURCE_SHA256
-    if not gates["source_sha_present"]:
-        raise SystemExit("DB source is not the pinned NAS100 V4.24 source")
+    file_source = None
     if args.source_file:
         with open(args.source_file, encoding="utf-8") as fh:
-            gates["source_sha_present"] &= _sha(fh.read()) == source_sha
+            file_source = fh.read()
+    if args.candidate_from_file:
+        if not file_source or is_pinned(file_source):
+            raise SystemExit("--candidate-from-file requires --source-file with a standalone (non-pinned) source")
+        if args.approve_on_pass or args.persist_report:
+            raise SystemExit("--candidate-from-file never writes; save the source, then use --approve-from-report")
+        strat = {"id": args.strategy_id, "name": args.strategy_name, "parameters": {"source_code": file_source.strip()}}
+    else:
+        strat = asyncio.run(_load_strategy(args.strategy_id))
+    source = str(strat["parameters"].get("source_code") or "")
+    source_sha = _sha(source)
+    pinned_kind = is_pinned(source)
+    schema, required_gates = approval_contract(source)
+    gates: dict[str, bool] = {"source_sha_present": bool(source)}
+    if file_source is not None:
+        gates["source_sha_present"] &= _sha(file_source) == source_sha
+    reference_source = source
+    if not pinned_kind:
+        if not args.reference_source_file:
+            raise SystemExit("A standalone candidate requires --reference-source-file (the original V4.24 source)")
+        with open(args.reference_source_file, encoding="utf-8") as fh:
+            reference_source = fh.read()
+    if not is_pinned(reference_source):
+        raise SystemExit("Reference is not the original NAS100 V4.24 source")
     params = extract_dynamic_strategy_params(strat["parameters"])
     df = load_csv(args.csv)
-    report: dict[str, Any] = {"schema": NAS100_V424_REPORT_SCHEMA, "strategy_id": strat["id"],
+    cls = load_dynamic_strategy_class(source)
+    report: dict[str, Any] = {"schema": schema, "strategy_id": strat["id"],
                               "strategy_name": strat["name"], "source_sha256": source_sha,
-                              "runtime_version": rt.VERSION, "window_bars": rt.DEFAULT_WINDOW_BARS,
+                              "candidate_kind": "pinned" if pinned_kind else "standalone",
+                              "reference_source_sha256": _sha(reference_source),
+                              "runtime_version": cls.VERSION, "window_bars": cls.WINDOW_BARS,
                               "approved_modes": ["DEMO", "PAPER"],
                               "market_data_source": {"kind": "csv", "path": args.csv, "rows": len(df),
                                                      "first": str(df.Date.iloc[0]), "last": str(df.Date.iloc[-1]),
                                                      "data_sha256": data_sha256(df)},
                               "started_at": datetime.now(timezone.utc).isoformat()}
     # Loader / selection
-    cls = load_dynamic_strategy_class(source)
-    pinned = pinned_runtime_for_source(source)
-    base = cls.__mro__[2]
-    gates["pinned_native_runtime_selected"] = pinned is not None and getattr(cls, "VERSION", "") == rt.VERSION
+    if pinned_kind:
+        from strategies import nas100_v424_native_runtime as rt
+        pinned = pinned_runtime_for_source(source)
+        gates["pinned_native_runtime_selected"] = pinned is not None and getattr(cls, "VERSION", "") == rt.VERSION
+    else:
+        report["standalone_contract"] = standalone_contract(source, cls)
+        gates["standalone_native_lifecycle_selected"] = report["standalone_contract"]["passed"]
+        log("standalone_contract", json.dumps(report["standalone_contract"]))
     gates["dynamic_native_loader_passed"] = bool(getattr(cls, "LIVE_INCREMENTAL_NATIVE", False)) and all(
         callable(getattr(cls, m, None)) for m in ("start_live_incremental", "on_closed_candle", "snapshot", "restore"))
     report["selection"] = selection_checks(source, strat["parameters"], cls)
     log("selection", json.dumps(report["selection"], default=str))
     # Original generate() unchanged: inherited untouched + identical output on an 80K slice.
     from app.services.dynamic_strategy_loader import _load_dynamic_strategy_class_cached  # noqa: F401
-    gen_inherited = all("generate" not in vars(k) for k in cls.__mro__[:2])
+    # Pinned: the original generate() must be inherited untouched.  Standalone: it is a
+    # different file, so it must reproduce the original output here AND on every tile below.
+    gen_inherited = not pinned_kind or (all("generate" not in vars(k) for k in cls.__mro__[:2])
+                                        and cls.__mro__[2].__name__ == "NAS100V424CombinedFilterResearch")
     sl = df.iloc[-WARMUP:].reset_index(drop=True)
 
     def _native_generate():
@@ -466,13 +595,12 @@ def run(args) -> dict:
 
     def _raw_generate():
         raw_ns: dict = {"__name__": "raw"}
-        exec(compile(source.strip(), "<raw>", "exec"), raw_ns, raw_ns)
+        exec(compile(reference_source.strip(), "<raw>", "exec"), raw_ns, raw_ns)
         return ledger(raw_ns["Strategy"](sl, **params).generate())
 
     native_led, gen_s = isolated(_native_generate, "generate_native_80k")
     raw_led = isolated(_raw_generate, "generate_raw_80k")
-    gates["original_generate_unchanged"] = gen_inherited and base.__name__ == "NAS100V424CombinedFilterResearch" and \
-        native_led.equals(raw_led)
+    gates["original_generate_unchanged"] = gen_inherited and native_led.equals(raw_led)
     report["full_history_generate_80k_seconds"] = round(gen_s, 2)
     del native_led, raw_led, sl
     gc.collect()
@@ -480,6 +608,8 @@ def run(args) -> dict:
 
     windows, targets, prefix_checks, all_rows, times, inits = [], [], [], [], [], []
     ledger_ok, restores_ok, dup_ok, gaps = True, True, True, 0
+    tile_generate, runtime_flags = [], []
+    reachable_labels: set[str] = set()
     for tile in map(int, args.tiles.split(",")):
         cached = f"{args.ref_dir}/reftile_{tile}_{min(tile + args.tile_length, len(df))}.pkl" if args.ref_dir else None
         with Clock() as c:
@@ -489,12 +619,22 @@ def run(args) -> dict:
                         pd.Series(df.Date.iloc[tile:tile + len(ref)].values, name="Date")):
                     raise SystemExit(f"cached reference {cached} does not match the dataset")
             else:
-                ref = isolated(lambda: reference_tile(source, df, tile, args.tile_length), f"tile{tile}_reference")
+                ref = isolated(lambda: reference_tile(reference_source, df, tile, args.tile_length), f"tile{tile}_reference")
         log(f"tile {tile}: reference {c.s:.0f}s rows={len(ref)}")
+        if not pinned_kind:
+            def _tile_generate():
+                led = ledger(cls(df.iloc[tile:tile + len(ref)].reset_index(drop=True), **params).generate())
+                return {k: sum(norm(k, a) != norm(k, b) for a, b in zip(led[k], ref[k])) for k in KEYS}
+            diff = isolated(_tile_generate, f"tile{tile}_candidate_generate")
+            tile_generate.append({"tile": tile, "rows": len(ref), "rows_after_warmup": len(ref) - WARMUP,
+                                  "mismatches_by_field": diff})
+            gates["original_generate_unchanged"] &= not any(diff.values())
+            log("tile_generate", json.dumps(tile_generate[-1]))
         first = tile + pick_segment(ref, args.stream_bars)
         res = isolated(lambda: stream(cls, df, ref, first, args.stream_bars, params, restore_every=args.restore_every,
                                       duplicate_at=args.stream_bars // 2, log=log), f"tile{tile}_window")
         rows = res["rows"]
+        runtime_flags.append((res["ewm_heads"], res["window_rows"], res["pinned_runtime_loaded"]))
         all_rows += rows
         times += res["times"]
         inits.append(res["init_seconds"])
@@ -521,6 +661,12 @@ def run(args) -> dict:
         for want in (1, -1):
             picks += [i for i in cand if ref.Position[i - A] == want][:max(1, args.targets_per_tile // 3)]
         picks += [i for i in cand if ref.Position[i - A] == 0][:max(1, args.targets_per_tile // 3)]
+        if not pinned_kind:
+            # Standalone: every rule label the tile can reach is streamed at least once.
+            reachable = valid.signal_reason[valid.signal_reason != ""]
+            reachable_labels |= set(reachable)
+            seen = {r["reference"]["signal_reason"] for r in all_rows} | {ref.signal_reason[i - A] for i in picks}
+            picks += [A + int(i) for i in reachable.drop_duplicates().index if reachable[i] not in seen]
         for idx in sorted(set(picks)):
             t = isolated(lambda: stream(cls, df, ref, idx - 1, 3, params, log=log), f"tile{tile}_target{idx}")
             all_rows += t["rows"]
@@ -545,7 +691,7 @@ def run(args) -> dict:
             log("target", json.dumps(targets[-1], default=str))
         sig_rows = [i for i in picks if ref.Position[i - A] != 0]
         if sig_rows:
-            ok, got = isolated(lambda: as_of_prefix_check(source, df, ref, sig_rows[0]), f"tile{tile}_prefix")
+            ok, got = isolated(lambda: as_of_prefix_check(reference_source, df, ref, sig_rows[0]), f"tile{tile}_prefix")
             prefix_checks.append({"index": sig_rows[0], "date": str(df.Date.iloc[sig_rows[0]]), "equal": ok})
             log("as_of_prefix", json.dumps(prefix_checks[-1]))
         del ref
@@ -582,11 +728,22 @@ def run(args) -> dict:
         and neg["skipped_stored_candle_rejected_by_runner"],
         "per_candle_performance_passed": float(t.mean()) <= args.max_avg_bar_seconds and float(t.max()) <= args.max_bar_seconds,
     })
+    if not pinned_kind:
+        tested_labels = {r["reference"]["signal_reason"] for r in all_rows} - {""}
+        report["rule_label_coverage"] = {"reachable": len(reachable_labels), "tested": len(tested_labels),
+                                         "untested": sorted(reachable_labels - tested_labels)}
+        gates["signal_parity_zero_mismatches"] &= not report["rule_label_coverage"]["untested"]
+    report["retained_ewm_heads"] = sorted({f[0] for f in runtime_flags})
+    report["retained_window_rows"] = sorted({f[1] for f in runtime_flags})
+    if not pinned_kind:
+        report["candidate_generate_tiles"] = tile_generate
+        report["pinned_runtime_imported"] = PINNED_MODULE in sys.modules or any(f[2] for f in runtime_flags)
+        gates["standalone_native_lifecycle_selected"] &= not report["pinned_runtime_imported"]
     sel = report["selection"]
     gates["dynamic_native_loader_passed"] &= sel["registry_adapter_none"] and sel["demo_full_history_fallback_when_not_selected"] \
         and sel["live_hold_when_not_selected"] and sel["native_mode_scope"] == {"DEMO": True, "PAPER": True, "LIVE": False}
     report["gates"] = gates
-    report["passed"] = all(gates.get(k) is True for k in NAS100_V424_REQUIRED_GATES) and not mismatches
+    report["passed"] = all(gates.get(k) is True for k in required_gates) and not mismatches
     report["approval_eligible"] = report["passed"]
     report["finished_at"] = datetime.now(timezone.utc).isoformat()
     return report
@@ -596,35 +753,41 @@ def verify_saved_report(args) -> dict:
     """Re-verify a complete report written by an earlier run of THIS workflow.
 
     No parity result is recomputed or edited: the saved report is accepted only
-    if it is bound to the current DB source (= pinned V4.24 SHA), the current
+    if it is bound to the current DB source (pinned V4.24 or standalone), the current
     runtime version/window, the same dataset bytes (SHA recomputed from the
     CSV), all required gates true and zero mismatches.  Any discrepancy aborts.
     """
-    from app.services.live.pinned_native_runtimes import NAS100_V424_REPORT_SCHEMA, NAS100_V424_REQUIRED_GATES
-    from strategies import nas100_v424_native_runtime as rt
+    from app.services.dynamic_strategy_loader import load_dynamic_strategy_class
     with open(args.approve_from_report, "rb") as fh:
         raw = fh.read()
     report = json.loads(raw)  # tolerant read: earlier report files may contain NaN tokens
     strat = asyncio.run(_load_strategy(args.strategy_id))
-    db_sha = _sha(str(strat["parameters"].get("source_code") or ""))
+    db_source = str(strat["parameters"].get("source_code") or "")
+    db_sha = _sha(db_source)
+    schema, required_gates = approval_contract(db_source)
+    cls = load_dynamic_strategy_class(db_source)
     df = load_csv(args.csv)
     checks = {
-        "schema": report.get("schema") == NAS100_V424_REPORT_SCHEMA,
+        "schema": report.get("schema") == schema == getattr(cls, "NATIVE_REPORT_SCHEMA", None),
         "strategy_id": str(report.get("strategy_id")) == str(strat["id"]),
-        "db_source_is_pinned": db_sha == rt.SOURCE_SHA256,
+        "reference_is_original_v424": is_pinned(db_source)
+        or (report.get("candidate_kind") == "standalone" and report.get("reference_source_sha256") == ORIGINAL_SOURCE_SHA256
+            and standalone_contract(db_source, cls)["passed"]),
         "report_source_is_db_source": str(report.get("source_sha256")) == db_sha,
-        "runtime_version": report.get("runtime_version") == rt.VERSION,
-        "window_bars": report.get("window_bars") == rt.DEFAULT_WINDOW_BARS,
+        "runtime_version": report.get("runtime_version") == cls.VERSION,
+        "window_bars": report.get("window_bars") == cls.WINDOW_BARS,
         "approved_modes_demo_paper_only": report.get("approved_modes") == ["DEMO", "PAPER"],
         "dataset_sha256": (report.get("market_data_source") or {}).get("data_sha256") == data_sha256(df)
         and (report.get("market_data_source") or {}).get("rows") == len(df),
         "required_gates_true": isinstance(report.get("gates"), dict)
-        and all(report["gates"].get(k) is True for k in NAS100_V424_REQUIRED_GATES),
+        and all(report["gates"].get(k) is True for k in required_gates),
         "passed_and_eligible": report.get("passed") is True and report.get("approval_eligible") is True,
         "zero_mismatches": report.get("mismatch_count") == 0 and not report.get("mismatches"),
         "windows_and_bars": int(report.get("windows") or 0) >= 4 and int(report.get("tested_bars") or 0) >= 96
         and all(w.get("mismatches") == 0 and w.get("trade_ledger_equal") is True for w in report.get("window_details") or []),
         "targets_zero_mismatches": all(t.get("mismatches") == 0 for t in report.get("targets") or []),
+        "every_reachable_rule_label_tested": is_pinned(db_source)
+        or (report.get("rule_label_coverage") or {"untested": None}).get("untested") == [],
         "not_previously_approved_report": report.get("approval_status") is None,
     }
     print("REVERIFY", json.dumps(checks), flush=True)
@@ -643,6 +806,10 @@ def main() -> None:
     p.add_argument("--strategy-id", required=True)
     p.add_argument("--csv", required=True)
     p.add_argument("--source-file", default=None)
+    p.add_argument("--candidate-from-file", action="store_true",
+                   help="prove a standalone --source-file without any database access (report only)")
+    p.add_argument("--strategy-name", default=None, help="report label with --candidate-from-file")
+    p.add_argument("--reference-source-file", default=None, help="original V4.24 source (standalone candidates)")
     p.add_argument("--tiles", default="0,100000,200000,305358")
     p.add_argument("--tile-length", type=int, default=100_000)
     p.add_argument("--stream-bars", type=int, default=96)

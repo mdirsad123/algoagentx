@@ -9,10 +9,14 @@ and prints a JSON report. Database approval fields are written ONLY when
 Example:
   python -m app.tools.run_xauusd_v96_extended_parity --deployment-id UUID
   python -m app.tools.run_xauusd_v96_extended_parity --deployment-id UUID --approve-on-pass
+
+``--strategy-id`` verifies (and approves) a saved strategy that no deployment uses
+yet, e.g. the standalone single-file V9.6, so it can be approved before the switch.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -181,21 +185,39 @@ async def _resolve_market_data_source(db, *, deployment_instrument: str,
     return frame, chosen
 
 
-async def _load_deployment_and_market(deployment_id: UUID, *, instrument_id: int | None,
+async def _linked_to_live(db, strategy_id: str) -> bool:
+    from app.db.models import StrategyDeployment
+
+    modes = (await db.execute(select(StrategyDeployment.mode).where(
+        StrategyDeployment.strategy_id == strategy_id))).scalars().all()
+    return any(str(mode or "").upper() not in {"DEMO", "PAPER"} for mode in modes)
+
+
+async def _load_deployment_and_market(deployment_id: UUID | None, *, strategy_id: str | None = None, instrument_id: int | None,
                                       max_candles: int) -> tuple[dict[str, Any], str, dict[str, Any], pd.DataFrame, dict[str, Any]]:
     from app.db.models import Strategy, StrategyDeployment
     from app.db.session import async_session
 
     async with async_session() as db:
-        row = (await db.execute(
-            select(StrategyDeployment, Strategy)
-            .join(Strategy, Strategy.id == StrategyDeployment.strategy_id)
-            .where(StrategyDeployment.id == deployment_id)
-        )).first()
-        if row is None:
-            raise RuntimeError(f"Deployment not found: {deployment_id}")
-        deployment, strategy = row
+        if deployment_id is None:
+            strategy = (await db.execute(select(Strategy).where(Strategy.id == strategy_id))).scalar_one_or_none()
+            if strategy is None:
+                raise RuntimeError(f"Strategy not found: {strategy_id}")
+            deployment = None
+        else:
+            row = (await db.execute(
+                select(StrategyDeployment, Strategy)
+                .join(Strategy, Strategy.id == StrategyDeployment.strategy_id)
+                .where(StrategyDeployment.id == deployment_id)
+            )).first()
+            if row is None:
+                raise RuntimeError(f"Deployment not found: {deployment_id}")
+            deployment, strategy = row
         detail = {
+            "deployment_id": None, "strategy_id": str(strategy.id), "strategy_name": str(strategy.name),
+            "deployment_instrument": "XAUUSD", "broker_symbol": "", "timeframe": "M5",
+            "mode": "DEMO", "status": "NOT_DEPLOYED",
+        } if deployment is None else {
             "deployment_id": str(deployment.id),
             "strategy_id": str(strategy.id),
             "strategy_name": str(strategy.name),
@@ -292,7 +314,7 @@ def _one_window(strategy_class: type, strategy_kwargs: dict[str, Any], frame: pd
                 *, start: int, warmup_bars: int, steps: int, window_number: int) -> dict[str, Any]:
     """Run one parity window through the REAL V9.6 lifecycle.
 
-    Lifecycle (strategies/v96_native_runtime.py):
+    Lifecycle (strategies/XAUUSD_V9_6.py):
         generate() -> initialize(history, context) -> on_closed_bar(bar)
         -> snapshot() -> restore(snapshot, context) -> diagnostics()
     """
@@ -422,7 +444,7 @@ def _one_window(strategy_class: type, strategy_kwargs: dict[str, Any], frame: pd
     }
 
 
-async def _persist_approval(*, deployment_id: UUID, strategy_id: str,
+async def _persist_approval(*, deployment_id: UUID | None, strategy_id: str,
                             source_sha256: str, report: dict[str, Any]) -> None:
     from app.db.models import Strategy, StrategyDeployment
     from app.db.session import async_session
@@ -437,10 +459,10 @@ async def _persist_approval(*, deployment_id: UUID, strategy_id: str,
     async with async_session() as db:
         deployment = (await db.execute(
             select(StrategyDeployment).where(StrategyDeployment.id == deployment_id).with_for_update(of=StrategyDeployment)
-        )).scalar_one_or_none()
-        if deployment is None:
+        )).scalar_one_or_none() if deployment_id else None
+        if deployment is None and deployment_id:
             raise RuntimeError("Deployment disappeared before approval write")
-        if str(deployment.strategy_id) != str(strategy_id):
+        if deployment is not None and str(deployment.strategy_id) != str(strategy_id):
             raise RuntimeError("Deployment strategy changed during parity; refusing approval")
         strategy = (await db.execute(
             select(Strategy).where(Strategy.id == strategy_id).with_for_update(of=Strategy)
@@ -451,7 +473,8 @@ async def _persist_approval(*, deployment_id: UUID, strategy_id: str,
         current_source = str(params.get("source_code") or "")
         if _sha(current_source) != source_sha256:
             raise RuntimeError("Saved DB source SHA changed during parity; refusing approval")
-        if str(deployment.mode or "").upper() not in {"DEMO", "PAPER"}:
+        if (str(deployment.mode or "").upper() not in {"DEMO", "PAPER"} if deployment is not None
+                else await _linked_to_live(db, strategy_id)):
             raise RuntimeError("This workflow only writes native incremental approval for DEMO/PAPER deployments")
         final_report = deepcopy(report)
         final_report["approval_status"] = "APPROVED"
@@ -469,7 +492,7 @@ async def _persist_approval(*, deployment_id: UUID, strategy_id: str,
         await db.commit()
 
 
-async def _persist_report(*, deployment_id: UUID, strategy_id: str,
+async def _persist_report(*, deployment_id: UUID | None, strategy_id: str,
                           source_sha256: str, report: dict[str, Any]) -> None:
     """Persist the audit record without approving native execution.
 
@@ -483,12 +506,13 @@ async def _persist_report(*, deployment_id: UUID, strategy_id: str,
     async with async_session() as db:
         deployment = (await db.execute(
             select(StrategyDeployment).where(StrategyDeployment.id == deployment_id).with_for_update(of=StrategyDeployment)
-        )).scalar_one_or_none()
-        if deployment is None:
+        )).scalar_one_or_none() if deployment_id else None
+        if deployment is None and deployment_id:
             raise RuntimeError("Deployment disappeared before parity report persistence")
-        if str(deployment.strategy_id) != str(strategy_id):
+        if deployment is not None and str(deployment.strategy_id) != str(strategy_id):
             raise RuntimeError("Deployment strategy changed during parity report; refusing persistence")
-        if str(deployment.mode or "").upper() not in {"DEMO", "PAPER"}:
+        if (str(deployment.mode or "").upper() not in {"DEMO", "PAPER"} if deployment is not None
+                else await _linked_to_live(db, strategy_id)):
             raise RuntimeError("Parity report persistence is restricted to DEMO/PAPER deployments")
         strategy = (await db.execute(
             select(Strategy).where(Strategy.id == strategy_id).with_for_update(of=Strategy)
@@ -514,23 +538,30 @@ async def _persist_report(*, deployment_id: UUID, strategy_id: str,
         await db.commit()
 
 
-def _audit_parent_execution(strategy_class: type) -> dict[str, Any]:
+def _method_source(method: Any, source: str | None) -> str:
+    """Source text of a method, also for a class defined in the DB source itself."""
+    if getattr(method, "__module__", "") != "dynamic_strategy":
+        return inspect.getsource(method)
+    owner, _, name = method.__qualname__.rpartition(".")
+    for node in ast.parse(source or "").body:
+        if isinstance(node, ast.ClassDef) and node.name == owner:
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == name:
+                    return ast.get_source_segment(source, item) or ""
+    raise RuntimeError(f"Source of {method.__qualname__} not found")
+
+
+def _audit_parent_execution(strategy_class: type, source: str | None = None) -> dict[str, Any]:
     """Inspect the actual parent lifecycle method, not only its version label.
 
-    The parent class is the one the runtime really uses (``PARENT_CLASS``);
-    the legacy ``V932ParentIncremental`` lookup is kept for older runtimes.
+    The parent class is the one the runtime really uses (``PARENT_CLASS``).
     A parent counts as retained only if its per-candle path neither calls the
     frozen source's full-history ``generate()`` (legacy hybrid pattern) nor
     declares full replay, and - for a bounded-window parent - the retained
     candle buffer is provably capped at the declared window.
     """
     try:
-        from strategies import v96_native_runtime
-        parent_class = (
-            getattr(strategy_class, "PARENT_CLASS", None)
-            or getattr(getattr(v96_native_runtime, "V96NativeIncrementalStrategy", None), "PARENT_CLASS", None)
-            or getattr(v96_native_runtime, "V932ParentIncremental", None)
-        )
+        parent_class = getattr(strategy_class, "PARENT_CLASS", None)
         method = None
         method_name = None
         for name in ("on_closed_bar", "on_closed_candle"):
@@ -543,13 +574,12 @@ def _audit_parent_execution(strategy_class: type) -> dict[str, Any]:
                 "available": False, "fully_retained": False,
                 "reason": "V96 parent class/on_closed_bar|on_closed_candle method unavailable",
             }
-        method_source = inspect.getsource(method)
+        method_source = _method_source(method, source.strip() if source else source)
         normalized = " ".join(method_source.split())
         # The legacy V9.32 hybrid explicitly called the frozen parent's
         # generate() over its whole history on every new candle.
         full_history_replay = (
             "super().generate(" in normalized.replace(" ", "")
-            or "super(V932ParentIncremental, self).generate(" in normalized
             or bool(getattr(parent_class, "PARENT_REPLAYS_FULL_HISTORY_ON_EACH_CANDLE", True))
         )
         scope = str(getattr(parent_class, "PARENT_EVALUATION_SCOPE", "UNKNOWN"))
@@ -652,7 +682,7 @@ def _run_checks(source: str, params: dict[str, Any], frame: pd.DataFrame,
 
     parent_mode = str(getattr(strategy_class, "PARENT_ENGINE_MODE", "UNKNOWN"))
     bos_policy = str(getattr(strategy_class, "BOS_POLICY", "UNKNOWN"))
-    parent_audit = _audit_parent_execution(strategy_class)
+    parent_audit = _audit_parent_execution(strategy_class, source)
     bos_audit = _audit_bos_inference(strategy_class)
     if parent_audit.get("full_history_generate_call_detected") is True:
         parent_mode = parent_mode + "|SOURCE_REPLAY_DETECTED"
@@ -688,9 +718,9 @@ def _run_checks(source: str, params: dict[str, Any], frame: pd.DataFrame,
 
 
 async def _async_main(args: argparse.Namespace) -> int:
-    deployment_id = UUID(args.deployment_id)
+    deployment_id = UUID(args.deployment_id) if args.deployment_id else None
     detail, source, params, frame, market_meta = await _load_deployment_and_market(
-        deployment_id, instrument_id=args.instrument_id, max_candles=args.max_candles,
+        deployment_id, strategy_id=args.strategy_id, instrument_id=args.instrument_id, max_candles=args.max_candles,
     )
     if args.warmup_bars != REQUIRED_WARMUP_BARS:
         raise RuntimeError(f"V9.6 approval requires exactly {REQUIRED_WARMUP_BARS} warmup bars")
@@ -735,7 +765,9 @@ async def _async_main(args: argparse.Namespace) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--deployment-id", required=True)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--deployment-id")
+    target.add_argument("--strategy-id", help="Saved strategy that is not deployed yet")
     parser.add_argument("--instrument-id", type=int, default=None,
                         help="Optional market_data instrument ID if XAUUSD mapping is ambiguous")
     parser.add_argument("--max-candles", type=int, default=450_000)

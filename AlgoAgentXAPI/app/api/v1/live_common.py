@@ -83,7 +83,25 @@ async def get_published_strategy_or_400(db: AsyncSession, strategy_id: str) -> S
     return row
 
 
-async def get_deployable_strategy_or_400(db: AsyncSession, strategy_id: str, mode: str | None) -> Strategy:
+async def get_deployable_strategy_or_400(db: AsyncSession, strategy_id: str, mode: str | None,
+                                         owner_user_id: Any = None) -> Strategy:
+    """PUBLIC strategies: published + admin Deployment Gate (unchanged).
+
+    Non-public strategies: allowed only through the opt-in owner-private rule
+    (allowlisted owner, own strategy, current version verified). ``owner_user_id``
+    must be the deployment owner, never an arbitrary caller-supplied id.
+    """
+    row = (await db.execute(select(Strategy).where(Strategy.id == strategy_id))).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Strategy not found")
+    if str(getattr(row, "visibility", "") or "").upper() != "PUBLIC" and owner_user_id is not None:
+        from ...services.live import owner_private_strategy as owner_private
+        normalized = str(mode or "DEMO").upper()
+        if owner_private.trusted_user(owner_user_id):
+            reason = await owner_private.ineligibility_reason_db(db, row, owner_user_id, normalized)
+            if reason is None:
+                return row
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=reason)
     strategy = await get_published_strategy_or_400(db, strategy_id)
     normalized_mode = str(mode or "PAPER").upper()
 

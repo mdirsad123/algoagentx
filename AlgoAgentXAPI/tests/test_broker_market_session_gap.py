@@ -67,24 +67,18 @@ def test_timezone_dst_switch_conservative():
                                    first_pending=stamp('2026-07-17T13:05:00')) == 'CLOSED'
 
 
-def test_gap_reseed_source_approval_strict_without_live_or_posting():
-    from app.services.live.gap_reseed_capability import approved_for_gap_reseed
+def test_gap_reseed_needs_a_registered_exact_source_adapter(monkeypatch):
+    from app.services.live import gap_reseed_capability as cap
     from app.services.live.incremental_adapter_registry import AdapterSelection
-    from app.services.live.v932_hybrid_gate import V932_NORMALIZED_SHA256
-    from strategies.v932_incremental import Strategy
-    frozen = Path(__file__).resolve().parents[1] / 'strategies/v932_original_db_source.py'
-    code = frozen.read_text().strip()
-    from hashlib import sha256
-    assert sha256(code.encode()).hexdigest() == V932_NORMALIZED_SHA256
-    allowed = AdapterSelection(Strategy, 'v932_hybrid_v1', 'selected', False, V932_NORMALIZED_SHA256)
-    assert approved_for_gap_reseed(selection=allowed, source_code=code, mode='DEMO', suppressed=True, enabled=True)
-    assert approved_for_gap_reseed(selection=allowed, source_code=code, mode='LIVE', suppressed=True, enabled=True)
-    assert not approved_for_gap_reseed(selection=allowed, source_code=code, mode='PAPER', suppressed=True, enabled=True)
-    assert not approved_for_gap_reseed(selection=allowed, source_code=code, mode='LIVE', suppressed=False, enabled=True)
-    assert not approved_for_gap_reseed(selection=allowed, source_code=code, mode='DEMO', suppressed=False, enabled=True)
-    assert not approved_for_gap_reseed(selection=allowed, source_code=code+'\n# changed', mode='DEMO', suppressed=True, enabled=True)
-    assert not approved_for_gap_reseed(selection=AdapterSelection(None, None, '', False, ''), source_code=code,
-                                       mode='DEMO', suppressed=True, enabled=True)
+    chosen = AdapterSelection(object, 'reviewed_v1', 'selected', False, '')
+    ok = dict(source_code='exact', suppressed=True, enabled=True)
+    assert not cap.approved_for_gap_reseed(selection=chosen, mode='DEMO', **ok)  # nothing registered
+    monkeypatch.setitem(cap.GAP_RESEED_SOURCE_CHECKS, 'reviewed_v1', lambda source: source == 'exact')
+    for mode, expected in (('DEMO', True), ('LIVE', True), ('PAPER', False)):
+        assert cap.approved_for_gap_reseed(selection=chosen, mode=mode, **ok) is expected
+    for changed in ({'source_code': 'edited'}, {'suppressed': False}, {'enabled': False}):
+        assert not cap.approved_for_gap_reseed(selection=chosen, mode='DEMO', **{**ok, **changed})
+    assert not cap.approved_for_gap_reseed(selection=AdapterSelection(None, None, '', False, ''), mode='DEMO', **ok)
 
 
 def test_order_suppressed_queued_reseed_and_bounded_backfill_source_contract():

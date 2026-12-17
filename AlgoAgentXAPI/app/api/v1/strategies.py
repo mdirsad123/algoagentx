@@ -951,6 +951,14 @@ async def get_strategies(
     template_user_id = await _get_template_user_id(db)
 
     data = [_serialize_strategy(row, metrics_map.get(str(row.id)), template_user_id) for row in rows]
+    # Opt-in owner-private deployment: tell the caller which modes they may deploy
+    # their OWN verified private strategies in. Empty for everyone else.
+    from ...services.live import owner_private_strategy
+    caller_id = current_user.get("user_id")
+    for row, item in zip(rows, data):
+        modes = owner_private_strategy.eligible_modes(row, caller_id) if owner_private_strategy.trusted_user(caller_id) else []
+        item["ownerDeployModes"] = modes
+        item["owner_deploy_modes"] = modes
     return success_response(data, "No data found" if not data else None)
 
 

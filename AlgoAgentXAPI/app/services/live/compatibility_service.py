@@ -79,7 +79,8 @@ async def run_live_compatibility_check(
         checks.append(_check("Strategy code", FAIL, "Strategy was not found."))
         return {"status": FAIL, "summary": "Live compatibility failed", "checks": checks}
 
-    strategy_params = strategy.parameters if isinstance(strategy.parameters, dict) else {}
+    from . import owner_private_strategy
+    strategy_params = owner_private_strategy.live_parameters(strategy, deployment.user_id)
     try:
         strategy_class, params, canonical_name = resolve_strategy(strategy.id, strategy.name, strategy_params)
         profile = resolve_live_strategy_profile(strategy_class, strategy_params)

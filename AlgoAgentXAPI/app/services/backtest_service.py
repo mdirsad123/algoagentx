@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import asyncio
 import logging
 import os
@@ -115,22 +116,16 @@ class BacktestService:
 
     @staticmethod
     def resolve_required_warmup_candles(source_code: str, timeframe: str) -> int:
-        """Return the V9.6 native runtime warmup only for its exact DB entrypoint.
+        """Warmup candles for native M5 strategies that declare an 80K history need.
 
-        Admin sandbox backtests historically used selected-window candles only.
-        The V9.6 runtime rejects histories shorter than 80K M5 bars, so its
-        sandbox path must fetch up to 80K strictly preceding M5 bars. This is
-        narrowly keyed to the trusted entrypoint; unrelated user strategies
-        keep the prior zero-warmup sandbox behavior.
+        Admin sandbox backtests otherwise use selected-window candles only, where
+        such a strategy can only HOLD. Other strategies keep zero warmup.
         """
         source = str(source_code or "")
         normalized_timeframe = str(timeframe or "").upper().replace(" ", "").replace("_", "")
-        exact_import = (
-            "from strategies.v96_native_runtime import V96NativeIncrementalStrategy"
-            in source
-        )
+        declares_80k = re.search(r"^\s*REQUIRED_HISTORY_BARS\s*=\s*80_?000\b", source, re.M) is not None
         is_m5 = normalized_timeframe in {"M5", "5M", "5MIN", "5MINUTE"}
-        return BacktestService.HISTORICAL_WARMUP_CANDLES if exact_import and is_m5 else 0
+        return BacktestService.HISTORICAL_WARMUP_CANDLES if declares_80k and is_m5 else 0
 
     @staticmethod
     async def run_backtest(

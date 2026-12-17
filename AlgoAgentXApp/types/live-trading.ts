@@ -306,6 +306,9 @@ export interface StrategyCatalogItem {
   demo_enabled_at?: string | null;
   live_approved_at?: string | null;
   approved_by?: string | null;
+  /** Modes the caller may deploy this (their own, verified, private) strategy in. Server-decided. */
+  ownerDeployModes?: string[];
+  owner_deploy_modes?: string[];
 }
 
 export interface FundedLiveGuardState {

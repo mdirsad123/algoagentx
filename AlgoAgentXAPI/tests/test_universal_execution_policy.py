@@ -275,5 +275,5 @@ def test_production_families_are_registry_entries():
     assert policy.NATIVE_APPROVAL_POLICIES[policy.NAS100_V424_REPORT_SCHEMA].mode_scoped is True
     assert policy.NATIVE_APPROVAL_POLICIES[policy.V96_REPORT_SCHEMA].mode_scoped is False
     from app.services.dynamic_strategy_loader import load_dynamic_strategy_class
-    v96 = load_dynamic_strategy_class((ROOT / "deploy" / "v96" / "DB_STRATEGY_SOURCE.py").read_text(encoding="utf-8"))
+    v96 = load_dynamic_strategy_class((ROOT / "strategies" / "XAUUSD_V9_6.py").read_text(encoding="utf-8"))
     assert policy.approval_policy_for_class(v96) is policy.NATIVE_APPROVAL_POLICIES[policy.V96_REPORT_SCHEMA]

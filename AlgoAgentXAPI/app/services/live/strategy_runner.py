@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from ...db.models import BrokerAccount, LiveOrder, LiveSignal, LiveTradeLog, Strategy, StrategyDeployment
 from ...core.redis_manager import redis_manager
 from ..strategy_registry import resolve_strategy
+from . import owner_private_strategy
 from .execution_engine import execute_signal
 from .order_preview_service import build_live_order_preview, resolve_live_runtime_config
 from ..brokers.factory import get_broker_code
@@ -38,10 +39,8 @@ from .retained_strategy_state import (
 )
 from .runner_cache import history_ready_cache
 from .native_checkpoint_store import restore_native_checkpoint, stage_native_checkpoint
-from .incremental_adapter_registry import select_registered_adapter, configured_max_advances, adapter_required_for_instrument, adapter_required_hold, v932_demo_forward_test_orders_permitted
+from .incremental_adapter_registry import select_registered_adapter, configured_max_advances, adapter_required_for_instrument, adapter_required_hold
 from .execution_policy import select_execution_mode
-from .v932_hybrid_gate import V932_NORMALIZED_SHA256
-from .v933_causal_gate import matches_v933_causal_source
 from .signal_contract import (
     _normalize_signal_value, _json_safe_value, _safe_float, _first_present,
     _safe_row_dict, extract_latest_signal_payload,
@@ -249,9 +248,17 @@ async def _log_live_engine_qa_preview(
             )
 
 
-def _validate_strategy_gate(strategy: Strategy, mode: str) -> None:
+def _validate_strategy_gate(strategy: Strategy, mode: str, owner_user_id: Any = None) -> None:
     visibility = str(getattr(strategy, "visibility", "") or "").upper()
     if visibility != "PUBLIC":
+        # Opt-in owner-private rule: allowlisted owner, own strategy, current version
+        # verified, mode allowed. Re-checked on every run, so an edit (which resets
+        # verification) or removal from the allowlist stops the deployment.
+        reason = owner_private_strategy.ineligibility_reason(strategy, owner_user_id, mode)
+        if reason is None:
+            return
+        if owner_private_strategy.trusted_user(owner_user_id):
+            raise HTTPException(status_code=400, detail=reason)
         raise HTTPException(status_code=400, detail="Only published strategies can run live")
     mode = (mode or "PAPER").upper()
     if mode == "LIVE" and not bool(getattr(strategy, "is_live_approved", False)):
@@ -390,8 +397,8 @@ async def run_full_dry_test_for_deployment(db: AsyncSession, deployment_id: UUID
     if strategy is None:
         step("Loaded strategy", "FAIL", "Strategy not found.")
         return {"success": False, "deployment_id": str(deployment.id), "steps": steps, "final_action": "REJECTED", "message": "Strategy not found."}
-    _validate_strategy_gate(strategy, mode)
-    strategy_params = strategy.parameters if isinstance(strategy.parameters, dict) else {}
+    _validate_strategy_gate(strategy, mode, deployment.user_id)
+    strategy_params = owner_private_strategy.live_parameters(strategy, deployment.user_id)
     strategy_class, params, canonical_name = resolve_strategy(strategy.id, strategy.name, strategy_params)
     profile = resolve_live_strategy_profile(strategy_class, strategy_params)
     runtime_config = await resolve_live_runtime_config(db, deployment=deployment)
@@ -454,7 +461,6 @@ async def run_full_dry_test_for_deployment(db: AsyncSession, deployment_id: UUID
         "Strategy output extracted from latest closed candle",
         metadata={
             "signal_type": signal_type,
-            "v64_hybrid_monitor_only": force_monitor_no_orders,
             "strategy_stop_loss": signal_payload.get("strategy_stop_loss"),
             "strategy_target": signal_payload.get("strategy_target"),
             "signal_reason": signal_payload.get("signal_reason"),
@@ -670,8 +676,8 @@ async def run_strategy_for_deployment(
         strategy = (await db.execute(select(Strategy).where(Strategy.id == deployment.strategy_id))).scalar_one_or_none()
         if strategy is None:
             raise HTTPException(status_code=404, detail="Strategy not found")
-        _validate_strategy_gate(strategy, mode)
-        strategy_params = strategy.parameters if isinstance(strategy.parameters, dict) else {}
+        _validate_strategy_gate(strategy, mode, deployment.user_id)
+        strategy_params = owner_private_strategy.live_parameters(strategy, deployment.user_id)
         strategy_class, params, canonical_name = resolve_strategy(strategy.id, strategy.name, strategy_params)
         profile = resolve_live_strategy_profile(strategy_class, strategy_params)
         runtime_config = await resolve_live_runtime_config(db, deployment=deployment)
@@ -741,38 +747,11 @@ async def run_strategy_for_deployment(
             bool(getattr(settings, "live_incremental_adapter_enabled", False))
             and bool(getattr(settings, "live_incremental_monitor_only", True))
         )
-        legacy_monitor_requested = (
-            not bool(getattr(settings, "live_incremental_adapter_enabled", False))
-            and bool(getattr(settings, "live_v64_hybrid_enabled", False))
-            and bool(getattr(settings, "live_v64_hybrid_monitor_only", False))
-        )
-        pinned_v932 = hashlib.sha256(str(strategy_params.get('source_code') or '').strip().encode()).hexdigest() == V932_NORMALIZED_SHA256
-        # V9.33 fixes the known right-edge exclusion but remains a RESEARCH
-        # strategy. Even if adapter-required is off, never execute it via
-        # unverified full-history fallback. This branch is Gold-source scoped.
-        pinned_v933_research = matches_v933_causal_source(str(strategy_params.get('source_code') or ''))
-        # Frozen V9.32 DEMO forward-test authorization requires *both* its
-        # exact pinned adapter selection and the single global monitor toggle
-        # set to False. A failed selection, LIVE mode, or full-history fallback
-        # must not inherit this permission. Historical parity is NOT claimed.
-        v932_demo_order_selected = bool(
-            hybrid_selected and v932_demo_forward_test_orders_permitted(
-                source_code=str(strategy_params.get('source_code') or ''),
-                mode=mode, selection=adapter,
-            )
-        )
         force_monitor_no_orders = (
             suppress_broker_order_for_catchup
-            or (pinned_v932 and not v932_demo_order_selected)
-            or pinned_v933_research or hybrid_monitor_only
-            or (mode in {'DEMO', 'LIVE'} and (generic_monitor_requested or legacy_monitor_requested))
+            or hybrid_monitor_only
+            or (mode in {'DEMO', 'LIVE'} and generic_monitor_requested)
         )
-        if v932_demo_order_selected:
-            logger.warning(
-                "RUNNER_V932_DEMO_FORWARD_TEST_ORDERS_ENABLED deployment=%s "
-                "source_pinned=true historical_parity_approved=false",
-                deployment_id,
-            )
         if suppress_broker_order_for_catchup:
             logger.warning("RUNNER_HISTORICAL_CATCHUP_ORDER_SUPPRESSED deployment=%s candle=%s "
                            "reason=state_replay_not_a_current_trade", deployment_id, candle_time)
@@ -784,13 +763,6 @@ async def run_strategy_for_deployment(
                 deployment_id, adapter.adapter_id, adapter.source_sha256,
                 profile.required_history_bars, mode, hybrid_monitor_only,
             )
-            if adapter.adapter_id == "v64_hybrid_v1":
-                # Preserve only genuine V6.4 legacy monitor log markers.
-                logger.warning(
-                    "RUNNER_V64_HYBRID_SELECTED deployment=%s source_sha256=%s bars=%s "
-                    "mode=%s monitor_only=%s", deployment_id, adapter.source_sha256,
-                    profile.required_history_bars, mode, hybrid_monitor_only,
-                )
         elif native_selected:
             logger.info("RUNNER_NATIVE_INCREMENTAL_SELECTED deployment=%s source_sha256=%s",
                         deployment_id, str(strategy_params.get("source_code_sha256") or ""))
@@ -857,7 +829,7 @@ async def run_strategy_for_deployment(
             return {"success": False, "final_action": "HOLD_NATIVE_INCREMENTAL_REQUIRED", **detail}
         identity_runtime = signal_runtime_identity(
             runtime_config, capital_independent=(
-                native_selected or bool(hybrid_selected and adapter.adapter_id in {'v64_hybrid_v1', 'v932_hybrid_v1', 'nas100_v48_native_v1'})
+                native_selected or hybrid_selected
             ),
             configured_capital=deployment.capital,
         )
@@ -928,8 +900,7 @@ async def run_strategy_for_deployment(
                 # authoritative *rolling 80K* window periodically so memory
                 # and source-history dependence cannot grow without a bound.
                 # This is a cold full evaluation, not a shortened warmup.
-                if (hybrid_selected and warmed is not None
-                        and adapter.adapter_id != 'nas100_v48_native_v1'):
+                if hybrid_selected and warmed is not None:
                     max_advances = configured_max_advances(settings)
                     if retained_states.rebase_due(state_id, history_bars=profile.required_history_bars,
                                                  max_advances=max_advances):
@@ -1052,10 +1023,9 @@ async def run_strategy_for_deployment(
                     fields=identity_fields, observed_capital=observed_capital,
                 )
                 # Never silently fall back to repeated 80K evaluation/orders
-                # after an explicitly selected NAS100 native state fails parity
+                # after an explicitly selected adapter state fails parity
                 # or initialization. HOLD with an actionable error instead.
-                if (hybrid_selected and adapter.adapter_id in {'nas100_v48_native_v1', 'v932_hybrid_v1'}
-                        and not primed):
+                if hybrid_selected and not primed:
                     detail = {"error_code": "INCREMENTAL_PRIME_FAILED",
                               "message": f"HOLD: {adapter.adapter_id} initialization/parity failed; inspect runner logs"}
                     await _log(db, deployment, 'RUNNER_INCREMENTAL_PRIME_FAILED',
@@ -1072,7 +1042,7 @@ async def run_strategy_for_deployment(
                     await _log(db, deployment, 'RUNNER_NATIVE_INIT_FAILED',
                                f'Native incremental initialization failed; using FULL_HISTORY result: {error}',
                                'WARNING', {'error': error, 'fallback': 'FULL_HISTORY'})
-            elif hybrid_selected and adapter.adapter_id in {'nas100_v48_native_v1', 'v932_hybrid_v1'}:
+            elif hybrid_selected:
                 detail = {"error_code": "INCREMENTAL_GENERATE_INVALID",
                           "message": f"HOLD: {adapter.adapter_id} full-history warmup produced no valid DataFrame"}
                 await _log(db, deployment, 'RUNNER_INCREMENTAL_GENERATE_INVALID',
@@ -1196,17 +1166,11 @@ async def run_strategy_for_deployment(
         )
         await _log(db, deployment, "LIVE_ENGINE_QA_SIGNAL_CONTRACT_PASS", "Live engine signal contract validated", metadata=output_metadata)
 
-        # V9.32 hybrid still replays expensive history on cold/rebase. Never
-        # allow a delayed candidate order even when the global stale guard is
-        # intentionally disabled for other strategies.
-        v932_forced_stale_guard = bool(hybrid_selected and adapter and adapter.adapter_id == 'v932_hybrid_v1')
         if execute and signal_type != 'HOLD' and not force_monitor_no_orders:
             candle_closes_at = latest_candle_time + timedelta(
                 seconds=parse_timeframe_to_seconds(str(deployment.timeframe or "M5"))
             )
             max_stale_age = max(0, int(getattr(settings, "live_runner_max_order_age_after_close_seconds", 60)))
-            if v932_forced_stale_guard:
-                max_stale_age = min(max_stale_age, 60)
             age = (datetime.now(timezone.utc) - candle_closes_at).total_seconds()
             funded_stale_reason = None
             if str(getattr(deployment, 'account_policy_type', 'STANDARD') or 'STANDARD').upper() == 'FUNDED':
@@ -1410,7 +1374,7 @@ async def run_strategy_for_deployment(
                                'historical_catchup=%s monitor_only=%s',
                                deployment_id, latest_candle_time.isoformat(), signal_type,
                                suppress_broker_order_for_catchup,
-                               generic_monitor_requested or legacy_monitor_requested)
+                               hybrid_monitor_only or generic_monitor_requested)
             signal.status = "ACCEPTED"
             latest_log_message = _message_for_result(signal_type, execute, bool(deployment.auto_trade_enabled), None)
             await _log(db, deployment, "RUNNER_DRY_RUN_COMPLETED", latest_log_message, metadata={"signal_id": str(signal.id)})

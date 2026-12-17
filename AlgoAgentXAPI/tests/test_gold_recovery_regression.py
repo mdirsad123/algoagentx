@@ -152,7 +152,7 @@ async def test_actual_runner_recovery_zero_order_calls_and_cursor_atomicity(cale
     monkeypatch.setattr(runner, 'resolve_live_runtime_config', AsyncMock(return_value={}))
     monkeypatch.setattr(runner, 'runtime_contract_violations', lambda *a: [])
     monkeypatch.setattr(runner, 'select_registered_adapter', lambda **kw: SimpleNamespace(
-        strategy_class=TestStrategy, adapter_id='v932_hybrid_v1', reason='test',
+        strategy_class=TestStrategy, adapter_id='test_adapter_v1', reason='test',
         monitor_only=False, source_sha256='test'))
     monkeypatch.setattr(gap_reseed_capability, 'approved_for_gap_reseed', lambda **kw: True)
     monkeypatch.setattr(runner, 'get_deployment_candle_history_status', AsyncMock(return_value={'ready': True}))
